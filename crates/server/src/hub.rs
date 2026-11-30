@@ -78,6 +78,9 @@ const MAX_PROJECTS_AT_JOIN: usize = 16;
 /// A conversation found on a worker whose last entry is older than this
 /// arrives archived: it is history, seen in the terminal it was held in.
 const FOUND_ARCHIVED_AFTER: i64 = 7 * 24 * 3600 * 1000;
+/// ... except while its project shows fewer sessions than this: the last
+/// things done in an old project are what its owner adds it for.
+const FOUND_SHOWN: usize = 5;
 
 /// Plain text of bounded length: a worker describes itself, and that
 /// description is shown to the owner and read by the orchestrator, so it
@@ -355,6 +358,7 @@ impl Hub {
         self.db.write_behind(move |c| store::worker_upsert(c, &stored), |_| {});
         self.publish_worker(&row.id);
         // Queued behind the handshake's answer: where its projects are.
+        self.place_sessions(&row.id);
         self.send_projects(&row.id);
         let resume = self.sessions.read().unwrap().values().filter(|s| s.worker_id == row.id).map(|s| (s.id.clone(), s.last_seq)).collect();
         (generation, resume)
@@ -469,6 +473,38 @@ impl Hub {
         let _ = self.send_to_worker(worker_id, ToWorker::Projects { dirs });
     }
 
+    /// Put a worker's sessions in the project their folder is in (the
+    /// nearest one around it): those whose project was removed, when its
+    /// folder is a project again, and those of an outer project, when a
+    /// folder inside it becomes one.
+    fn place_sessions(&self, worker_id: &str) {
+        let (by_dir, dir_of) = {
+            let projects = self.projects.read().unwrap();
+            let own = projects.values().filter(|p| p.worker_id == worker_id);
+            let by_dir: HashMap<String, String> = own.clone().map(|p| (p.dir.clone(), p.id.clone())).collect();
+            let dir_of: HashMap<String, String> = own.map(|p| (p.id.clone(), p.dir.clone())).collect();
+            (by_dir, dir_of)
+        };
+        let moves: Vec<(String, String)> = self
+            .sessions
+            .read()
+            .unwrap()
+            .values()
+            .filter(|s| s.worker_id == worker_id && s.kind == SessionKind::Coding)
+            .filter_map(|s| {
+                let (dir, id) = std::path::Path::new(&s.spec.cwd).ancestors().find_map(|dir| by_dir.get_key_value(dir.to_str()?))?;
+                let moves = match s.project_id.as_ref().and_then(|current| dir_of.get(current)) {
+                    Some(current) => current != dir && within(dir, current),
+                    None => true,
+                };
+                moves.then(|| (s.id.clone(), id.clone()))
+            })
+            .collect();
+        for (session, project) in moves {
+            let _ = self.update_session(&session, |s| s.project_id = Some(project));
+        }
+    }
+
     /// Record a project for a folder the worker accepted; the one that is
     /// there already when the folder is a project.
     fn add_project(&self, worker_id: &str, dir: String, name: &str) -> Result<ProjectRow, String> {
@@ -490,6 +526,7 @@ impl Hub {
         let stored = project.clone();
         self.db.write_behind(move |c| store::project_upsert(c, &stored), |_| {});
         self.publish(None, json!({"t": "project", "project": project}), None);
+        self.place_sessions(worker_id);
         self.send_projects(worker_id);
         Ok(project)
     }
@@ -647,14 +684,17 @@ impl Hub {
         let Some(worker) = self.worker(worker_id).filter(|w| w.online) else { return };
         let projects: Vec<ProjectRow> = self.projects.read().unwrap().values().filter(|p| p.worker_id == worker_id).cloned().collect();
         let now = now_ms();
-        let have: HashSet<(String, String)> = self
-            .sessions
-            .read()
-            .unwrap()
-            .values()
-            .filter(|s| s.worker_id == worker_id)
-            .filter_map(|s| Some((s.spec.backend.clone(), s.spec.resume.clone()?)))
-            .collect();
+        let mut have: HashSet<(String, String)> = HashSet::new();
+        // Sessions each project shows: coding sessions that are not archived.
+        let mut shown: HashMap<String, usize> = HashMap::new();
+        for session in self.sessions.read().unwrap().values().filter(|s| s.worker_id == worker_id) {
+            if let Some(resume) = &session.spec.resume {
+                have.insert((session.spec.backend.clone(), resume.clone()));
+            }
+            if let (Some(project), None, SessionKind::Coding) = (&session.project_id, session.archived_at, session.kind) {
+                *shown.entry(project.clone()).or_default() += 1;
+            }
+        }
         let mut seen = HashSet::new();
         for mut found in conversations.into_iter().take(FOUND_PER_MESSAGE) {
             // What a worker says is checked like everything else it says.
@@ -676,8 +716,11 @@ impl Hub {
             let title = if found.title.trim().is_empty() { "Conversation from the terminal".to_owned() } else { found.title };
             let mut session =
                 new_row(worker_id, Some(project.id.clone()), spec.clone(), None, title, false, found.created_at.clamp(0, updated_at.max(1)), updated_at);
-            if now - updated_at > FOUND_ARCHIVED_AFTER {
+            let shown = shown.entry(project.id.clone()).or_default();
+            if now - updated_at > FOUND_ARCHIVED_AFTER && *shown >= FOUND_SHOWN {
                 session.archived_at = Some(now);
+            } else {
+                *shown += 1;
             }
             self.sessions.write().unwrap().insert(session.id.clone(), session.clone());
             let stored = session.clone();

@@ -35,8 +35,11 @@ pub const FOUND_PER_TICK: usize = 2 * FOUND_BATCH;
 const CHUNK: u64 = 4 * 1024 * 1024;
 /// A transcript line longer than this is skipped (a pasted file, an image).
 const MAX_LINE: usize = 16 * 1024 * 1024;
-/// What is read of a transcript to describe it.
+/// What is read of a transcript to describe it: this much, and on to the
+/// second bound while nothing was said yet (a conversation can open with
+/// megabytes of tool output, when its beginning was compacted away).
 const HEAD: u64 = 512 * 1024;
+const HEAD_MAX: u64 = 8 * 1024 * 1024;
 
 /// One trace event made from a transcript entry.
 #[derive(Debug, Clone, PartialEq)]
@@ -166,10 +169,22 @@ pub fn read(path: &Path, offset: u64, importer: &mut Importer) -> std::io::Resul
     }
 }
 
-/// The first lines of a transcript (at most [`HEAD`] bytes), parsed.
-pub fn head(path: &Path) -> Vec<Value> {
-    let Ok(file) = std::fs::File::open(path) else { return Vec::new() };
-    std::io::BufReader::new(file.take(HEAD)).split(b'\n').map_while(Result::ok).filter_map(|line| serde_json::from_slice(&line).ok()).collect()
+/// Go through the first entries of a transcript. `entry` says whether what
+/// it looks for has been found, which decides how far to read ([`HEAD`]).
+pub fn head(path: &Path, mut entry: impl FnMut(&Value) -> bool) {
+    let Ok(file) = std::fs::File::open(path) else { return };
+    let mut reader = std::io::BufReader::new(file.take(HEAD_MAX));
+    let (mut at, mut found, mut line) = (0, false, Vec::new());
+    while at < if found { HEAD } else { HEAD_MAX } {
+        line.clear();
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => return,
+            Ok(read) => at += read as u64,
+        }
+        if let Ok(value) = serde_json::from_slice(&line) {
+            found = entry(&value);
+        }
+    }
 }
 
 /// The time of the last entry that has one, from the end of a transcript.

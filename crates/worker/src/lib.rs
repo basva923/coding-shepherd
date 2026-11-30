@@ -26,6 +26,7 @@ pub mod rpc;
 pub mod session;
 pub mod tls;
 pub mod update;
+mod workspace;
 
 pub use backend::{BoxFuture, ToolDef, ToolHost, ToolResult};
 
@@ -115,6 +116,8 @@ pub struct Shared {
     announced: Mutex<HashSet<String>>,
     /// Transcripts imported at the same time.
     pub(crate) imports: Arc<tokio::sync::Semaphore>,
+    /// Have the watcher look now (see [`watch`]).
+    look: Arc<tokio::sync::Notify>,
     /// Agents whose CLI is being updated.
     updating: Mutex<HashSet<String>>,
     watching: AtomicBool,
@@ -335,6 +338,7 @@ impl Worker {
             imports: Arc::new(tokio::sync::Semaphore::new(2)),
             updating: Mutex::new(HashSet::new()),
             watching: AtomicBool::new(false),
+            look: Arc::default(),
         });
         // Uploads that were cut off by a restart are of no use to anyone.
         let _ = std::fs::remove_dir_all(shared.staging_dir());
@@ -557,7 +561,13 @@ impl Worker {
                     .map(PathBuf::from)
                     .filter(|dir| self.shared.check_project(dir).is_ok())
                     .collect();
-                *self.shared.projects.lock().unwrap() = dirs;
+                let before = std::mem::replace(&mut *self.shared.projects.lock().unwrap(), dirs);
+                if before != *self.shared.projects.lock().unwrap() {
+                    // What the server had no project for then, it may have
+                    // one for now; and whoever added one is waiting for it.
+                    self.shared.announced.lock().unwrap().clear();
+                    self.shared.look.notify_one();
+                }
             }
             ToWorker::Ping => self.shared.send(ToServer::Pong),
             // Handshake messages and the order to uninstall are for the link:
@@ -738,13 +748,15 @@ impl Worker {
     }
 }
 
-/// Look at the agents' conversations every [`external::TICK`] for as long as
-/// the worker exists: sync the sessions whose transcript changed, and
+/// Look at the agents' conversations every [`external::TICK`], and when the
+/// projects change, for as long as the worker exists: sync the sessions whose transcript changed, and
 /// report the conversations it has no session for.
 async fn watch(worker: std::sync::Weak<Worker>) {
     let mut state = Watch::default();
     loop {
-        tokio::time::sleep(external::TICK).await;
+        // Only the signal is held while waiting, not the worker.
+        let Some(look) = worker.upgrade().map(|w| w.shared.look.clone()) else { return };
+        let _ = tokio::time::timeout(external::TICK, look.notified()).await;
         let Some(worker) = worker.upgrade() else { return };
         let shared = worker.shared.clone();
         let Ok((back, (changed, found))) = tokio::task::spawn_blocking(move || {

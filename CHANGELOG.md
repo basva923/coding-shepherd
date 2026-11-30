@@ -23,6 +23,26 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- **Copilot's MCP servers.** Copilot sessions have the MCP servers the
+  Copilot CLI has in a terminal: GitHub's built-in server and the
+  repository's own were missing. Before a repository's are
+  started, the session asks whether you trust the folder and lists what would
+  run; Copilot remembers the answer. Copilot also gets the environment of
+  your shell, so servers are found and configured when the worker runs as a
+  service, and a server that fails or needs a sign-in says so.
+- **Adding a project that already has conversations.** The last five
+  conversations of a project are shown however old they are; they all
+  arrived archived, so an old project looked empty. A project that has
+  only archived sessions shows those when you choose it.
+- A project that was removed and added again has its sessions back, and a
+  project added inside another one gets the sessions held in its folder.
+- Conversations come along within a second of adding a project, instead of
+  up to ten, and none are left out any more because their beginning was
+  compacted away, their first message had no words, or (Copilot) they were
+  seen while being created.
+- An imported Claude Code conversation includes the messages typed while
+  the agent was working, and its usage is not counted twice when tools ran
+  side by side.
 - A Copilot process a worker had replaced (after a sign-in or a change of
   the proxy settings) kept running.
 

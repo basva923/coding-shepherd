@@ -102,7 +102,7 @@ export function Nav({ route, collapsed, open, onNew, onNavigate }: Props) {
   const connection = useStore((s) => s.connection);
   const prefs = usePrefs();
   const [query, setQuery] = useState('');
-  const [showArchived, setShowArchived] = useState(false);
+  const [archivedOpen, setArchivedOpen] = useState<boolean | null>(null);
   const now = useNow();
   const activeId = route.page === 'session' ? route.id : '';
 
@@ -129,6 +129,8 @@ export function Nav({ route, collapsed, open, onNew, onNavigate }: Props) {
     [sessions, only],
   );
 
+  // A project with nothing but history shows it, unless it was closed.
+  const showArchived = archivedOpen ?? (!!only && attention.length + working.length + rest.length === 0);
   const shepherd = orchestrators[0];
   const offlineWorkers = Object.values(workers).filter((w) => !w.online).length;
   const destinations: { path: string; page: Route['page']; label: string; icon: IconName; badge?: number }[] = [
@@ -285,7 +287,7 @@ export function Nav({ route, collapsed, open, onNew, onNavigate }: Props) {
             )}
             {archived.length > 0 && (
               <>
-                <button type="button" className="nav-label" onClick={() => setShowArchived(!showArchived)} aria-expanded={showArchived}>
+                <button type="button" className="nav-label" onClick={() => setArchivedOpen(!showArchived)} aria-expanded={showArchived}>
                   Archived <span>{archived.length}</span>
                 </button>
                 {showArchived && archived.map((session) => item(session, false))}

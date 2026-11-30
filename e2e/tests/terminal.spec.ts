@@ -47,7 +47,8 @@ test.describe('conversations from the terminal', () => {
   const repo = makeRepo('terminal');
   const claudeDir = path.join(TMP, `claude-terminal-${Date.now().toString(36)}`);
   const recent = conversation(claudeDir, repo);
-  const old = conversation(claudeDir, repo);
+  const older = [1, 2, 3, 4, 5].map(() => conversation(claudeDir, repo));
+  const inner = path.join(repo, 'packages', 'inner');
   const elsewhere = conversation(claudeDir, makeRepo('elsewhere'));
   let worker = '';
   let session = '';
@@ -60,7 +61,8 @@ test.describe('conversations from the terminal', () => {
   test('the conversations already held in a project come along with it', async ({ page, request }) => {
     recent.say(2 * 24 * 60, 'add a health check endpoint', 'Added a /health endpoint.');
     recent.write(2 * 24 * 60, [{ type: 'custom-title', customTitle: 'Health check' }]);
-    old.say(40 * 24 * 60, 'tidy the README', 'Tidied.');
+    older.forEach((old, i) => old.say((40 + i) * 24 * 60, `old task ${i + 1}`, 'Done.'));
+    fs.mkdirSync(inner, { recursive: true });
     elsewhere.say(60, 'not in this project', 'Right.');
 
     const { command } = await api<{ command: string }>(request, 'post', '/api/workers/enroll', { name: 'terminal box' });
@@ -70,22 +72,34 @@ test.describe('conversations from the terminal', () => {
       CLAUDE_CONFIG_DIR: claudeDir,
     }).id;
 
-    await expect.poll(async () => (await sessionsOf(request)).map((s) => s.title).sort(), { timeout: 30_000 }).toEqual(['Health check', 'tidy the README']);
+    await expect.poll(async () => (await sessionsOf(request)).map((s) => s.title).sort(), { timeout: 30_000 }).toEqual(['Health check', 'old task 1', 'old task 2', 'old task 3', 'old task 4', 'old task 5']);
     const rows = await sessionsOf(request);
     const health = rows.find((s) => s.title === 'Health check')!;
     session = health.id;
     expect(health.spec).toMatchObject({ backend: 'claude', resume: recent.id });
-    // Old history arrives archived; nothing outside the project arrives.
+    // Nothing outside the project arrives. The last few conversations are
+    // shown, however old; the rest of the history arrives archived.
     const projects = (await api<{ projects: { id: string; dir: string }[] }>(request, 'get', '/api/projects')).projects;
     expect(projects.find((p) => p.id === health.project_id)?.dir).toBe(repo);
-    expect(rows.find((s) => s.title === 'tidy the README')!.archived_at).toBeTruthy();
-    expect(health.archived_at).toBeNull();
+    expect(rows.filter((s) => s.archived_at).map((s) => s.title)).toEqual(['old task 5']);
     await expect.poll(async () => (await sessionsOf(request)).find((s) => s.id === session)?.state).toBe('idle');
 
     await openSession(page, session);
     const asked = page.locator('.msg-user').filter({ hasText: 'add a health check endpoint' });
     await expect(asked).toContainText('in the terminal');
     await expect(page.locator('.msg-assistant').filter({ hasText: 'Added a /health endpoint.' })).toBeVisible();
+  });
+
+  test('a message typed while the agent was working is part of the conversation', async ({ page, request }) => {
+    const busy = conversation(claudeDir, repo);
+    busy.write(5, [
+      { type: 'user', message: { role: 'user', content: 'start the long task' } },
+      { type: 'attachment', attachment: { type: 'queued_command', prompt: 'also update the docs', commandMode: 'prompt', origin: { kind: 'human' } } },
+      { type: 'assistant', message: { id: 'msg_busy', model: 'claude-sonnet-5-5', role: 'assistant', content: [{ type: 'text', text: 'Both done.' }], usage: { input_tokens: 5, output_tokens: 9 } } },
+    ]);
+    await expect.poll(async () => (await sessionsOf(request)).some((s) => s.spec.resume === busy.id), { timeout: 30_000 }).toBe(true);
+    await openSession(page, (await sessionsOf(request)).find((s) => s.spec.resume === busy.id)!.id);
+    await expect(page.locator('.msg-user').filter({ hasText: 'also update the docs' })).toContainText('in the terminal');
   });
 
   test('it is continued here, and what is done in the terminal afterwards follows', async ({ page, request }) => {
@@ -123,6 +137,34 @@ test.describe('conversations from the terminal', () => {
     fs.rmSync(record);
     await send(page, 'one more thing');
     await expect(page.locator('.msg-assistant').filter({ hasText: 'Claude heard: one more thing' })).toBeVisible();
+
+  });
+
+  test('a project added again, or inside another one, has its conversations', async ({ page, request }) => {
+    const within = conversation(claudeDir, inner);
+    within.say(90, 'work on the inner package', 'Done.');
+    const project = async (dir: string) => (await api<{ projects: { id: string; dir: string }[] }>(request, 'get', '/api/projects')).projects.find((p) => p.dir === dir)?.id;
+    const home = async (native: string) => (await sessionsOf(request)).find((s) => s.spec.resume === native)?.project_id;
+    const outer = (await project(repo))!;
+    await expect.poll(() => home(within.id), { timeout: 30_000 }).toBe(outer);
+
+    // A project inside it takes what was held in its folder.
+    const nested = await api<{ id: string }>(request, 'post', '/api/projects', { worker_id: worker, dir: inner });
+    await expect.poll(() => home(within.id)).toBe(nested.id);
+    expect(await home(recent.id)).toBe(outer);
+
+    // Removed and added again, a project has its sessions back (archived, as
+    // removing it left them), and choosing it shows them.
+    const before = (await sessionsOf(request)).length;
+    await api(request, 'delete', `/api/projects/${outer}`);
+    const again = await api<{ id: string; name: string }>(request, 'post', '/api/projects', { worker_id: worker, dir: repo, name: 'Terminal again' });
+    expect(again.id).not.toBe(outer);
+    await expect.poll(() => home(recent.id)).toBe(again.id);
+    expect(await home(within.id)).toBe(nested.id);
+    expect((await sessionsOf(request)).length).toBe(before);
+    await page.goto('/#/projects');
+    await page.locator('.card').filter({ hasText: 'Terminal again' }).getByTitle('Show its sessions on the board').click();
+    await expect(page.locator('.nav-item-archived').filter({ hasText: 'Health check' })).toBeVisible();
 
     // Leave no offline worker behind for the tests that count them.
     stopWorkers();

@@ -11,7 +11,7 @@ use tokio::process::Command;
 /// Asking a CLI something takes a second or two.
 pub const QUICK: Duration = Duration::from_secs(30);
 /// Output kept of one run; the rest is read and dropped.
-const MAX_OUTPUT: usize = 64 * 1024;
+const MAX_OUTPUT: usize = 256 * 1024;
 
 pub struct Output {
     /// It exited with success.
@@ -69,6 +69,54 @@ pub async fn run(program: &str, args: &[&str], limit: Duration) -> Result<Output
     }
 }
 
+/// The environment of a terminal on this machine, as far as this process does
+/// not have it: a service starts with next to nothing, while the MCP servers
+/// an agent starts are found on the `PATH` and configured by the variables of
+/// the person's shell. Asked of their shell itself, as a terminal would start
+/// it; empty when there is none to ask or it does not answer.
+pub async fn shell_env() -> Vec<(String, String)> {
+    // Started from a terminal, this process has it already (and an
+    // interactive shell would fight over that terminal).
+    if std::fs::File::open("/dev/tty").is_ok() {
+        return Vec::new();
+    }
+    let Some(shell) = std::env::var("SHELL").ok().filter(|shell| Path::new(shell).is_absolute() && Path::new(shell).is_file()) else { return Vec::new() };
+    // What the shell's own start-up files print stays outside the marks.
+    let mark = format!("shepherd-{}", shepherd_protocol::enc::random_b32(16));
+    let script = format!("echo {mark}; env -0; echo {mark}");
+    match run(&shell, &["-i", "-l", "-c", &script], Duration::from_secs(10)).await {
+        Ok(out) => {
+            let own: std::collections::HashMap<String, String> = std::env::vars().collect();
+            parse_env(&out.stdout, &mark, &own)
+        }
+        Err(e) => {
+            shepherd_protocol::warn!("cannot read the environment of {shell}: {e}");
+            Vec::new()
+        }
+    }
+}
+
+/// The variables printed between two marks that `own` lacks. The shell's
+/// `PATH` comes first, then what only this process has on its own.
+fn parse_env(text: &str, mark: &str, own: &std::collections::HashMap<String, String>) -> Vec<(String, String)> {
+    const NOT: [&str; 6] = ["PWD", "OLDPWD", "SHLVL", "_", "TERM", crate::JOIN_KEY_VAR];
+    let Some((_, rest)) = text.split_once(mark) else { return Vec::new() };
+    let Some((env, _)) = rest.trim_start_matches(['\r', '\n']).rsplit_once(mark) else { return Vec::new() };
+    env.split('\0')
+        .filter_map(|entry| entry.split_once('='))
+        .filter(|(name, _)| !name.is_empty() && !name.contains(char::is_whitespace) && !NOT.contains(name))
+        .filter_map(|(name, value)| match own.get(name) {
+            None => Some((name.to_owned(), value.to_owned())),
+            Some(ours) if name == "PATH" => {
+                let mut dirs: Vec<&str> = value.split(':').collect();
+                dirs.extend(ours.split(':').filter(|dir| !value.split(':').any(|known| known == *dir)));
+                Some(("PATH".into(), dirs.join(":")))
+            }
+            Some(_) => None,
+        })
+        .collect()
+}
+
 /// The version a CLI says it is.
 pub async fn version(program: &str) -> Option<String> {
     let out = run(program, &["--version"], QUICK).await.ok().filter(|out| out.ok)?;
@@ -92,6 +140,15 @@ fn parse_version(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_terminals_environment_adds_to_this_one() {
+        let own = [("PATH", "/usr/bin:/opt/worker"), ("HOME", "/home/me")].map(|(k, v)| (k.to_owned(), v.to_owned())).into();
+        let text = "Welcome!\nMARK\nPATH=/home/me/.nvm/bin:/usr/bin\0HOME=/elsewhere\0TOKEN=a=b\nc\0SHLVL=2\0MARK\nbye";
+        let expected = [("PATH", "/home/me/.nvm/bin:/usr/bin:/opt/worker"), ("TOKEN", "a=b\nc")];
+        assert_eq!(parse_env(text, "MARK", &own), expected.map(|(k, v)| (k.to_owned(), v.to_owned())));
+        assert!(parse_env("MARK\nTOKEN=cut off", "MARK", &own).is_empty(), "an answer without its end is none");
+    }
 
     #[test]
     fn versions_are_found_in_what_the_clis_print() {

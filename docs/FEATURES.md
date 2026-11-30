@@ -75,6 +75,11 @@ here has an end-to-end test (named in brackets; `smoke` is
 - Full-text search across all transcripts [layout, smoke].
 - Traces survive disconnects and restarts of worker or server without gaps
   or duplicates [smoke].
+- **Copilot's MCP servers, as in a terminal**: GitHub's own, yours, those of
+  plugins and the repository's. A repository that would start programs is
+  asked about first, as the Copilot CLI does: the session lists what it
+  would run and waits for you; Copilot remembers the folder. A server that
+  does not start or needs a sign-in is a note in the trace [copilot].
 - **Use the agent's own CLI next to Shepherd.** A conversation continued in
   a terminal (`claude --resume`, `copilot --resume`) shows up in its session
   within seconds, marked "in the terminal", and the next message from
@@ -170,8 +175,9 @@ here has an end-to-end test (named in brackets; `smoke` is
 - **Conversations already there come along.** A project brings in the
   Claude Code and GitHub Copilot conversations held in its folder — when it
   is added, and whenever one is started in a terminal later — with their
-  history, times and titles; ones not used for a week arrive archived
-  [terminal].
+  history, times and titles. Ones not used for a week arrive archived,
+  except the last five of a project. A project added again, or inside
+  another one, has the sessions of its folder [terminal].
 - Sessions from before projects existed are sorted into projects made from
   the folders they ran in [unit test in `db.rs`].
 

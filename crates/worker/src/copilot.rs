@@ -10,7 +10,7 @@ use crate::backend::{BackendEvent, EventSink, ToolDef, ToolHost};
 use crate::rpc::{Incoming, RpcClient, RpcError};
 use serde_json::{Value, json};
 use shepherd_protocol::{BackendInfo, CommandInfo, Delivery, LoginPrompt, ModelInfo, PermissionMode, SessionKind, SessionSpec, SessionState, kind};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -48,6 +48,11 @@ pub struct CopilotHub {
     conn: tokio::sync::Mutex<Option<Conn>>,
     /// The device sign-in in progress, if any.
     login: Mutex<Option<String>>,
+    /// Folders the person chose not to trust: not asked about again while
+    /// this worker runs.
+    declined: Arc<Mutex<HashSet<String>>>,
+    /// Trouble with MCP servers that is in a trace already.
+    noted: Arc<Mutex<HashSet<String>>>,
 }
 
 fn is_authenticated(status: &Value) -> bool {
@@ -56,7 +61,13 @@ fn is_authenticated(status: &Value) -> bool {
 
 impl CopilotHub {
     pub fn new(program: Option<String>) -> Self {
-        Self { program: program.unwrap_or_else(find_program), conn: tokio::sync::Mutex::new(None), login: Mutex::new(None) }
+        Self {
+            program: program.unwrap_or_else(find_program),
+            conn: tokio::sync::Mutex::new(None),
+            login: Mutex::new(None),
+            declined: Arc::default(),
+            noted: Arc::default(),
+        }
     }
 
     /// Forget the CLI process if no session uses it, so the next call starts
@@ -93,7 +104,9 @@ impl CopilotHub {
     /// Start a process and ask it what it is.
     async fn start(&self, extra: &[&str]) -> Result<(Arc<RpcClient>, mpsc::UnboundedReceiver<Incoming>, Value), String> {
         // The agent reaches its model through the same proxy as this process.
-        let env = shepherd_protocol::proxy::current().env_vars();
+        // Everything else is as it is in a terminal, for the MCP servers it starts.
+        let mut env = if cfg!(test) { Vec::new() } else { crate::cli::shell_env().await };
+        env.extend(shepherd_protocol::proxy::current().env_vars());
         let args = [&["--server", "--stdio", "--no-auto-update"], extra].concat();
         let (client, incoming) = RpcClient::spawn(&self.program, &args, &env)
             .map_err(|e| format!("cannot start `{}`: {e}. Install the GitHub Copilot CLI and sign in with `copilot login`.", self.program))?;
@@ -284,9 +297,13 @@ impl CopilotHub {
         let (tx, rx) = mpsc::unbounded_channel();
         conn.routes.lock().unwrap().insert(native_id.clone(), tx);
 
-        let params = session_params(&native_id, spec, cwd, &tools, instructions.as_deref());
+        let mut params = session_params(&native_id, spec, cwd, &tools, instructions.as_deref());
+        // Coding sessions have what the CLI has in a terminal: the MCP
+        // servers (its own, the person's and the repository's), skills and
+        // hooks. The CLI keeps to folders that are trusted.
+        params["enableConfigDiscovery"] = json!(spec.kind == SessionKind::Coding);
         let method = if resume.is_some() { "session.resume" } else { "session.create" };
-        if let Err(e) = conn.client.call_timeout(method, params, Duration::from_secs(90)).await {
+        if let Err(e) = conn.client.call_timeout(method, params.clone(), Duration::from_secs(90)).await {
             conn.routes.lock().unwrap().remove(&native_id);
             return Err(format!("{method} failed: {e}"));
         }
@@ -304,9 +321,49 @@ impl CopilotHub {
             spec: spec.clone(),
             cwd: cwd.to_owned(),
             host: host.clone(),
+            noted: self.noted.clone(),
         });
-        tokio::spawn(pump(shared.clone(), rx, sink, host));
-        Ok(CopilotSession { shared, routes: conn.routes })
+        tokio::spawn(pump(shared.clone(), rx, sink.clone(), host));
+        let gate = self.trust_gate(&shared, method, params).await;
+        if let Some(gate) = &gate {
+            let _ = sink.send(BackendEvent::Persist {
+                kind: kind::PERMISSION,
+                data: json!({"id": gate.request_id, "kind": "trust", "title": format!("Trust {}?", gate.folder), "detail": gate.detail}),
+            });
+            let _ = sink.send(BackendEvent::State(SessionState::Waiting, Some("permission".into())));
+        }
+        Ok(CopilotSession { shared, routes: conn.routes, gate: Mutex::new(gate), declined: self.declined.clone() })
+    }
+
+    /// The question the CLI asks in its terminal before it works in a folder,
+    /// when the answer makes a difference: the repository brings along what
+    /// starts programs, and the person did not decide about it yet.
+    async fn trust_gate(&self, shared: &Shared, method: &'static str, params: Value) -> Option<TrustGate> {
+        if shared.kind != SessionKind::Coding {
+            return None;
+        }
+        let cwd = std::path::PathBuf::from(&shared.cwd);
+        let found = tokio::task::spawn_blocking(move || crate::workspace::find(&cwd)).await.ok()??;
+        // A worktree has the trust of the folder it was made from.
+        let folder = match &shared.spec.worktree {
+            Some(_) => std::path::Path::new(&shared.spec.cwd).ancestors().nth(found.up)?.to_owned(),
+            None => found.folder.clone(),
+        };
+        let folder = folder.to_string_lossy().into_owned();
+        if self.declined.lock().unwrap().contains(&folder) {
+            return None;
+        }
+        let asked = json!({"sessionId": shared.native_id, "path": found.folder.to_string_lossy()});
+        let answer = shared.client.call_timeout("session.permissions.folderTrust.isTrusted", asked, Duration::from_secs(30)).await.ok()?;
+        if answer.get("trusted").and_then(Value::as_bool) != Some(false) {
+            return None;
+        }
+        let detail = format!(
+            "This folder has configuration that can start programs on this machine when Copilot works here:\n\n{}\n\nApprove to use it; the Copilot CLI then \
+             remembers this folder as trusted. Deny to work without it.",
+            found.what.join("\n")
+        );
+        Some(TrustGate { request_id: shepherd_protocol::enc::new_id("trust"), folder, detail, method, params, held: Vec::new() })
     }
 }
 
@@ -349,9 +406,30 @@ struct Shared {
     spec: SessionSpec,
     cwd: String,
     host: Option<Arc<dyn ToolHost>>,
+    noted: Arc<Mutex<HashSet<String>>>,
 }
 
 impl Shared {
+    /// An MCP server that is not there for the agent, said once until it is.
+    fn mcp_note(&self, data: &Value) -> Option<BackendEvent> {
+        let text = |key: &str| data.get(key).and_then(Value::as_str).unwrap_or_default();
+        let (server, status) = (text("serverName"), text("status"));
+        let key = |status: &str| format!("{} {status} {server}", self.native_id);
+        let mut noted = self.noted.lock().unwrap();
+        let said = match status {
+            "failed" => format!("The MCP server \"{server}\" is not available: {}", non_empty(truncate(text("error"), 400), "it failed to start")),
+            "needs-auth" => format!("The MCP server \"{server}\" needs a sign-in: run `copilot` in a terminal on this machine and enter /mcp auth {server}"),
+            "connected" => {
+                noted.remove(&key("failed"));
+                noted.remove(&key("needs-auth"));
+                return None;
+            }
+            _ => return None,
+        };
+        (self.kind == SessionKind::Coding && noted.insert(key(status)))
+            .then(|| BackendEvent::Persist { kind: kind::INFO, data: json!({"sub": "mcp", "text": said}) })
+    }
+
     fn command_allowed(&self, name: &str) -> bool {
         match self.kind {
             SessionKind::Orchestrator => ORCHESTRATOR_COMMANDS.contains(&name),
@@ -360,9 +438,25 @@ impl Shared {
     }
 }
 
+/// A session that waits to be told whether its folder is trusted.
+struct TrustGate {
+    request_id: String,
+    /// The folder the question is about.
+    folder: String,
+    detail: String,
+    /// How the session was opened; it is opened anew once the folder is
+    /// trusted, as configuration is read when a session starts.
+    method: &'static str,
+    params: Value,
+    /// What was said in the meantime.
+    held: Vec<(String, Delivery)>,
+}
+
 pub struct CopilotSession {
     shared: Arc<Shared>,
     routes: Routes,
+    gate: Mutex<Option<TrustGate>>,
+    declined: Arc<Mutex<HashSet<String>>>,
 }
 
 impl CopilotSession {
@@ -376,6 +470,10 @@ impl CopilotSession {
     }
 
     pub async fn send(&self, text: &str, mode: Delivery) -> Result<(), String> {
+        if let Some(gate) = self.gate.lock().unwrap().as_mut() {
+            gate.held.push((text.to_owned(), mode));
+            return Ok(());
+        }
         let mode = match mode {
             Delivery::Enqueue => "enqueue",
             Delivery::Steer => "immediate",
@@ -384,6 +482,10 @@ impl CopilotSession {
     }
 
     pub async fn abort(&self) -> Result<(), String> {
+        if self.gate.lock().unwrap().take().is_some() {
+            let _ = self.shared.sink.send(BackendEvent::State(SessionState::Idle, None));
+            return Ok(());
+        }
         self.call("session.abort", json!({})).await.map(drop)
     }
 
@@ -412,6 +514,9 @@ impl CopilotSession {
         let name = name.trim_start_matches('/').to_lowercase();
         if !self.shared.command_allowed(&name) {
             return Err(format!("/{name} is not available in this session"));
+        }
+        if self.gate.lock().unwrap().is_some() {
+            return Err("answer first whether this folder is trusted".into());
         }
         let (shared, input) = (self.shared.clone(), input.to_owned());
         tokio::spawn(async move {
@@ -472,10 +577,55 @@ impl CopilotSession {
 
     /// True while the agent is blocked on a permission decision or an answer.
     pub fn is_waiting(&self) -> bool {
-        !self.shared.pending.lock().unwrap().is_empty()
+        !self.shared.pending.lock().unwrap().is_empty() || self.gate.lock().unwrap().is_some()
     }
 
-    pub async fn permission(&self, request_id: &str, allow: bool, _by: &str) -> Result<(), String> {
+    /// The person decided about the folder.
+    async fn decide_trust(&self, gate: TrustGate, allow: bool) -> Result<(), String> {
+        let call =
+            async |method: &str, params: Value| self.shared.client.call_timeout(method, params, Duration::from_secs(90)).await.map_err(|e| e.to_string());
+        let mut outcome = Ok(());
+        if allow {
+            let id = json!({"sessionId": self.shared.native_id});
+            let trust = json!({"sessionId": self.shared.native_id, "path": gate.folder});
+            outcome = async {
+                call("session.permissions.folderTrust.addTrusted", trust).await?;
+                call("session.destroy", id).await?;
+                call(gate.method, gate.params).await.map(drop)
+            }
+            .await;
+        } else {
+            self.declined.lock().unwrap().insert(gate.folder);
+        }
+        let after = match &outcome {
+            Err(e) => Some(BackendEvent::State(SessionState::Error, Some(format!("the folder could not be trusted: {e}")))),
+            Ok(()) if gate.held.is_empty() => Some(BackendEvent::State(SessionState::Idle, None)),
+            Ok(()) => None,
+        };
+        if let Some(after) = after {
+            let _ = self.shared.sink.send(after);
+        }
+        outcome?;
+        for (text, mode) in gate.held {
+            self.send(&text, mode).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn permission(&self, request_id: &str, allow: bool, by: &str) -> Result<(), String> {
+        let gate = {
+            let mut gate = self.gate.lock().unwrap();
+            let asked = gate.as_ref().is_some_and(|gate| gate.request_id == request_id);
+            // It lets a repository run programs from now on: more than any
+            // one request, and no agent's to decide.
+            if asked && allow && by == "orchestrator" {
+                return Err("whether a folder is trusted is the user's own decision".into());
+            }
+            if asked { gate.take() } else { None }
+        };
+        if let Some(gate) = gate {
+            return self.decide_trust(gate, allow).await;
+        }
         {
             let mut pending = self.shared.pending.lock().unwrap();
             let Some(index) = pending.permissions.iter().position(|id| id == request_id) else {
@@ -706,6 +856,11 @@ async fn pump(shared: Arc<Shared>, mut rx: mpsc::UnboundedReceiver<Incoming>, si
                 match name {
                     "permission.requested" => on_permission(&shared, &sink, &data),
                     "external_tool.requested" => on_tool_call(&shared, &host, &data),
+                    "session.mcp_server_status_changed" => {
+                        if let Some(note) = shared.mcp_note(&data) {
+                            let _ = sink.send(note);
+                        }
+                    }
                     "assistant.turn_start" => {
                         turn_failed = false;
                         let _ = sink.send(BackendEvent::State(SessionState::Running, None));
@@ -1027,7 +1182,7 @@ pub struct Workspace {
 }
 
 /// What is known of each conversation directory, so a directory is read once.
-pub type DirCache = HashMap<String, Option<Workspace>>;
+pub type DirCache = HashMap<String, Workspace>;
 
 /// `key: value` lines of a flat YAML file (all `workspace.yaml` holds).
 fn workspace(dir: &std::path::Path) -> Option<Workspace> {
@@ -1059,8 +1214,15 @@ pub(crate) fn conversations(roots: &[std::path::PathBuf], cache: &mut DirCache) 
         if !is_session_id(&id) {
             continue;
         }
-        let known = cache.entry(id.clone()).or_insert_with(|| workspace(&entry.path()));
-        let Some(known) = known.as_ref().filter(|w| !w.ours) else { continue };
+        // Kept once it says where the conversation runs: a directory may be
+        // seen before the CLI has written that down.
+        if !cache.contains_key(&id) {
+            match workspace(&entry.path()).filter(|w| !w.cwd.is_empty()) {
+                Some(space) => cache.insert(id.clone(), space),
+                None => continue,
+            };
+        }
+        let Some(known) = cache.get(&id).filter(|w| !w.ours) else { continue };
         if roots.iter().any(|root| std::path::Path::new(&known.cwd).starts_with(root)) {
             let events = entry.path().join("events.jsonl");
             if events.is_file() {
@@ -1075,13 +1237,17 @@ pub(crate) fn conversations(roots: &[std::path::PathBuf], cache: &mut DirCache) 
 /// when nothing was said in it yet.
 pub(crate) fn describe(native_id: &str, events: &std::path::Path) -> Option<shepherd_protocol::FoundConversation> {
     let space = workspace(events.parent()?)?;
-    let first = crate::external::head(events)
-        .into_iter()
-        .find(|e| e.get("type").and_then(Value::as_str) == Some("user.message"))?
-        .pointer("/data/content")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .filter(|t| !t.trim().is_empty())?;
+    let mut first = String::new();
+    crate::external::head(events, |entry| {
+        if first.is_empty() && entry.get("type").and_then(Value::as_str) == Some("user.message") {
+            let text = entry.pointer("/data/content").and_then(Value::as_str).unwrap_or_default();
+            first = text.trim().to_owned();
+        }
+        !first.is_empty()
+    });
+    if first.is_empty() {
+        return None;
+    }
     Some(shepherd_protocol::FoundConversation {
         backend: "copilot".into(),
         native_id: native_id.to_owned(),
@@ -1409,7 +1575,9 @@ mod tests {
         )
         .unwrap();
         let events = dir.join("events.jsonl");
-        std::fs::write(&events, format!("{}\n", json!({"type": "user.message", "data": {"content": "add a test"}}))).unwrap();
+        // The first message may be an attachment without words.
+        let said = |text: &str| json!({"type": "user.message", "data": {"content": text}});
+        std::fs::write(&events, format!("{}\n{}\n", said(""), said("add a test"))).unwrap();
         let found = describe("0b760a22-5b4f-40b0-809e-7ea15fef5edf", &events).unwrap();
         assert_eq!((found.cwd.as_str(), found.title.as_str()), ("/work/app", "Add a test"));
         assert_eq!(found.created_at, crate::external::parse_time("2026-11-27T10:00:00Z").unwrap());

@@ -143,6 +143,41 @@ sequence number. Everything else is derived:
 - **One process per worker**, enforced with a file lock: two processes with
   one identity would keep replacing each other's connection.
 
+## Copilot as in a terminal
+
+A coding session has what the Copilot CLI has in a terminal in the same
+folder. Three things are different for a program that drives the CLI, and
+are made the same:
+
+- **Configuration discovery.** A session opened over the protocol has the
+  person's own MCP servers and their plugins' only, unless
+  `enableConfigDiscovery` is set, as the CLI does for itself. With it come
+  GitHub's built-in server and what the repository brings (`.mcp.json`,
+  `.github/mcp.json`, skills, hooks). Shepherd's own conversations and side
+  questions go without.
+- **Folder trust.** The CLI uses nothing from a repository that starts
+  programs until the person trusts the folder, and asks in its terminal. It
+  cannot ask over the protocol, so a session asks, as a permission request
+  (`TrustGate`). Only when it matters: there is such configuration
+  (`workspace.rs` looks, and lists what would be started) and the CLI says
+  the folder is not trusted. The first message waits for the answer. An
+  approval is recorded with the CLI (its `trustedFolders`, so its terminal
+  and worktrees of the folder know too) and the session is opened anew, as
+  configuration is read when one starts; a denial holds while the worker
+  runs. It is not a tool request: approving tools automatically does not
+  approve it, and Shepherd cannot.
+- **Environment.** A service starts with next to no environment, while MCP
+  servers are found on the `PATH` (`npx`, `uvx`) and configured by variables
+  (`${TOKEN}`). The CLI is started with what the person's login shell adds
+  (`cli::shell_env`, as editors do); what the worker has itself stays, and
+  a shell that does not answer within ten seconds is left out.
+
+The CLI starts a session's servers with its first turn. One that fails or
+needs a sign-in is a note in the trace, once until it connects. An MCP
+server's sign-in happens in the CLI's terminal (`/mcp auth`), since it ends
+in a browser on that machine; the CLI keeps it for sessions here as well.
+Not there: forms an MCP server asks to be filled in (elicitation).
+
 ## Claude Code
 
 `claude.rs` runs `claude -p --input-format stream-json --output-format
@@ -189,24 +224,33 @@ backend module reads its own format).
 
 - **Discovery.** The server tells a worker the folders of its projects
   (`ToWorker::Projects`, after every connect and whenever they change). The
-  worker looks in them every ten seconds for conversations it has no
-  session for, and reports them (`ToServer::Found`), the newest first and a
+  worker looks in them at once when they change, and every ten seconds,
+  for conversations it has no session for, and reports them (`ToServer::Found`), the newest first and a
   bounded number at a time.
   The server creates a session for each (it hands out session ids, checks
   what a worker says, and skips conversations it already has) and starts
   it with `SessionSpec::resume`: the agent's own conversation id. The
   session actor then imports the transcript. The session belongs to the
-  project its folder is in (the nearest one, when projects nest). A
-  conversation not used for a week arrives archived: it is history, already
-  seen where it was held. A worker without projects discovers nothing:
+  project its folder is in (the nearest one, when projects nest), also
+  when that project is made later: a project added inside another takes
+  the sessions of its folder, and one added again has the sessions back
+  that its removal left without a project (`place_sessions`). A
+  conversation not used for a week arrives archived (it is history, already
+  seen where it was held), unless its project shows fewer than five
+  sessions: an old project would otherwise look as if nothing came along.
+  A conversation counts when someone or the agent spoke near its start;
+  the start can be megabytes of tool output when the beginning was
+  compacted away, so the search goes on further (but bounded) until then.
+  A worker without projects discovers nothing:
   importing every conversation on a machine is not what joining a worker
   means. Shepherd's own Copilot conversations (marked with
   its client name) are never reported.
 - **Import keeps the trace's meaning.** Transcript entries go through the
   same mappers as the live stream, so an imported conversation looks like
   one held here, with the entries' own times; what a person typed there is
-  a `user` event with source `terminal`. Bookkeeping entries are skipped,
-  as live. Usage is counted once per model message (Claude Code repeats it
+  a `user` event with source `terminal`, also what was typed while the
+  agent worked (Claude Code keeps that as a `queued_command` attachment
+  only). Bookkeeping entries are skipped, as live. Usage is counted once per model message (Claude Code repeats it
   on every block; Copilot's durable `session.usage_record` stands in for
   the live-only `assistant.usage`).
 - **Sync by offset.** Every session records how many bytes of its

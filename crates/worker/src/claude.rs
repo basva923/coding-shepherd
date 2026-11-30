@@ -1229,8 +1229,9 @@ pub(crate) fn conversations(roots: &[PathBuf]) -> Vec<(String, PathBuf)> {
 pub(crate) fn describe(native_id: &str, path: &Path) -> Option<shepherd_protocol::FoundConversation> {
     let mut found = shepherd_protocol::FoundConversation { backend: "claude".into(), native_id: native_id.to_owned(), ..Default::default() };
     let mut said = false;
+    let mut answered = String::new();
     let mut named = String::new();
-    for entry in crate::external::head(path) {
+    crate::external::head(path, |entry| {
         let text = |key: &str| entry.get(key).and_then(Value::as_str).unwrap_or_default().to_owned();
         if found.cwd.is_empty() && !text("cwd").is_empty() {
             found.cwd = text("cwd");
@@ -1241,21 +1242,33 @@ pub(crate) fn describe(native_id: &str, path: &Path) -> Option<shepherd_protocol
         match text("type").as_str() {
             "custom-title" if !text("customTitle").trim().is_empty() => named = text("customTitle"),
             "ai-title" if named.is_empty() => named = text("aiTitle"),
-            "user" if !said && entry.get("isSidechain").and_then(Value::as_bool) != Some(true) => {
+            "user" | "attachment" | "assistant" if !said => {
                 let mut events = Vec::new();
-                Importer::default().entry(&entry, &mut events);
-                if let Some(event) = events.iter().find(|e| e.kind == kind::USER) {
-                    said = true;
-                    found.title = event.data["text"].as_str().unwrap_or_default().to_owned();
+                Importer::default().entry(entry, &mut events);
+                for event in events {
+                    let text = event.data["text"].as_str().unwrap_or_default();
+                    if event.kind == kind::USER {
+                        said = true;
+                        found.title = text.to_owned();
+                        break;
+                    } else if event.kind == kind::ASSISTANT && answered.is_empty() {
+                        answered = text.to_owned();
+                    }
                 }
             }
             _ => {}
         }
+        said
+    });
+    // Its beginning may be gone (compacted): then the agent's first words
+    // say what it is about.
+    if !said {
+        found.title = answered.clone();
     }
     if !named.trim().is_empty() {
         found.title = named;
     }
-    (said && !found.cwd.is_empty()).then_some(found)
+    ((said || !answered.is_empty()) && !found.cwd.is_empty()).then_some(found)
 }
 
 /// Processes that have the conversation open: the CLI records each running
@@ -1303,6 +1316,50 @@ fn typed_command(text: &str) -> Option<String> {
     tag_text(text, "bash-input").map(|command| format!("!{command}"))
 }
 
+/// The text of a message's content: a string, or the text among its blocks.
+fn text_of(content: &Value) -> String {
+    match content {
+        Value::String(text) => text.clone(),
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+            .filter_map(|b| b.get("text")?.as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// Something a person typed in the terminal.
+fn typed(text: String, command: bool, ts: i64) -> crate::external::Imported {
+    let mut data = json!({"text": text, "source": "terminal", "mode": Delivery::Enqueue});
+    if command {
+        data["command"] = json!(true);
+    }
+    crate::external::Imported { ts, kind: kind::USER, data }
+}
+
+/// What a message in the person's place says: their words, or what the CLI
+/// put there itself.
+fn spoken(said: &str, ts: i64) -> Option<crate::external::Imported> {
+    let note = |sub: &str, text: String| crate::external::Imported { ts, kind: kind::INFO, data: json!({"sub": sub, "text": text}) };
+    let trimmed = said.trim();
+    if trimmed.is_empty() || trimmed.starts_with("<local-command-caveat>") {
+        None
+    } else if let Some(command) = typed_command(said) {
+        Some(typed(command, true, ts))
+    } else if trimmed.starts_with("<task-notification>") {
+        // The CLI telling its agent that a background task ended.
+        Some(note("notification", tag_text(said, "summary").unwrap_or_else(|| "A background task ended".into())))
+    } else if trimmed.starts_with("[Request interrupted by user") {
+        Some(note("abort", "Stopped".into()))
+    } else if let Some(output) = local_command_output(said).or_else(|| shell_output(said)) {
+        Some(note("command", output))
+    } else {
+        Some(typed(said.to_owned(), false, ts))
+    }
+}
+
 /// Imports a transcript: `<config>/projects/<project>/<id>.jsonl`, one entry
 /// per line. Model messages are split into one entry per block, each with
 /// the usage of the whole message, so usage is counted once per message.
@@ -1311,6 +1368,8 @@ pub struct Importer {
     mapper: Mapper,
     /// The model message being read: its id, time, model and usage.
     message: Option<(String, i64, Value, Value)>,
+    /// The id of the model message counted last.
+    counted: String,
     last_ts: i64,
     /// The CLI repeats its title entry; a title is recorded when it changes.
     title: String,
@@ -1326,17 +1385,7 @@ impl Importer {
         let ts = entry.get("timestamp").and_then(Value::as_str).and_then(crate::external::parse_time).unwrap_or(self.last_ts);
         self.last_ts = ts;
         let text = |key: &str| entry.get(key).and_then(Value::as_str).unwrap_or_default().to_owned();
-        let typed = |text: String, command: bool| {
-            let mut data = json!({"text": text, "source": "terminal", "mode": Delivery::Enqueue});
-            if command {
-                data["command"] = json!(true);
-            }
-            Imported { ts, kind: kind::USER, data }
-        };
         let kind_of = text("type");
-        if kind_of != "assistant" {
-            self.finish(out);
-        }
         let mapped = |out: &mut Vec<Imported>, mapper: &mut Mapper| {
             for event in mapper.map(entry) {
                 if let BackendEvent::Persist { kind, data } = event {
@@ -1349,33 +1398,24 @@ impl Importer {
                 if entry.get("isCompactSummary").and_then(Value::as_bool) == Some(true) {
                     return;
                 }
-                let said = match entry.pointer("/message/content") {
-                    Some(Value::String(said)) => said.clone(),
-                    Some(Value::Array(blocks)) => {
-                        mapped(out, &mut self.mapper);
-                        blocks
-                            .iter()
-                            .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
-                            .filter_map(|b| b.get("text")?.as_str())
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    }
-                    _ => return,
-                };
-                let note = |sub: &str, text: String| Imported { ts, kind: kind::INFO, data: json!({"sub": sub, "text": text}) };
-                let trimmed = said.trim();
-                if trimmed.is_empty() || trimmed.starts_with("<local-command-caveat>") {
-                } else if let Some(command) = typed_command(&said) {
-                    out.push(typed(command, true));
-                } else if trimmed.starts_with("<task-notification>") {
-                    // The CLI telling its agent that a background task ended.
-                    out.push(note("notification", tag_text(&said, "summary").unwrap_or_else(|| "A background task ended".into())));
-                } else if trimmed.starts_with("[Request interrupted by user") {
-                    out.push(note("abort", "Stopped".into()));
-                } else if let Some(output) = local_command_output(&said).or_else(|| shell_output(&said)) {
-                    out.push(note("command", output));
-                } else {
-                    out.push(typed(said, false));
+                let Some(content) = entry.pointer("/message/content") else { return };
+                if content.is_array() {
+                    mapped(out, &mut self.mapper);
+                }
+                let said = spoken(&text_of(content), ts);
+                // A tool's result may come between the blocks of the model
+                // message that asked for it; something said ends the message.
+                if said.is_some() {
+                    self.finish(out);
+                }
+                out.extend(said);
+            }
+            // Said while the agent was working: the CLI hands it to the agent
+            // along with a tool's result, and keeps it as an attachment only.
+            "attachment" => {
+                let Some(queued) = entry.get("attachment").filter(|a| a.get("type").and_then(Value::as_str) == Some("queued_command")) else { return };
+                if queued.get("isMeta").and_then(Value::as_bool) != Some(true) {
+                    out.extend(queued.get("prompt").and_then(|prompt| spoken(&text_of(prompt), ts)));
                 }
             }
             "assistant" => {
@@ -1383,15 +1423,17 @@ impl Importer {
                 if self.message.as_ref().is_some_and(|(open, ..)| *open != id) {
                     self.finish(out);
                 }
-                if let Some(usage) = entry.pointer("/message/usage") {
-                    let model = entry.pointer("/message/model").cloned().unwrap_or(Value::Null);
+                let model = entry.pointer("/message/model").cloned().unwrap_or(Value::Null);
+                // Words the CLI puts in the model's mouth (a limit reached)
+                // are no model call, and a message is counted once.
+                if let Some(usage) = entry.pointer("/message/usage").filter(|_| model != "<synthetic>" && (id.is_empty() || id != self.counted)) {
                     self.message = Some((id, ts, model, usage.clone()));
                 }
                 mapped(out, &mut self.mapper);
             }
             "system" => match text("subtype").as_str() {
                 "local_command" => match typed_command(&text("content")) {
-                    Some(command) => out.push(typed(command, true)),
+                    Some(command) => out.push(typed(command, true, ts)),
                     None => mapped(out, &mut self.mapper),
                 },
                 "compact_boundary" | "api_retry" | "model_fallback" | "model_refusal_fallback" => mapped(out, &mut self.mapper),
@@ -1410,7 +1452,8 @@ impl Importer {
 
     /// Count the usage of the model message read last.
     pub(crate) fn finish(&mut self, out: &mut Vec<crate::external::Imported>) {
-        let Some((_, ts, model, usage)) = self.message.take() else { return };
+        let Some((id, ts, model, usage)) = self.message.take() else { return };
+        self.counted = id;
         let n = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
         out.push(crate::external::Imported {
             ts,
@@ -1627,9 +1670,20 @@ mod tests {
                 "usage": {"input_tokens": 3, "output_tokens": 40, "cache_read_input_tokens": 100}}}),
             json!({"type": "user", "isSidechain": false, "timestamp": at(4), "message": {"role": "user",
                 "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "ok"}]}, "toolUseResult": {}}),
+            // Two tools in one model message, the first one's result in between;
+            // and what reached the agent while it worked.
+            json!({"type": "assistant", "isSidechain": false, "timestamp": at(4), "message": {"id": "msg_1", "model": "claude-sonnet-5-5", "role": "assistant",
+                "content": [{"type": "tool_use", "id": "toolu_2", "name": "Read", "input": {"file_path": "a"}}],
+                "usage": {"input_tokens": 3, "output_tokens": 40, "cache_read_input_tokens": 100}}}),
+            json!({"type": "attachment", "timestamp": at(4), "attachment": {"type": "queued_command", "prompt": "and the tests", "commandMode": "prompt", "origin": {"kind": "human"}}}),
+            json!({"type": "attachment", "timestamp": at(4), "attachment": {"type": "queued_command", "commandMode": "task-notification",
+                "prompt": "<task-notification>\n<summary>Lint finished</summary>\n</task-notification>"}}),
+            json!({"type": "attachment", "timestamp": at(4), "attachment": {"type": "queued_command", "isMeta": true, "prompt": "from another agent", "origin": {"kind": "peer"}}}),
             json!({"type": "assistant", "isSidechain": true, "timestamp": at(5), "message": {"id": "msg_sub", "content": [{"type": "text", "text": "sub-agent"}]}}),
             json!({"type": "assistant", "isSidechain": false, "timestamp": at(6), "message": {"id": "msg_2", "model": "claude-sonnet-5-5",
                 "content": [{"type": "text", "text": "The build works again."}], "usage": {"input_tokens": 5, "output_tokens": 7}}}),
+            json!({"type": "assistant", "isSidechain": false, "timestamp": at(6), "message": {"id": "msg_3", "model": "<synthetic>",
+                "content": [{"type": "text", "text": "Limit reached"}], "usage": {"input_tokens": 0, "output_tokens": 0}}}),
             json!({"type": "user", "isMeta": true, "timestamp": at(7), "message": {"role": "user", "content": "<local-command-caveat>Caveat</local-command-caveat>"}}),
             json!({"type": "user", "timestamp": at(8), "message": {"role": "user",
                 "content": "<command-name>/model</command-name>\n<command-message>model</command-message>\n<command-args>opus</command-args>"}}),
@@ -1663,10 +1717,14 @@ mod tests {
         let expected: Vec<(&str, &str)> = vec![
             (kind::USER, "\"fix the build\""),
             (kind::TOOL_START, "\"Bash\""),
-            (kind::USAGE, ""),
             (kind::TOOL_END, ""),
+            (kind::TOOL_START, "\"Read\""),
+            (kind::USER, "\"and the tests\""),
+            (kind::INFO, "\"Lint finished\""),
+            (kind::USAGE, ""),
             (kind::ASSISTANT, "\"The build works again.\""),
             (kind::USAGE, ""),
+            (kind::ASSISTANT, "\"Limit reached\""),
             (kind::USER, "\"/model opus\""),
             (kind::INFO, "\"Set model to Opus\""),
             (kind::USER, "\"!git status\""),
@@ -1681,10 +1739,12 @@ mod tests {
         // What a person typed in the terminal says so, at the time it was typed.
         assert_eq!(out[0].data["source"], "terminal");
         assert_eq!(out[0].ts, crate::external::parse_time("2026-11-27T10:00:01Z").unwrap());
-        assert_eq!(out[6].data["command"], true);
-        // Usage counts each model message once, with its final numbers.
-        assert_eq!((out[2].data["output"].clone(), out[2].data["cache_read"].clone()), (json!(40), json!(100)));
-        assert_eq!(out[3].data["output"], "ok");
+        assert!(out.iter().any(|e| e.data["text"] == "/model opus" && e.data["command"] == true));
+        assert!(out.iter().any(|e| e.data["text"] == "and the tests" && e.data["source"] == "terminal"));
+        // Usage counts each model message once, with its final numbers, and
+        // nothing the model did not say.
+        assert_eq!((out[6].data["output"].clone(), out[6].data["cache_read"].clone()), (json!(40), json!(100)));
+        assert_eq!(out[2].data["output"], "ok");
     }
 
     #[test]
@@ -1697,6 +1757,16 @@ mod tests {
         let found = describe("11111111-2222-4333-8444-555555555555", &path).unwrap();
         assert_eq!((found.cwd.as_str(), found.title.as_str(), found.backend.as_str()), ("/work/app", "Build fix", "claude"));
         assert_eq!(found.created_at, crate::external::parse_time("2026-11-27T10:00:00Z").unwrap());
+        // Its beginning was compacted away: tool output for longer than what
+        // is read at first, and then someone speaks.
+        let noise = json!({"type": "user", "isSidechain": false, "cwd": "/work/app", "message": {"role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "t", "content": "x".repeat(700 * 1024)}]}});
+        std::fs::write(&path, format!("{noise}\n{}\n", lines[2])).unwrap();
+        assert_eq!(describe("11111111-2222-4333-8444-555555555555", &path).unwrap().title, "fix the build");
+        // Or only the agent does.
+        let answer = json!({"type": "assistant", "cwd": "/work/app", "message": {"id": "m", "model": "x", "content": [{"type": "text", "text": "Going on."}]}});
+        std::fs::write(&path, format!("{noise}\n{answer}\n")).unwrap();
+        assert_eq!(describe("11111111-2222-4333-8444-555555555555", &path).unwrap().title, "Going on.");
         // Nothing said yet: nothing to import.
         std::fs::write(&path, format!("{}\n", lines[0])).unwrap();
         assert!(describe("11111111-2222-4333-8444-555555555555", &path).is_none());
