@@ -192,6 +192,13 @@ here has an end-to-end test (named in brackets; `smoke` is
   [workers, smoke]. (The final authorisation at GitHub is not automated.)
 - See each worker's agents, versions, models and projects; refresh, rename
   [workers].
+- **Update GitHub Copilot or Claude Code on a worker** from the Workers
+  page. The agent's own CLI updates itself, the card shows that it is under
+  way, and a notice says how it ended. Turns in progress are not cut off;
+  open sessions use the new version from their next turn. Offered where the
+  agent is installed. An install a package manager owns (Homebrew, apt) is
+  left to it: the notice passes on what the CLI says to run; an npm install
+  is only updated while none of the agent's sessions is working [agents].
 - **Uninstall a worker from the Workers page**: it stops and removes itself
   from its machine (service, identity, session records, program; worktrees
   stay). A worker that is offline is removed at once and uninstalls itself
@@ -258,7 +265,7 @@ here has an end-to-end test (named in brackets; `smoke` is
 - A sign-in that ends — here or from another browser — takes its open live
   updates and voice conversation with it [auth, smoke].
 - Security log of sign-ins, rejected attempts, passkeys, enrollments, join
-  keys, workers removed and uninstalled, agent sign-ins, settings, skills
+  keys, workers removed and uninstalled, agent sign-ins and updates, settings, skills
   and updates [settings, smoke].
 - Desktop notifications when a session finishes, fails or needs you
   [settings].

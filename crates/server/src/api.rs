@@ -481,8 +481,9 @@ async fn list_dir(req: &mut Request) -> Api {
 }
 crate::endpoint!(list_dir_handler => list_dir);
 
+/// Names one of a worker's agents.
 #[derive(Deserialize)]
-struct Login {
+struct Agent {
     backend: String,
 }
 
@@ -490,7 +491,7 @@ struct Login {
 /// enters at the agent provider; the worker reports back when it is done.
 async fn login(req: &mut Request) -> Api {
     let id = known_worker(req)?;
-    let input: Login = body(req).await?;
+    let input: Agent = body(req).await?;
     let prompt = app().hub.login(&id, &input.backend).await.map_err(ApiError::unavailable)?;
     // The address comes from the worker and is opened by the owner: it has
     // to be a web page, and the UI shows which host it is on.
@@ -513,6 +514,18 @@ async fn login_cancel(req: &mut Request) -> Api {
     Ok(json!({"ok": true}))
 }
 crate::endpoint!(login_cancel_handler => login_cancel);
+
+/// Have an agent's CLI on a worker update itself. Answers once that has
+/// begun; the worker's description says when it is over.
+async fn update_agent(req: &mut Request) -> Api {
+    let id = known_worker(req)?;
+    let input: Agent = body(req).await?;
+    app().hub.update_agent(&id, &input.backend).await.map_err(ApiError::unavailable)?;
+    let detail = format!("{} on {id}", input.backend);
+    app().hub.db.write_behind(move |c| store::audit(c, "owner", "agent.update_started", &detail), |_| {});
+    Ok(json!({"ok": true}))
+}
+crate::endpoint!(update_agent_handler => update_agent);
 
 /// Ask a worker to re-detect its agents and models.
 async fn refresh_worker(req: &mut Request) -> Api {

@@ -952,7 +952,7 @@ impl Actor {
 }
 
 /// The agent's name for a person.
-fn agent_name(backend: &str) -> &str {
+pub(crate) fn agent_name(backend: &str) -> &str {
     match backend {
         "claude" => "Claude Code",
         "copilot" => "GitHub Copilot",

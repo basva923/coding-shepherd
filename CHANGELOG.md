@@ -6,6 +6,26 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Update a worker's agents from the Workers page.** Press **Update** next
+  to GitHub Copilot or Claude Code on a worker's card, and its own CLI
+  updates itself on that machine. The card shows that it is under way, and a
+  notice says what came of it: the old and the new version, that it was the
+  latest already, or why it could not be done. A turn in progress is not cut
+  off; open sessions use the new version from their next turn.
+
+### Changed
+
+- A worker runs the Copilot CLI version that `copilot` runs in a terminal on
+  its machine. It used to run the one the program was shipped with, also
+  after the CLI had downloaded a newer one.
+
+### Fixed
+
+- A Copilot process a worker had replaced (after a sign-in or a change of
+  the proxy settings) kept running.
+
 ## [0.6.0] - 2026-11-30
 
 ### Added

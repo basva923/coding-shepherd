@@ -1191,6 +1191,15 @@ impl Hub {
         self.request(worker_id, Request::LoginCancel { backend: backend.to_owned() }, Duration::from_secs(20)).await.map(drop)
     }
 
+    /// Begin updating an agent's CLI on a worker; how it ends arrives as a notice.
+    pub async fn update_agent(&self, worker_id: &str, backend: &str) -> Result<(), String> {
+        // Also keeps the question from a worker too old to understand it.
+        if !self.worker(worker_id).is_some_and(|w| w.info.backends.iter().any(|b| b.name == backend && b.can_update)) {
+            return Err("this agent cannot be updated from here".into());
+        }
+        self.request(worker_id, Request::UpdateAgent { backend: backend.to_owned() }, Duration::from_secs(20)).await.map(drop)
+    }
+
     // ---- orchestrator bookkeeping -------------------------------------------------
 
     /// The sessions an orchestrator's automatic turns are about, while no

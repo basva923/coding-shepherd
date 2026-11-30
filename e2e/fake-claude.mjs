@@ -12,6 +12,7 @@
 //   slow              works for a while (to steer, queue and stop)
 //   show instructions repeats the instructions it was given
 //   /context          a slash command with output and no model turn
+//   show version      says which version its process is
 //   list sessions     (Shepherd) calls the list_sessions tool of the host
 //   start: <task>     (Shepherd) starts a session with the scripted mock agent
 //
@@ -32,16 +33,43 @@ const flag = (name) => {
   return at >= 0 ? argv[at + 1] : undefined;
 };
 
+const configDir = process.env.CLAUDE_CONFIG_DIR || path.join(process.env.HOME || '/tmp', '.claude');
+// The "installed" version. `update` installs the one in `latest`, and fails
+// with what is in `update-error`; without either, 9.9.9 is the latest.
+const note = (name) => {
+  try {
+    return fs.readFileSync(path.join(configDir, name), 'utf8').trim();
+  } catch {
+    return '';
+  }
+};
+const version = note('version') || '9.9.9';
 if (argv[0] === '--version') {
-  console.log('9.9.9 (Claude Code)');
+  console.log(`${version} (Claude Code)`);
   process.exit(0);
+}
+if (argv[0] === 'update') {
+  console.log(`Current version: ${version}\nChecking for updates to latest version...`);
+  setTimeout(() => {
+    const latest = note('latest') || version;
+    if (note('update-error')) {
+      console.error(note('update-error'));
+      process.exit(1);
+    }
+    if (latest === version) console.log(`Claude Code is up to date (${version})`);
+    else {
+      fs.writeFileSync(path.join(configDir, 'version'), latest);
+      console.log(`Successfully updated from ${version} to version ${latest}`);
+    }
+    process.exit(0);
+  }, 2500);
+  await new Promise(() => {});
 }
 if (argv[0] === 'auth') {
   console.log(JSON.stringify({ loggedIn: true, authMethod: 'claude.ai', email: 'tester@example.com', subscriptionType: 'test' }));
   process.exit(0);
 }
 
-const configDir = process.env.CLAUDE_CONFIG_DIR || path.join(process.env.HOME || '/tmp', '.claude');
 const projects = path.join(configDir, 'projects');
 const resumed = flag('--resume');
 const sessionId = resumed || flag('--session-id') || '00000000-0000-4000-8000-000000000000';
@@ -154,6 +182,7 @@ async function turn(text) {
       }
     } else {
       if (lower.includes('show instructions')) await say(`Instructions: ${instructions}`);
+      if (lower.includes('show version')) await say(`Running ${version}. `);
       if (lower.includes('permission')) await tool('Bash', { command: 'rm -rf build', description: 'Clean the build directory' }, '');
       if (lower.includes('question')) {
         const input = { questions: [{ question: 'Which approach do you prefer?', header: 'Approach', options: [{ label: 'Quick fix', description: 'small' }, { label: 'Proper refactor', description: 'big' }], multiSelect: false }] };

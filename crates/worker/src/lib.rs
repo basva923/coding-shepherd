@@ -12,6 +12,7 @@
 
 pub mod backend;
 pub mod claude;
+pub mod cli;
 pub mod config;
 pub mod copilot;
 pub mod external;
@@ -55,6 +56,9 @@ pub struct WorkerOptions {
     /// If non-empty, projects (and so sessions) must be inside these folders.
     pub allowed_roots: Vec<PathBuf>,
 }
+
+/// An agent's CLI is hundreds of megabytes, and lines can be slow.
+const UPDATE_LIMIT: std::time::Duration = std::time::Duration::from_secs(20 * 60);
 
 /// Folders of projects a server may name to one worker; more is not a list
 /// of projects any more.
@@ -111,6 +115,8 @@ pub struct Shared {
     announced: Mutex<HashSet<String>>,
     /// Transcripts imported at the same time.
     pub(crate) imports: Arc<tokio::sync::Semaphore>,
+    /// Agents whose CLI is being updated.
+    updating: Mutex<HashSet<String>>,
     watching: AtomicBool,
 }
 
@@ -327,6 +333,7 @@ impl Worker {
             forgotten: Mutex::new(HashSet::new()),
             announced: Mutex::new(HashSet::new()),
             imports: Arc::new(tokio::sync::Semaphore::new(2)),
+            updating: Mutex::new(HashSet::new()),
             watching: AtomicBool::new(false),
         });
         // Uploads that were cut off by a restart are of no use to anyone.
@@ -335,9 +342,10 @@ impl Worker {
         (Arc::new(Worker { shared }), rx)
     }
 
-    /// True while any session is in the middle of a turn.
+    /// True while restarting would interrupt something: a session in the
+    /// middle of a turn, or an agent being updated.
     pub fn busy(&self) -> bool {
-        !self.shared.active.lock().unwrap().is_empty()
+        !self.shared.active.lock().unwrap().is_empty() || !self.shared.updating.lock().unwrap().is_empty()
     }
 
     /// The proxy settings changed (see `shepherd_protocol::proxy`): let the
@@ -376,7 +384,11 @@ impl Worker {
                         cost: Some("free".into()),
                     })
                     .collect(),
+                ..Default::default()
             });
+        }
+        for backend in &mut backends {
+            backend.updating = self.shared.updating.lock().unwrap().contains(&backend.name);
         }
         WorkerInfo {
             hostname: hostname(),
@@ -572,8 +584,7 @@ impl Worker {
                     Ok(account) => worker.notice("info", format!("Signed in as {account}.")),
                     Err(reason) => worker.notice("error", format!("The sign-in did not complete: {reason}")),
                 }
-                let info = worker.info().await;
-                worker.shared.send(ToServer::Info { info });
+                worker.send_info().await;
             });
         };
         match backend {
@@ -589,6 +600,70 @@ impl Worker {
             }
             other => Err(format!("the \"{other}\" agent cannot be signed in from here")),
         }
+    }
+
+    /// Begin updating an agent: its own CLI does it, the way it was
+    /// installed. The server names the agent and nothing else — not the
+    /// program, a version or where it comes from.
+    fn update_agent(self: &Arc<Self>, backend: &str) -> Result<(), String> {
+        let program = match backend {
+            "copilot" => self.shared.copilot.program(),
+            "claude" => self.shared.claude.program(),
+            other => return Err(format!("the \"{other}\" agent cannot be updated from here")),
+        };
+        let name = session::agent_name(backend);
+        let program = program.ok_or_else(|| format!("{name} is not installed on this worker"))?.to_owned();
+        // npm replaces the program's files in place, under the processes
+        // that run from them. Other installs put the new version next to
+        // the old one, which running processes keep.
+        if in_node_modules(Path::new(&program)) && self.agent_at_work(backend) {
+            return Err(format!("{name} was installed with npm here, which replaces it while it runs: update it when none of its sessions is working"));
+        }
+        if !self.shared.updating.lock().unwrap().insert(backend.to_owned()) {
+            return Err(format!("{name} is already being updated"));
+        }
+        let (worker, backend, name) = (self.clone(), backend.to_owned(), name.to_owned());
+        tokio::spawn(async move {
+            let before = cli::version(&program).await;
+            worker.send_info().await;
+            let outcome = cli::run(&program, &["update"], UPDATE_LIMIT).await;
+            let after = cli::version(&program).await;
+            worker.shared.updating.lock().unwrap().remove(&backend);
+            let outdated = match (&backend[..], &after) {
+                ("copilot", Some(version)) => worker.shared.copilot.renew(version).await,
+                _ => false,
+            };
+            if outdated || before != after {
+                worker.refresh_sessions(&backend);
+            }
+            let (level, message) = update_report(&name, before.as_deref(), after.as_deref(), outcome);
+            worker.notice(level, message);
+            worker.send_info().await;
+        });
+        Ok(())
+    }
+
+    /// Whether a session of this agent is in the middle of a turn. One that
+    /// is only starting is not known by its agent yet, and counts.
+    fn agent_at_work(&self, backend: &str) -> bool {
+        let active = self.shared.active.lock().unwrap().clone();
+        let natives = self.shared.natives.lock().unwrap();
+        active.iter().any(|id| natives.values().find(|known| &known.session_id == id).is_none_or(|known| known.backend == backend))
+    }
+
+    /// Have an agent's sessions attach anew, each once its turn is over.
+    fn refresh_sessions(&self, backend: &str) {
+        let ids: Vec<String> = self.shared.natives.lock().unwrap().values().filter(|k| k.backend == backend).map(|k| k.session_id.clone()).collect();
+        let sessions = self.shared.sessions.lock().unwrap();
+        // A session that is not loaded attaches afresh anyway.
+        for mailbox in ids.iter().filter_map(|id| sessions.get(id)) {
+            let _ = mailbox.send(Cmd::Refresh);
+        }
+    }
+
+    async fn send_info(&self) {
+        let info = self.info().await;
+        self.shared.send(ToServer::Info { info });
     }
 
     async fn request(self: &Arc<Self>, request: Request) -> Result<Value, String> {
@@ -607,6 +682,10 @@ impl Worker {
                 if backend == "copilot" {
                     self.shared.copilot.cancel_login().await;
                 }
+                Ok(Value::Null)
+            }
+            Request::UpdateAgent { backend } => {
+                self.update_agent(&backend)?;
                 Ok(Value::Null)
             }
             Request::FsList { session_id, path } => value(self.session_root(&session_id).await?.list(&path).await?),
@@ -686,6 +765,30 @@ async fn watch(worker: std::sync::Weak<Worker>) {
             worker.shared.send(ToServer::Found { conversations: batch.to_vec() });
         }
     }
+}
+
+/// Whether a program belongs to an npm install.
+fn in_node_modules(program: &Path) -> bool {
+    std::fs::canonicalize(program).is_ok_and(|path| path.components().any(|part| part.as_os_str() == "node_modules"))
+}
+
+/// How an update ended, for the owner: the level and the text of a notice.
+/// What counts is the version that is there afterwards; what the CLI said
+/// explains why it did not change (already the latest, or installed by a
+/// package manager that has to update it).
+fn update_report(name: &str, before: Option<&str>, after: Option<&str>, outcome: Result<cli::Output, String>) -> (&'static str, String) {
+    let was = before.map(|v| format!(" from {v}")).unwrap_or_default();
+    match (after, outcome) {
+        (Some(after), _) if before != Some(after) => ("info", format!("{name} is updated{was} to {after}. Open sessions use it from their next turn.")),
+        (_, Err(e)) => ("error", format!("{name} could not be updated: {e}")),
+        (_, Ok(out)) if !out.ok => ("error", format!("{name} could not be updated: {}", non_empty(out.last_words()))),
+        (None, Ok(_)) => ("error", format!("{name} was updated{was}, but does not say its version any more")),
+        (Some(after), Ok(out)) => ("info", format!("{name} stays at {after}. It said: {}", non_empty(out.last_words()))),
+    }
+}
+
+fn non_empty(text: String) -> String {
+    if text.is_empty() { "nothing".into() } else { text }
 }
 
 /// Session ids become directory names; accept only what we generate.
@@ -780,6 +883,45 @@ mod tests {
         assert!(check(dir.join("missing")).await.is_err());
         assert!(check(PathBuf::from("/")).await.unwrap_err().contains("not a project folder"));
         assert!(check(PathBuf::from("~")).await.unwrap_err().contains("not a project folder"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_update_is_judged_by_the_version_it_left() {
+        let said = |ok: bool, text: &str| Ok(cli::Output { ok, stdout: text.into(), stderr: String::new() });
+        assert_eq!(
+            update_report("Claude Code", Some("1.0.0"), Some("1.1.0"), said(true, "ok")),
+            ("info", "Claude Code is updated from 1.0.0 to 1.1.0. Open sessions use it from their next turn.".into())
+        );
+        // A package manager's install: nothing happened, and the CLI says what to do.
+        let (level, text) = update_report("Claude Code", Some("1.0.0"), Some("1.0.0"), said(true, "To update, run:\nbrew upgrade claude-code"));
+        assert_eq!((level, text.as_str()), ("info", "Claude Code stays at 1.0.0. It said: To update, run: brew upgrade claude-code"));
+        assert_eq!(update_report("X", Some("1.0.0"), Some("1.0.0"), said(false, "no permission")), ("error", "X could not be updated: no permission".into()));
+        assert_eq!(update_report("X", Some("1.0.0"), None, Err("gone".into())).0, "error");
+        assert_eq!(update_report("X", Some("1.0.0"), None, said(true, "done")).0, "error");
+    }
+
+    #[tokio::test]
+    async fn only_an_installed_agent_is_updated() {
+        let dir = std::env::temp_dir().join(format!("shepherd-worker-test-{}", shepherd_protocol::enc::random_b32(8)));
+        let (worker, _rx) = test_worker(&dir);
+        assert!(worker.update_agent("copilot").unwrap_err().contains("not installed"));
+        for other in ["mock", "", "../copilot", "/bin/sh"] {
+            assert!(worker.update_agent(other).unwrap_err().contains("cannot be updated"), "{other}");
+        }
+        assert!(!worker.busy(), "a refused update leaves nothing behind");
+        // A program of an npm install is known by where it really is.
+        let package = dir.join("lib/node_modules/@github/copilot");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(package.join("copilot"), "").unwrap();
+        std::os::unix::fs::symlink(package.join("copilot"), dir.join("copilot")).unwrap();
+        assert!(in_node_modules(&dir.join("copilot")) && !in_node_modules(&dir.join("lib")));
+        // A session that is starting, whose agent is not known yet, counts as at work.
+        assert!(!worker.agent_at_work("claude"));
+        worker.shared.mark_active("ses_new", true);
+        assert!(worker.agent_at_work("claude") && worker.busy());
+        worker.shared.remember_native("n1", "ses_new", "copilot", "/srv", 0);
+        assert!(!worker.agent_at_work("claude") && worker.agent_at_work("copilot"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

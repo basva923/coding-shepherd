@@ -218,6 +218,7 @@ fn router() -> Router {
                 .delete(api::remove_worker_handler)
                 .push(Router::with_path("dirs").get(api::list_dir_handler))
                 .push(Router::with_path("login").post(api::login_handler).delete(api::login_cancel_handler))
+                .push(Router::with_path("update-agent").post(api::update_agent_handler))
                 .push(Router::with_path("refresh").post(api::refresh_worker_handler)),
         )
         .push(Router::with_path("auth/passkeys").get(auth::passkeys_handler))

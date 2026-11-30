@@ -72,6 +72,35 @@ impl CopilotHub {
         unused
     }
 
+    /// The CLI, when it is installed.
+    pub fn program(&self) -> Option<&str> {
+        std::path::Path::new(&self.program).is_file().then_some(self.program.as_str())
+    }
+
+    /// `version` is installed now: if the running process is another one,
+    /// the next session to attach starts a new process. Sessions attached to
+    /// the old one keep it until they are done with it. Returns whether the
+    /// running process was let go.
+    pub async fn renew(&self, version: &str) -> bool {
+        let mut guard = self.conn.lock().await;
+        let outdated = guard.as_ref().is_some_and(|conn| conn.version != version);
+        if outdated {
+            *guard = None;
+        }
+        outdated
+    }
+
+    /// Start a process and ask it what it is.
+    async fn start(&self, extra: &[&str]) -> Result<(Arc<RpcClient>, mpsc::UnboundedReceiver<Incoming>, Value), String> {
+        // The agent reaches its model through the same proxy as this process.
+        let env = shepherd_protocol::proxy::current().env_vars();
+        let args = [&["--server", "--stdio", "--no-auto-update"], extra].concat();
+        let (client, incoming) = RpcClient::spawn(&self.program, &args, &env)
+            .map_err(|e| format!("cannot start `{}`: {e}. Install the GitHub Copilot CLI and sign in with `copilot login`.", self.program))?;
+        let status = client.call_timeout("status.get", json!({}), Duration::from_secs(30)).await.map_err(|e| format!("Copilot CLI did not answer: {e}"))?;
+        Ok((client, incoming, status))
+    }
+
     async fn conn(&self) -> Result<Conn, String> {
         let mut guard = self.conn.lock().await;
         if let Some(conn) = guard.as_ref()
@@ -79,16 +108,29 @@ impl CopilotHub {
         {
             return Ok(conn.clone());
         }
-        // The agent reaches its model through the same proxy as this process.
-        let env = shepherd_protocol::proxy::current().env_vars();
-        let (client, mut incoming) = RpcClient::spawn(&self.program, &["--server", "--stdio", "--no-auto-update"], &env)
-            .map_err(|e| format!("cannot start `{}`: {e}. Install the GitHub Copilot CLI and sign in with `copilot login`.", self.program))?;
-        let status = client.call_timeout("status.get", json!({}), Duration::from_secs(30)).await.map_err(|e| format!("Copilot CLI did not answer: {e}"))?;
+        // The CLI's package cache can hold a newer version than the program
+        // does, which `--no-auto-update` ignores. So ask for the version this
+        // machine's `copilot` runs. The flag is not a documented one: a CLI
+        // that rejects it is started without.
+        let installed = crate::cli::version(&self.program).await;
+        let started = match installed.as_deref() {
+            Some(version) => match self.start(&["--prefer-version", version]).await {
+                Ok(started) => Ok(started),
+                Err(e) => {
+                    shepherd_protocol::warn!("copilot cli {version}: {e}; starting the version its program holds");
+                    self.start(&[]).await
+                }
+            },
+            None => self.start(&[]).await,
+        };
+        let (client, mut incoming, status) = started?;
         let version = status.get("version").and_then(Value::as_str).unwrap_or("unknown").to_owned();
         shepherd_protocol::info!("copilot cli {version} ready (protocol {})", status.get("protocolVersion").and_then(Value::as_u64).unwrap_or(0));
 
         let routes: Routes = Arc::new(Mutex::new(HashMap::new()));
-        let (router_routes, router_client) = (routes.clone(), client.clone());
+        // The router does not keep the process alive: one that was replaced
+        // (see `renew`) ends with the last session that uses it.
+        let (router_routes, router_client) = (routes.clone(), Arc::downgrade(&client));
         tokio::spawn(async move {
             while let Some(item) = incoming.recv().await {
                 let params = match &item {
@@ -103,7 +145,9 @@ impl CopilotHub {
                         let _ = tx.send(item);
                     }
                     (None, Incoming::Request { id, method, .. }) => {
-                        router_client.respond(id, Err(RpcError { code: -32601, message: format!("{method} is not handled") }))
+                        if let Some(client) = router_client.upgrade() {
+                            client.respond(id, Err(RpcError { code: -32601, message: format!("{method} is not handled") }));
+                        }
                     }
                     _ => {}
                 }
@@ -119,7 +163,7 @@ impl CopilotHub {
 
     /// Version, sign-in state and models, for the worker description.
     pub async fn describe(&self) -> BackendInfo {
-        let mut info = BackendInfo { name: "copilot".into(), ..Default::default() };
+        let mut info = BackendInfo { name: "copilot".into(), can_update: self.program().is_some(), ..Default::default() };
         let mut conn = match self.conn().await {
             Ok(conn) => conn,
             Err(e) => {
@@ -1118,7 +1162,7 @@ impl Importer {
 }
 
 /// Terminal colour and cursor sequences mean nothing in the trace.
-fn strip_ansi(text: &str) -> String {
+pub(crate) fn strip_ansi(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
@@ -1374,6 +1418,79 @@ mod tests {
         std::fs::write(dir.join("workspace.yaml"), "cwd: /work/app\nclient_name: coding-shepherd\n").unwrap();
         assert!(workspace(&dir).unwrap().ours, "Shepherd's own conversations are not imported");
         assert!(events_file("../../etc").is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A stand-in for the CLI: says the version in `<dir>/version`, writes
+    /// down how it was started, and answers `status.get` with the version it
+    /// was asked to run (else the one "in the program", 1.0.0).
+    fn fake_cli(dir: &std::path::Path, rejects_flag: bool) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("copilot");
+        let script = format!(
+            "#!/bin/sh\ncd '{}'\n\
+             [ \"$1\" = --version ] && {{ echo \"GitHub Copilot CLI $(cat version).\"; exit 0; }}\n\
+             echo \"$$ $*\" >> started\n\
+             v=1.0.0; [ \"$4\" = --prefer-version ] && v=$5\n\
+             [ \"$4\" = --prefer-version ] && {rejects_flag} && {{ echo unknown option >&2; exit 1; }}\n\
+             read -r name length; length=$(printf %s \"$length\" | tr -d '\\r'); read -r blank\n\
+             dd bs=1 count=\"$length\" of=/dev/null 2>/dev/null\n\
+             body='{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"version\":\"'$v'\"}}}}'\n\
+             printf 'Content-Length: %d\\r\\n\\r\\n%s' ${{#body}} \"$body\"\n\
+             exec cat > /dev/null\n",
+            dir.display()
+        );
+        // Written by another process: a file this one has open for writing
+        // may be inherited by a child another test is just starting, and
+        // then cannot be executed.
+        let mut tee = std::process::Command::new("tee").arg(&path).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).spawn().unwrap();
+        std::io::Write::write_all(&mut tee.stdin.take().unwrap(), script.as_bytes()).unwrap();
+        assert!(tee.wait().unwrap().success());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    fn test_dir() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("shepherd-copilot-test-{}", shepherd_protocol::enc::random_b32(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn an_updated_cli_is_the_one_that_runs() {
+        let dir = test_dir();
+        let hub = CopilotHub::new(Some(fake_cli(&dir, false)));
+        std::fs::write(dir.join("version"), "1.0.116").unwrap();
+        let old = hub.conn().await.unwrap();
+        assert_eq!(old.version, "1.0.116", "the installed version, not the one the program was shipped with");
+        assert!(!hub.renew("1.0.116").await, "the same version keeps its process");
+
+        std::fs::write(dir.join("version"), "1.0.117").unwrap();
+        assert!(hub.renew("1.0.117").await);
+        assert!(old.client.is_alive(), "sessions that still use the old process keep it");
+        assert_eq!(hub.conn().await.unwrap().version, "1.0.117");
+        let started = std::fs::read_to_string(dir.join("started")).unwrap();
+        let (pid, args) = started.lines().next().unwrap().split_once(' ').unwrap();
+        assert_eq!(args, "--server --stdio --no-auto-update --prefer-version 1.0.116");
+        // The last one to use it ends it.
+        drop(old);
+        for _ in 0..100 {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            if stat.is_empty() || stat.contains(") Z ") {
+                std::fs::remove_dir_all(&dir).unwrap();
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the old process is still running");
+    }
+
+    #[tokio::test]
+    async fn a_cli_without_the_version_flag_still_starts() {
+        let dir = test_dir();
+        std::fs::write(dir.join("version"), "1.0.5").unwrap();
+        let hub = CopilotHub::new(Some(fake_cli(&dir, true)));
+        assert_eq!(hub.conn().await.unwrap().version, "1.0.0");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

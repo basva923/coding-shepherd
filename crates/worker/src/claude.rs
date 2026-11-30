@@ -19,6 +19,7 @@
 //! which continues the same conversation from the CLI's own transcript.
 
 use crate::backend::{BackendEvent, EventSink, ToolDef, ToolHost, ToolResult};
+use crate::cli;
 use crate::copilot::SessionContext;
 use serde_json::{Map, Value, json};
 use shepherd_protocol::{BackendInfo, CommandInfo, Delivery, ModelInfo, PermissionMode, SessionKind, SessionState, kind};
@@ -63,6 +64,11 @@ impl ClaudeHub {
         Self { program: find_program() }
     }
 
+    /// The CLI, when it is installed.
+    pub fn program(&self) -> Option<&str> {
+        self.program.as_deref()
+    }
+
     /// Whether the CLI is installed at all; a worker without it does not
     /// offer the agent.
     pub fn installed(&self) -> bool {
@@ -76,9 +82,10 @@ impl ClaudeHub {
             info.detail = Some("not installed".into());
             return info;
         };
-        info.version = run_short(program, &["--version"]).await.ok().and_then(|out| out.split_whitespace().next().map(str::to_owned));
-        let status = match run_short(program, &["auth", "status", "--json"]).await {
-            Ok(out) => serde_json::from_str::<Value>(&out).unwrap_or(Value::Null),
+        info.can_update = true;
+        info.version = cli::version(program).await;
+        let status = match cli::run(program, &["auth", "status", "--json"], cli::QUICK).await {
+            Ok(out) => serde_json::from_str::<Value>(&out.stdout).unwrap_or(Value::Null),
             Err(e) => {
                 info.detail = Some(format!("cannot run `{program}`: {e}"));
                 return info;
@@ -437,19 +444,6 @@ async fn read_line<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) -> Option
 fn exit_reason(stderr: &str) -> String {
     let last = stderr.lines().rev().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
     if last.is_empty() { "the Claude Code process exited".into() } else { format!("the Claude Code process exited: {last}") }
-}
-
-/// Run a short command of the CLI and return its output.
-async fn run_short(program: &str, args: &[&str]) -> Result<String, String> {
-    let run = Command::new(program)
-        .args(args)
-        .envs(shepherd_protocol::proxy::current().env_vars())
-        .env_remove(crate::JOIN_KEY_VAR)
-        .stdin(Stdio::null())
-        .kill_on_drop(true)
-        .output();
-    let out = tokio::time::timeout(Duration::from_secs(30), run).await.map_err(|_| "it did not answer".to_owned())?.map_err(|e| e.to_string())?;
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
 /// Start the CLI only to read what `initialize` reports (models, commands).

@@ -317,6 +317,12 @@ pub struct BackendInfo {
     /// The backend can be signed in from the UI ([`Request::Login`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub can_login: bool,
+    /// The agent can be updated from the UI ([`Request::UpdateAgent`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub can_update: bool,
+    /// It is being updated right now.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub updating: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -584,6 +590,13 @@ pub enum Request {
         backend: String,
     },
     LoginCancel {
+        backend: String,
+    },
+    /// Have an agent's CLI update itself to the latest version. Answered as
+    /// soon as the update has begun; fresh [`ToServer::Info`]s follow when it
+    /// is under way and when it is over, and a [`ToServer::Notice`] says how
+    /// it ended.
+    UpdateAgent {
         backend: String,
     },
     /// One directory of the session's working copy. Answer: [`FsListing`].

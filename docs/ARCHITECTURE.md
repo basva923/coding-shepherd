@@ -21,7 +21,7 @@ this file in the same commit.
    ├─ agent backends: GitHub Copilot CLI (JSON-RPC), Claude Code
    │  (stream-JSON), a scripted mock
    ├─ confined file access, git diffs and worktrees
-   └─ self-update from its server
+   └─ self-update from its server; agents updated by their own CLI
 ```
 
 One person owns a server. Machines and containers each run one worker that
@@ -572,6 +572,31 @@ Two rules keep the keyboard from doing what was not meant:
   later than the build installed last), then re-executes itself once no
   session is mid-turn. An old manifest replayed on the network is never
   newer, and a download is checked against the signed checksum.
+- **Agents are updated by their own CLI** (`Worker::update_agent`, `cli.rs`),
+  when the owner says so. `copilot update` and `claude update` know how they
+  were installed, which channel they follow and how to verify a download;
+  fetching agents ourselves would copy all of that and get it wrong. The
+  server names the agent and nothing else: not a program, a version or an
+  address. The worker answers at once and does the work in the background —
+  downloads are hundreds of megabytes — so nothing depends on a page staying
+  open: its description says that an agent is being updated, and a notice
+  says how it ended. Success is judged by the version that is there
+  afterwards, not by the exit code, since an install a package manager owns
+  reports success without changing anything.
+- **An update ends no turn.** Running processes keep the version they have;
+  a session attaches anew once it is idle (the same `Refresh` as after a
+  change of instructions). Copilot's shared process is let go
+  (`CopilotHub::renew`): new attachments start a new one, and the old one
+  ends with the last session that uses it. npm is the exception — it
+  replaces the files under running processes — so an npm install is not
+  updated while its agent is at work. A worker does not restart into its own
+  update while it updates an agent.
+- **Copilot is started as the installed version.** `copilot update` replaces
+  a standalone program, but the CLI's package cache can also hold a newer
+  version than the program does, which `--no-auto-update` (versions must not
+  change by themselves under a worker) ignores. So the worker asks
+  `copilot --version` and names that with `--prefer-version`. The flag is not
+  a documented one: a CLI that rejects it is started without.
 - The changelog is embedded in the server and shown as "what's new".
 
 ## The UI
@@ -617,6 +642,9 @@ restores.
   from the Workers page by device code (the server relays only the one-time
   code), with `copilot login`, or with a token the owner puts in that
   machine's environment or env file.
+- **Updating agents by themselves.** A new agent version changes models,
+  tools and prompts. The owner chooses when that happens on a machine, and
+  sees it happen.
 - **Secrets in URLs.** A code or key in the install URL would be the
   shortest command, and would end up in proxy logs, access logs and
   `devcontainer.json`. They travel as an argument, in the environment or in

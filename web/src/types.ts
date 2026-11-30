@@ -79,6 +79,10 @@ export interface BackendInfo {
   ready: boolean;
   /** Can be signed in from the UI. */
   can_login?: boolean;
+  /** Its CLI can be updated from the UI. */
+  can_update?: boolean;
+  /** It is being updated right now. */
+  updating?: boolean;
   version?: string;
   detail?: string;
   models: ModelInfo[];

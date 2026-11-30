@@ -397,6 +397,14 @@ function WorkerCard({ worker, onAddProject }: { worker: Worker; onAddProject: (w
     await attempt(() => api.post(`/api/workers/${worker.id}/refresh`));
     setRefreshing(false);
   };
+  // Until the worker's description says so itself: which update was asked for.
+  const [asking, setAsking] = useState('');
+  const update = async (backend: BackendInfo) => {
+    setAsking(backend.name);
+    const begun = await attempt(() => api.post(`/api/workers/${worker.id}/update-agent`, { backend: backend.name }));
+    if (begun) notify('info', `${worker.name} is updating ${agentLabel(backend.name)}.`);
+    setAsking('');
+  };
   const signingIn = worker.info.backends.find((b) => b.name === signIn);
 
   return (
@@ -445,6 +453,17 @@ function WorkerCard({ worker, onAddProject }: { worker: Worker; onAddProject: (w
             {!backend.ready && backend.can_login && worker.online && (
               <Button variant="tonal" icon="key" onClick={() => setSignIn(backend.name)}>
                 Sign in
+              </Button>
+            )}
+            {backend.can_update && worker.online && (
+              <Button
+                variant="text"
+                icon="download"
+                title={`Have ${agentLabel(backend.name)} update itself to its latest version on this machine`}
+                busy={backend.updating || asking === backend.name}
+                onClick={() => void update(backend)}
+              >
+                {backend.updating ? 'Updating…' : 'Update'}
               </Button>
             )}
             {backend.models.length > 0 && <span className="muted small">Models: {backend.models.map((m) => m.name).join(', ')}</span>}

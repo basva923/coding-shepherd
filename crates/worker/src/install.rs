@@ -327,7 +327,15 @@ mod tests {
         assert!(run_lock(&dir).is_none(), "one process per worker directory");
         assert_eq!(std::fs::read_to_string(dir.join("worker.lock")).unwrap(), std::process::id().to_string());
         drop(lock);
-        assert_eq!(holder(&dir), None, "a released lock names nobody");
+        // A child another test is just starting has a copy of the lock until
+        // it becomes its own program.
+        let released = (0..100).any(|_| {
+            holder(&dir).is_none() || {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                false
+            }
+        });
+        assert!(released, "a released lock names nobody");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
