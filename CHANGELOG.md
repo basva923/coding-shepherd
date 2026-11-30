@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-11-30
+
 ### Changed
 
 - What Shepherd passes on from something you said is no longer marked
