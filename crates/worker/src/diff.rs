@@ -690,7 +690,10 @@ mod tests {
         repo.write("first.txt", "3\n");
         repo.write("second.txt", "s\n");
         repo.commit();
-        let _ = std::process::Command::new("git").args(["merge", "-q", "other"]).current_dir(&repo.0).output();
+        // Ends in a conflict, so it does not succeed. A merge needs an identity, too.
+        let merge = ["-c", "user.email=t@example.com", "-c", "user.name=t", "merge", "-q", "other"];
+        let merged = std::process::Command::new("git").args(merge).current_dir(&repo.0).output().unwrap();
+        assert_eq!(merged.status.code(), Some(1), "{merged:?}");
         repo.write("second.txt", "t\n");
         let d = list(&repo.0, DiffMode::Worktree, None).await;
         assert_eq!(d.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["first.txt", "second.txt"]);
