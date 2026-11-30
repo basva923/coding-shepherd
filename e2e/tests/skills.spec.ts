@@ -10,7 +10,7 @@ test.describe('skills', () => {
   // what is written here has to reach it.
   let shepherd = '';
   test.beforeAll(async ({ request }) => {
-    shepherd = (await startSession(request, { kind: 'orchestrator', prompt: 'list workers', title: 'Skills' })).id;
+    shepherd = (await startSession(request, { kind: 'orchestrator', fresh: true, prompt: 'list workers', title: 'Skills' })).id;
     await waitForState(request, shepherd, 'idle');
   });
   test.afterAll(({ request }) => api(request, 'delete', `/api/sessions/${shepherd}`));

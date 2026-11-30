@@ -141,7 +141,7 @@ test('default models are set once and shown when a session starts', async ({ pag
 
 test('Shepherd is given standing instructions and a context limit', async ({ page, request }) => {
   // A conversation that is open, and in use, before anything changes.
-  const conversation = await startSession(request, { kind: 'orchestrator', prompt: 'show instructions', title: 'Standing' });
+  const conversation = await startSession(request, { kind: 'orchestrator', fresh: true, prompt: 'show instructions', title: 'Standing' });
   await waitForState(request, conversation.id, 'idle');
   await page.goto('/#/settings');
   const shepherd = page.getByRole('region', { name: 'Shepherd' });

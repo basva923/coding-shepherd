@@ -9,6 +9,9 @@ here has an end-to-end test (named in brackets; `smoke` is
 
 - One conversation with an agent that manages your coding sessions; opened
   with one click, created on first use [shepherd].
+- There is one Shepherd: a new conversation archives the one that was open,
+  restoring an archived one makes it the Shepherd again, and the sessions
+  Shepherd follows report to whichever is open [shepherd, smoke].
 - Tools: list projects, list workers and their models, find folders and add
   one as a project, start a session in a project (optionally in its own git
   worktree, with a chosen agent, model and reasoning effort), message or
@@ -239,9 +242,19 @@ here has an end-to-end test (named in brackets; `smoke` is
 - Hands-free conversation: talk, the reply is spoken while it is written,
   talking over it interrupts. It uses the page's own connection, like
   everything else [voice].
-- Speech recognition and synthesis run on the server's CPU: NVIDIA Parakeet
-  110M (English, light; the default) or Parakeet 0.6B v3 (25 languages),
-  chosen under Settings → Voice; Supertonic 2 speaks [voice].
+- The conversation goes on while you look at something else: another
+  session, the board, the settings. The navigation shows it and leads back;
+  another session's waveform button moves it there [voice].
+- What was heard is not always what was said: every agent is told to go by
+  what you evidently meant, and Shepherd passes a request on with misheard
+  words put right, not copied [smoke].
+- What Shepherd passes on from something you said is marked `[voice]` in
+  the session, so that session knows it was spoken [shepherd, smoke].
+- Speech recognition and synthesis run on the server's CPU, with models
+  chosen under Settings → Voice: NVIDIA Parakeet 110M (English, light; the
+  default) or Parakeet 0.6B v3 (25 languages) listens; Supertonic 2 (fast;
+  the default) or Kokoro 82M (more natural, slower, American English)
+  speaks. Each has its own voices [voice].
 
 ## Updates
 

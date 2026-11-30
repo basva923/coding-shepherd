@@ -118,6 +118,9 @@ export interface VoiceStatus {
   /** The speech recognition model in use (or chosen), and the ones offered. */
   stt?: string;
   stt_models?: { id: string; name: string; download_mb: number }[];
+  /** The speech synthesis model in use (or chosen), and the ones offered. */
+  tts?: string;
+  tts_models?: { id: string; name: string; download_mb: number }[];
 }
 
 export interface DiffFile {

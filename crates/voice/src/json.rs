@@ -32,7 +32,6 @@ impl Json {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn as_str(&self) -> Option<&str> {
         match self {
             Json::Str(s) => Some(s),

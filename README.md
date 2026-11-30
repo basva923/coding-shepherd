@@ -400,7 +400,7 @@ or directory that holds the release files), or turns the check `off`.
 ## Voice
 
 **Settings → Voice → Enable voice** downloads the speech models once (about
-400 MB with the default recogniser, into `<data-dir>/voice`) and loads them. After that, every
+400 MB with the default models, into `<data-dir>/voice`) and loads them. After that, every
 conversation has two extra buttons:
 
 - the **microphone** dictates a message into the message box; assistant
@@ -408,18 +408,20 @@ conversation has two extra buttons:
 - the **waveform** starts a hands-free conversation: just talk, the reply is
   spoken sentence by sentence while it is still being written, and talking
   over it interrupts it. Use it with Shepherd to start, check and steer
-  sessions by voice.
+  sessions by voice. It goes on while you look at other sessions or pages;
+  the navigation shows it and leads back.
 
 | | Model | Notes |
 | --- | --- | --- |
 | Speech-to-text (default) | [Parakeet TDT-CTC 110M](https://huggingface.co/nvidia/parakeet-tdt_ctc-110m), int8 (CC-BY-4.0) | English, with punctuation. 10 s of speech in about 0.55 s on one thread (5% of a core). |
 | Speech-to-text (choice) | [Parakeet TDT 0.6B v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3), 4-bit encoder (CC-BY-4.0) | 25 European languages, the most accurate. 10 s in about 2 s on one thread. |
-| Text-to-speech | [Supertonic 2](https://huggingface.co/Supertone/supertonic-2) (66M parameters, OpenRAIL-M) | 10 voices, 44.1 kHz. Roughly 0.15–0.25 s for a sentence. |
+| Text-to-speech (default) | [Supertonic 2](https://huggingface.co/Supertone/supertonic-2) (66M parameters, OpenRAIL-M) | 10 voices, 44.1 kHz. Roughly 0.15–0.25 s for a sentence. |
+| Text-to-speech (choice) | [Kokoro 82M](https://huggingface.co/hexgrad/Kokoro-82M) v1.0 (Apache-2.0), with the [misaki](https://github.com/hexgrad/misaki) lexicon | More natural. 8 American English voices, 24 kHz. Roughly 1.5 s for a sentence on four threads; about 335 MB to download. |
 
 They run through ONNX Runtime on the CPU (the prebuilt runtime needs AVX2);
 loaded, recognition and synthesis together use about 570 MB of memory with
-the default recogniser and about 950 MB with Parakeet 0.6B v3 (chosen under
-Settings → Voice). Audio travels only between your browser and your server.
+the default models; Parakeet 0.6B v3 adds about 400 MB and Kokoro about
+450 MB (both chosen under Settings → Voice). Audio travels only between your browser and your server.
 Known limits: the default recogniser understands English only and writes
 numbers as digits;
 the browser's microphone access needs HTTPS (or localhost). Build with

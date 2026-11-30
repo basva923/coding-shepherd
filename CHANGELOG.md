@@ -6,7 +6,20 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-11-30
+
 ### Added
+
+- **Kokoro as a second voice.** Settings → Voice has a **Speech synthesis**
+  choice next to speech recognition: Supertonic 2, as before, answers almost
+  at once; Kokoro 82M sounds more natural, in American English, and takes
+  several times as long per sentence and about 450 MB more memory. Each has
+  voices of its own. Kokoro needs nothing installed on the server: its
+  pronunciation lexicon is downloaded with the model (about 335 MB).
+- **A voice conversation goes on while you look elsewhere.** It used to end
+  as soon as you opened another session. Now it keeps running on every
+  page; the navigation shows it, leads back to it and can end it, and
+  another session's waveform button moves the conversation there.
 
 - **Update a worker's agents from the Workers page.** Press **Update** next
   to GitHub Copilot or Claude Code on a worker's card, and its own CLI
@@ -17,11 +30,28 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- **There is one Shepherd conversation.** A new one archives the one that
+  was open, and restoring an archived one makes it the Shepherd again. The
+  sessions Shepherd follows report to the conversation that is open.
+- **What Shepherd passes on from something you said is marked `[voice]`** in
+  the session it goes to, so that session knows the request was spoken.
+- Every agent is told that a spoken message went through speech recognition,
+  which mishears names and technical terms: it goes by what you evidently
+  meant, and asks when it cannot tell.
+
 - A worker runs the Copilot CLI version that `copilot` runs in a terminal on
   its machine. It used to run the one the program was shipped with, also
   after the CLI had downloaded a newer one.
 
 ### Fixed
+
+- **Two Shepherds at once.** An update from a session could bring back a
+  Shepherd conversation that had been archived, next to the one in use.
+  Updates now go to the open conversation, and a server that has two open
+  keeps the latest.
+- **Shepherd copied what speech recognition misheard** into the sessions it
+  started. It now passes on what was meant, with such words put right, and
+  asks first when a word that matters is unclear.
 
 - **Copilot's MCP servers.** Copilot sessions have the MCP servers the
   Copilot CLI has in a terminal: GitHub's built-in server and the

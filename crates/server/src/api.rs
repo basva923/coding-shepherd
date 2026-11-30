@@ -65,6 +65,10 @@ struct CreateSession {
     /// whatever is left out.
     #[serde(default = "yes")]
     defaults: bool,
+    /// Shepherd only: a new conversation, archiving the one that is open.
+    /// Without it, asking for Shepherd answers with the open conversation.
+    #[serde(default)]
+    fresh: bool,
 }
 
 fn yes() -> bool {
@@ -101,8 +105,10 @@ async fn create_session(req: &mut Request) -> Api {
             prompt: input.prompt.filter(|p| !p.trim().is_empty()),
             parent_id: None,
             source,
+            fresh: false,
         },
     };
+    new.fresh = input.fresh;
     if input.defaults {
         let offered = app().hub.worker(&new.worker_id).and_then(|w| w.info.backends.into_iter().find(|b| b.name == new.spec.backend));
         app().settings.get().apply_defaults(&mut new.spec, offered.as_ref());

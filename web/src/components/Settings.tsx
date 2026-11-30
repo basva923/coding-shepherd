@@ -519,28 +519,42 @@ function Voice() {
     const timer = setInterval(refreshVoice, 1500);
     return () => clearInterval(timer);
   }, [voice.state]);
-  const [stt, setStt] = useState('');
-  const chosen = stt || voice.stt || '';
-  const enable = (model = chosen) => attempt(async () => void (await api.post('/api/voice/enable', { stt: model }), await refreshVoice()));
-  const models = voice.stt_models ?? [];
-  const recognition = models.length > 1 && (
-    <Field label="Speech recognition" hint="Parakeet 110M understands English and runs on a fraction of one core. Parakeet 0.6B v3 understands 25 European languages, more accurately, and needs about twice the memory.">
-      <select
-        value={chosen}
-        disabled={voice.state === 'loading'}
-        onChange={(event) => {
-          setStt(event.target.value);
-          if (voice.state === 'ready') void enable(event.target.value);
-        }}
-      >
-        {models.map((m) => (
-          <option key={m.id} value={m.id}>
-            {m.name} ({m.download_mb} MB)
-          </option>
-        ))}
-      </select>
-    </Field>
+  // The models picked here, before the server has taken them over.
+  const [picked, setPicked] = useState({ stt: '', tts: '' });
+  const chosen = { stt: picked.stt || voice.stt || '', tts: picked.tts || voice.tts || '' };
+  const enable = (models = chosen) => attempt(async () => void (await api.post('/api/voice/enable', models), await refreshVoice()));
+  const model = (kind: 'stt' | 'tts', label: string, hint: string) => {
+    const offered = (kind === 'stt' ? voice.stt_models : voice.tts_models) ?? [];
+    return (
+      offered.length > 1 && (
+        <Field label={label} hint={hint}>
+          <select
+            value={chosen[kind]}
+            disabled={voice.state === 'loading'}
+            onChange={(event) => {
+              const next = { ...chosen, [kind]: event.target.value };
+              setPicked(next);
+              // While voice is on a choice takes effect at once; before that, with "Enable".
+              if (voice.state === 'ready') void enable(next);
+            }}
+          >
+            {offered.map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.name} ({m.download_mb} MB)
+              </option>
+            ))}
+          </select>
+        </Field>
+      )
+    );
+  };
+  const recognition = (
+    <>
+      {model('stt', 'Speech recognition', 'Parakeet 110M understands English and runs on a fraction of one core. Parakeet 0.6B v3 understands 25 European languages, more accurately, and needs about twice the memory.')}
+      {model('tts', 'Speech synthesis', 'Supertonic 2 answers almost at once. Kokoro sounds more natural, in American English; a sentence takes it several times as long and it needs about 450 MB more memory.')}
+    </>
   );
+  const voices = voice.voices ?? [];
 
   return (
     <section className="card" aria-label="Voice">
@@ -579,9 +593,10 @@ function Voice() {
           {recognition}
           <div className="form-grid">
             <Field label="Voice">
-              <select value={prefs.voice} onChange={(event) => update({ voice: event.target.value })}>
+              {/* Each speech model has voices of its own: one chosen for another model reads as the default. */}
+              <select value={voices.includes(prefs.voice) ? prefs.voice : ''} onChange={(event) => update({ voice: event.target.value })}>
                 <option value="">Default</option>
-                {(voice.voices ?? []).map((name) => (
+                {voices.map((name) => (
                   <option key={name} value={name}>
                     {name}
                   </option>

@@ -78,7 +78,7 @@ test.describe('archive', () => {
     const repo = makeRepo('archive-shepherd');
     const done = await startSession(request, { cwd: repo, prompt: 'hello', title: 'Shepherd tidies this' });
     await waitForState(request, done.id, 'idle');
-    const shepherd = await startSession(request, { kind: 'orchestrator', prompt: 'archive Shepherd tidies this', title: 'Tidy' });
+    const shepherd = await startSession(request, { kind: 'orchestrator', fresh: true, prompt: 'archive Shepherd tidies this', title: 'Tidy' });
     await waitForState(request, shepherd.id, 'idle');
     await expect.poll(() => archivedAt(request, done.id)).toBeTruthy();
     const trace = await api(request, 'get', `/api/sessions/${shepherd.id}/events?limit=50`);

@@ -1,5 +1,5 @@
-//! One-time model download. Files are pinned to exact Hugging Face commits,
-//! fetched with `curl` into `<file>.part` and renamed into place when complete.
+//! One-time model download. Files are pinned to exact commits (Hugging
+//! Face; GitHub for the pronunciation lexicon), fetched with `curl` into `<file>.part` and renamed into place when complete.
 
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -23,10 +23,14 @@ pub(crate) struct ModelFile {
 const PARAKEET_110M: &str = "https://huggingface.co/OpenVoiceOS/nvidia-parakeet-tdt_ctc-110m-onnx/resolve/40cd0e28e787fc8a2635abf5258e0f886b5304a9";
 const PARAKEET_V3: &str = "https://huggingface.co/efederici/parakeet-tdt-0.6b-v3-onnx-int4/resolve/9828da0021d81df726b3d5ddb2d6d04354942749";
 const SUPERTONIC: &str = "https://huggingface.co/Supertone/supertonic-2/resolve/75e6727618a02f323c720cba9478152d4bc16ca4";
+const KOKORO: &str = "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231";
+/// The lexicon Kokoro's training text was turned into phonemes with.
+const MISAKI: &str = "https://raw.githubusercontent.com/hexgrad/misaki/fba1236595f2d2bf21d414ba6e57d25256afada3";
 
 pub(crate) const PARAKEET_110M_DIR: &str = "parakeet-tdt-ctc-110m";
 pub(crate) const PARAKEET_V3_DIR: &str = "parakeet-tdt-0.6b-v3";
-pub(crate) const TTS_DIR: &str = "supertonic-2";
+pub(crate) const SUPERTONIC_DIR: &str = "supertonic-2";
+pub(crate) const KOKORO_DIR: &str = "kokoro-82m";
 /// Model directories of earlier versions, removed once voice loads.
 pub(crate) const OBSOLETE_DIRS: &[&str] = &["moonshine-base"];
 
@@ -34,8 +38,8 @@ const fn file(base: &'static str, remote: &'static str, local: &'static str, siz
     ModelFile { base, remote, local, size }
 }
 
-/// Speech synthesis, small files first.
-pub(crate) const TTS_FILES: &[ModelFile] = &[
+/// Supertonic 2, small files first.
+pub(crate) const SUPERTONIC_FILES: &[ModelFile] = &[
     file(SUPERTONIC, "onnx/tts.json", "supertonic-2/tts.json", 8_699),
     file(SUPERTONIC, "onnx/unicode_indexer.json", "supertonic-2/unicode_indexer.json", 262_196),
     file(SUPERTONIC, "voice_styles/F1.json", "supertonic-2/voices/F1.json", 420_050),
@@ -52,6 +56,22 @@ pub(crate) const TTS_FILES: &[ModelFile] = &[
     file(SUPERTONIC, "onnx/text_encoder.onnx", "supertonic-2/text_encoder.onnx", 27_431_318),
     file(SUPERTONIC, "onnx/vocoder.onnx", "supertonic-2/vocoder.onnx", 101_405_066),
     file(SUPERTONIC, "onnx/vector_estimator.onnx", "supertonic-2/vector_estimator.onnx", 132_471_364),
+];
+
+/// Kokoro 82M v1.0 with its American English voices, and the lexicon.
+pub(crate) const KOKORO_FILES: &[ModelFile] = &[
+    file(KOKORO, "tokenizer.json", "kokoro-82m/tokenizer.json", 3_497),
+    file(KOKORO, "voices/af_heart.bin", "kokoro-82m/voices/af_heart.bin", 522_240),
+    file(KOKORO, "voices/af_bella.bin", "kokoro-82m/voices/af_bella.bin", 522_240),
+    file(KOKORO, "voices/af_nicole.bin", "kokoro-82m/voices/af_nicole.bin", 522_240),
+    file(KOKORO, "voices/af_sarah.bin", "kokoro-82m/voices/af_sarah.bin", 522_240),
+    file(KOKORO, "voices/af_kore.bin", "kokoro-82m/voices/af_kore.bin", 522_240),
+    file(KOKORO, "voices/am_michael.bin", "kokoro-82m/voices/am_michael.bin", 522_240),
+    file(KOKORO, "voices/am_fenrir.bin", "kokoro-82m/voices/am_fenrir.bin", 522_240),
+    file(KOKORO, "voices/am_puck.bin", "kokoro-82m/voices/am_puck.bin", 522_240),
+    file(MISAKI, "misaki/data/us_gold.json", "kokoro-82m/us_gold.json", 3_000_469),
+    file(MISAKI, "misaki/data/us_silver.json", "kokoro-82m/us_silver.json", 3_099_517),
+    file(KOKORO, "onnx/model.onnx", "kokoro-82m/model.onnx", 325_532_232),
 ];
 
 /// Parakeet TDT-CTC 110M, int8: English, the light default.
@@ -191,17 +211,19 @@ mod tests {
 
     #[test]
     fn manifest_is_pinned_and_unique() {
-        let all: Vec<&ModelFile> = [TTS_FILES, PARAKEET_110M_FILES, PARAKEET_V3_FILES].iter().flat_map(|list| list.iter()).collect();
+        let all: Vec<&ModelFile> = [SUPERTONIC_FILES, KOKORO_FILES, PARAKEET_110M_FILES, PARAKEET_V3_FILES].iter().flat_map(|list| list.iter()).collect();
         let mut locals: Vec<&str> = all.iter().map(|f| f.local).collect();
         locals.sort_unstable();
         locals.dedup();
         assert_eq!(locals.len(), all.len());
         for f in all {
             assert!(f.size > 0);
-            assert!([PARAKEET_110M_DIR, PARAKEET_V3_DIR, TTS_DIR].iter().any(|dir| f.local.starts_with(&format!("{dir}/"))), "{}", f.local);
-            // .../resolve/<40 hex chars>
+            assert!([PARAKEET_110M_DIR, PARAKEET_V3_DIR, SUPERTONIC_DIR, KOKORO_DIR].iter().any(|dir| f.local.starts_with(&format!("{dir}/"))), "{}", f.local);
+            // .../<40 hex chars>: a commit, never a branch.
             let commit = f.base.rsplit('/').next().unwrap();
-            assert!(f.base.starts_with("https://huggingface.co/") && f.base.contains("/resolve/"));
+            assert!(
+                (f.base.starts_with("https://huggingface.co/") && f.base.contains("/resolve/")) || f.base.starts_with("https://raw.githubusercontent.com/")
+            );
             assert!(commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()), "{commit}");
         }
     }

@@ -9,7 +9,7 @@
 
 use std::sync::{Arc, OnceLock};
 
-use shepherd_voice::{SttModel, TtsOptions, Voice, VoiceConfig, resample, wav_decode, wav_encode};
+use shepherd_voice::{SttModel, TtsModel, TtsOptions, Voice, VoiceConfig, resample, wav_decode, wav_encode};
 
 /// One shared instance: loading takes a couple of seconds.
 fn voice() -> Option<Arc<Voice>> {
@@ -22,7 +22,8 @@ fn voice() -> Option<Arc<Voice>> {
             };
             // SHEPHERD_VOICE_STT=parakeet-0.6b-v3 tests the larger recogniser.
             let stt = std::env::var("SHEPHERD_VOICE_STT").ok().and_then(|id| SttModel::from_id(&id)).unwrap_or_default();
-            let cfg = VoiceConfig { model_dir: model_dir.into(), threads: 0, stt, download_env: Vec::new() };
+            let tts = std::env::var("SHEPHERD_VOICE_TTS").ok().and_then(|id| TtsModel::from_id(&id)).unwrap_or_default();
+            let cfg = VoiceConfig { model_dir: model_dir.into(), threads: 0, stt, tts, download_env: Vec::new() };
             Some(Arc::new(Voice::load(&cfg, &|line| eprintln!("{line}")).expect("models load")))
         })
         .clone()

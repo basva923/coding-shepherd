@@ -35,6 +35,11 @@ test.describe('voice', () => {
     await expect(recognition).toHaveValue('parakeet-110m');
     await expect(recognition.locator('option')).toHaveText([/Parakeet 110M/, /Parakeet 0\.6B v3/]);
     expect((await request.post('/api/voice/enable', { headers: { origin: BASE_URL }, data: { stt: 'whisper' } })).status()).toBe(400);
+    // Speech is made by Supertonic unless Kokoro is chosen.
+    const synthesis = voice.getByLabel('Speech synthesis');
+    await expect(synthesis).toHaveValue('supertonic-2');
+    await expect(synthesis.locator('option')).toHaveText([/Supertonic 2/, /Kokoro 82M/]);
+    expect((await request.post('/api/voice/enable', { headers: { origin: BASE_URL }, data: { tts: 'espeak' } })).status()).toBe(400);
 
     // A recording to dictate from, made with the server's own voice.
     const speech = await request.post('/api/voice/tts', { headers: { origin: BASE_URL }, data: { text: 'Please run the tests for the shopping cart.', voice: '', speed: 1 } });
@@ -51,6 +56,34 @@ test.describe('voice', () => {
     const read = page.waitForResponse((response) => response.url().endsWith('/api/voice/tts'));
     await page.getByRole('button', { name: 'Read aloud' }).click();
     expect((await read).status()).toBe(200);
+  });
+
+  test('Kokoro can be chosen to speak instead', async ({ page, request }) => {
+    // A third of a gigabyte: only where the model is already there.
+    test.skip(!fs.existsSync(path.join(models!, 'kokoro-82m', 'model.onnx')), 'the Kokoro model is not in SHEPHERD_VOICE_MODELS');
+    await page.goto('/#/settings');
+    const voice = page.getByRole('region', { name: 'Voice' });
+    const synthesis = voice.getByLabel('Speech synthesis');
+    await expect(voice.getByRole('button', { name: 'Test voice' })).toBeVisible({ timeout: 90_000 });
+    // A voice of the other model is remembered by this browser: it must not break speech.
+    await voice.getByLabel('Voice', { exact: true }).selectOption('M1');
+    await synthesis.selectOption('kokoro-82m');
+    // Voice reloads with the other model, and offers that model's voices.
+    await expect(voice.getByLabel('Voice', { exact: true }).locator('option')).toContainText(['Default', 'af_bella', 'af_heart'], { timeout: 90_000 });
+    await expect(synthesis).toHaveValue('kokoro-82m');
+    await expect(voice.getByLabel('Voice', { exact: true })).toHaveValue('');
+    const kokoro = await request.post('/api/voice/tts', { headers: { origin: BASE_URL }, data: { text: 'The worktree is merged and 3 tests pass.', voice: 'M1', speed: 1 } });
+    expect(kokoro.ok()).toBeTruthy();
+    const bytes = await kokoro.body();
+    expect(bytes.subarray(0, 4).toString()).toBe('RIFF');
+    // Kokoro speaks at 24 kHz, Supertonic at 44.1 kHz.
+    expect(bytes.readUInt32LE(24)).toBe(24_000);
+    // And back, for the tests that follow.
+    await synthesis.selectOption('supertonic-2');
+    await expect(voice.getByLabel('Voice', { exact: true }).locator('option')).toContainText(['Default', 'F1'], { timeout: 90_000 });
+    const status = await (await request.get('/api/voice/status')).json();
+    expect(status.tts).toBe('supertonic-2');
+    expect(status.state).toBe('ready');
   });
 
   test('a message is dictated through the microphone', async ({ request }) => {
@@ -107,6 +140,30 @@ test.describe('voice', () => {
       expect((await clip.body()).subarray(0, 4).toString()).toBe('RIFF');
       await expect(bar).toContainText(/Speaking|Listening/);
       expect(sockets).toEqual([]);
+
+      // The conversation belongs to the app, not to the page: looking at
+      // something else leaves it running, and the navigation shows it.
+      const opens: string[] = [];
+      page.on('request', (r) => r.url().includes('/api/voice/live?') && opens.push(r.url()));
+      const composerBar = page.locator('.composer-wrap .live');
+      await expect(composerBar).toBeVisible();
+      await page.evaluate(() => (location.hash = '#/workers'));
+      await expect(page.getByRole('heading', { name: 'Workers' }).first()).toBeVisible();
+      const dock = page.getByRole('complementary', { name: 'Navigation' }).getByRole('status', { name: 'Voice conversation' });
+      await expect(dock).toContainText('Talking with Live voice');
+      // Another session shows its own page, and offers to take the conversation over.
+      const other = await startSession(request, { cwd: makeRepo('live-voice-other'), title: 'Elsewhere' });
+      await page.evaluate((id) => (location.hash = `#/s/${id}`), other.id);
+      await expect(dock).toBeVisible();
+      await expect(composerBar).toHaveCount(0);
+      await expect(page.getByRole('button', { name: 'Move the voice conversation here' })).toBeVisible();
+      // It leads back to the session it is with, where it is shown in full.
+      await dock.getByRole('button', { name: /^Talking with Live voice/ }).click();
+      await expect(page).toHaveURL(new RegExp(`#/s/${session.id}`));
+      await expect(composerBar).toBeVisible();
+      await expect(dock).toHaveCount(0);
+      expect(opens, 'the same conversation all along').toEqual([]);
+
       await page.getByRole('button', { name: 'End voice' }).click();
       await expect(bar).toHaveCount(0);
       // A sentence is handed out once, and an ended conversation is gone.

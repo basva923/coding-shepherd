@@ -9,12 +9,13 @@ import { listen, type Shortcut } from './shortcuts';
 import { archiveSessions, attempt, dismiss, getState, notify, start, useStore } from './store';
 import type { Session } from './types';
 import { Button, Empty, IconButton, Spinner } from './ui';
+import { endLive, useLive } from './voice';
 import { Auth } from './components/Auth';
 import { Board } from './components/Board';
 import { Chat } from './components/Chat';
 import { DiffView } from './components/Diff';
 import { Files } from './components/Files';
-import { Nav, openShepherd } from './components/Nav';
+import { Nav, openShepherd, VoiceDock } from './components/Nav';
 import { NewSession } from './components/NewSession';
 import { Palette, ShortcutHelp, type PaletteAction } from './components/Palette';
 import { Projects } from './components/Projects';
@@ -186,6 +187,15 @@ export function App() {
   }, [route.page, sessionId]);
   useEffect(() => setFull(false), [sessionId]);
 
+  // A voice conversation outlives the page it was started on (`voice.ts`),
+  // but not its session: it ends when that is archived or deleted, and
+  // when the user signs out.
+  const live = useLive();
+  const liveOver = useStore((s) => !!live && (s.auth !== 'signed-in' || !s.sessions[live.sessionId] || !!s.sessions[live.sessionId]!.archived_at));
+  useEffect(() => {
+    if (liveOver) endLive();
+  }, [liveOver]);
+
   // Everything the keyboard can do. Kept in a ref so the listener always
   // sees the current page without being attached again on every change.
   const shortcuts = useMemo((): Shortcut[] => {
@@ -323,6 +333,12 @@ export function App() {
         </main>
       )}
       {narrow && <IconButton icon="menu" label="Navigation" className="main-float main-float-left" style={{ position: 'fixed' }} onClick={() => setNavOpen(true)} />}
+      {/* The navigation is off screen here, and with it its view of the voice conversation. */}
+      {narrow && !navOpen && (
+        <div className="voice-float">
+          <VoiceDock activeId={route.page === 'session' ? route.id : ''} compact />
+        </div>
+      )}
       {narrow && session && <IconButton icon="panel-right" label="Session" className="main-float main-float-right" style={{ position: 'fixed' }} onClick={() => setPanelOpen(true)} />}
       {creating !== null && <NewSession prompt={creating.prompt} project={creating.project} onClose={() => setCreating(null)} />}
       {palette && <Palette actions={actions} onOpenSession={(id) => navigate(sessionPath(id))} onClose={() => setPalette(false)} />}

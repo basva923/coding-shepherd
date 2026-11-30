@@ -7,34 +7,21 @@ import { isActive, modKey, usePrefs, wasGlanced } from '../lib';
 import { attempt, notify, useStore } from '../store';
 import type { AgentCommand, Delivery, Session, Worker } from '../types';
 import { Button, Dialog, Icon, IconButton } from '../ui';
-import { Dictation, LiveVoice, stopSpeaking, type LiveSnapshot } from '../voice';
+import { Dictation, endLive, LIVE_LABEL, startLive, stopSpeaking, useLive, type LiveSnapshot } from '../voice';
 
-function LiveBar({ sessionId, onClose }: { sessionId: string; onClose: () => void }) {
-  const [snapshot, setSnapshot] = useState<LiveSnapshot>({ phase: 'connecting', level: 0, caption: '', error: '' });
-  useEffect(() => {
-    const live = new LiveVoice(sessionId);
-    live.onChange = setSnapshot;
-    void live.start();
-    return () => live.stop();
-  }, [sessionId]);
-  const labels: Record<LiveSnapshot['phase'], string> = {
-    connecting: 'Connecting…',
-    listening: 'Listening — just talk',
-    hearing: 'Hearing you…',
-    thinking: 'Thinking…',
-    speaking: 'Speaking — talk to interrupt',
-    error: snapshot.error || 'Voice unavailable',
-  };
+/** The live voice conversation with this session. It keeps running when
+ *  the page is left (see `voice.ts`); the navigation shows it then. */
+function LiveBar({ snapshot }: { snapshot: LiveSnapshot }) {
   return (
     <div className={`live live-${snapshot.phase}`} role="status">
       <div className="live-orb" style={{ transform: `scale(${1 + snapshot.level * 0.55})` }}>
         <Icon name={snapshot.phase === 'speaking' ? 'speaker' : 'mic'} size={20} />
       </div>
       <div className="live-text">
-        <strong>{labels[snapshot.phase]}</strong>
+        <strong>{snapshot.phase === 'error' ? snapshot.error || LIVE_LABEL.error : LIVE_LABEL[snapshot.phase]}</strong>
         <span>{snapshot.phase !== 'error' && snapshot.error ? snapshot.error : snapshot.caption}</span>
       </div>
-      <Button variant="text" onClick={onClose}>
+      <Button variant="text" onClick={endLive}>
         End voice
       </Button>
     </div>
@@ -108,7 +95,9 @@ export function Composer({ session, worker, onNewSession, onToggleTrace, onShort
   const [sending, setSending] = useState(false);
   const [dictation, setDictation] = useState<Dictation | null>(null);
   const [transcribing, setTranscribing] = useState(false);
-  const [live, setLive] = useState(false);
+  const conversation = useLive();
+  // The conversation may be with another session: it is shown where it belongs.
+  const live = conversation?.sessionId === session.id;
   const [help, setHelp] = useState(false);
   const [agentCommands, setAgentCommands] = useState<AgentCommand[]>([]);
   const [selected, setSelected] = useState(0);
@@ -126,7 +115,6 @@ export function Composer({ session, worker, onNewSession, onToggleTrace, onShort
   // Each session keeps its own draft.
   useEffect(() => {
     setText(sessionStorage.getItem(`draft.${session.id}`) ?? '');
-    setLive(false);
     setAgentCommands([]);
     setRecalled(-1);
     if (!wasGlanced(session.id)) input.current?.focus();
@@ -162,7 +150,7 @@ export function Composer({ session, worker, onNewSession, onToggleTrace, onShort
     send: (message, mode) => (message.trim() ? post(message.trim(), mode) : Promise.resolve(notify('info', 'Add the message after the command.'))),
     openNewSession: onNewSession,
     toggleFullTrace: onToggleTrace,
-    startVoice: () => (voiceReady ? setLive(true) : notify('info', 'Enable voice under Settings first.')),
+    startVoice: () => (voiceReady ? startLive(session.id) : notify('info', 'Enable voice under Settings first.')),
     showHelp: () => setHelp(true),
     showShortcuts: onShortcuts,
   };
@@ -328,7 +316,7 @@ export function Composer({ session, worker, onNewSession, onToggleTrace, onShort
           ))}
         </div>
       )}
-      {live && <LiveBar sessionId={session.id} onClose={() => setLive(false)} />}
+      {live && <LiveBar snapshot={conversation.snapshot} />}
       <div className={`composer ${dictation ? 'composer-recording' : ''}`}>
         <textarea
           ref={input}
@@ -347,8 +335,14 @@ export function Composer({ session, worker, onNewSession, onToggleTrace, onShort
           <span className="composer-hint">{hint}</span>
           {voiceReady && (
             <>
-              <IconButton icon="mic" label={dictation ? 'Stop and transcribe' : 'Dictate a message'} className={dictation ? 'recording' : ''} busy={transcribing} onClick={toggleDictation} disabled={!online || live} />
-              <IconButton icon="wave" label="Live voice conversation" active={live} onClick={() => setLive(!live)} disabled={!online || !!dictation} />
+              <IconButton icon="mic" label={dictation ? 'Stop and transcribe' : 'Dictate a message'} className={dictation ? 'recording' : ''} busy={transcribing} onClick={toggleDictation} disabled={!online || !!conversation} />
+              <IconButton
+                icon="wave"
+                label={conversation && !live ? 'Move the voice conversation here' : 'Live voice conversation'}
+                active={live}
+                onClick={() => (live ? endLive() : startLive(session.id))}
+                disabled={!online || !!dictation}
+              />
             </>
           )}
           {busy && (

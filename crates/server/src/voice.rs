@@ -80,14 +80,18 @@ impl VoiceService {
 
     /// Load the models at start-up if the user enabled voice before.
     pub fn autostart(&'static self) {
-        if let Ok(chosen) = std::fs::read_to_string(self.marker()) {
-            self.enable(chosen.trim());
+        if self.marker().is_file() {
+            self.enable("", "");
         }
     }
 
-    /// The speech recognition model in use, or chosen last.
-    fn stt_model(&self) -> String {
-        std::fs::read_to_string(self.marker()).map(|id| id.trim().to_owned()).ok().filter(|id| !id.is_empty()).unwrap_or_else(|| DEFAULT_STT.into())
+    /// The models in use, or chosen last: speech recognition, then speech
+    /// synthesis. The marker file holds their ids, separated by a space
+    /// (one written by an earlier version only names the first).
+    fn chosen(&self) -> (String, String) {
+        let marker = std::fs::read_to_string(self.marker()).unwrap_or_default();
+        let mut ids = marker.split_whitespace();
+        (ids.next().unwrap_or(DEFAULT_STT).to_owned(), ids.next().unwrap_or(DEFAULT_TTS).to_owned())
     }
 
     pub fn status(&self) -> Value {
@@ -98,8 +102,11 @@ impl VoiceService {
             State::Failed(error) => json!({"available": available, "state": "failed", "error": error}),
             State::Ready(engine) => json!({"available": available, "state": "ready", "voices": voices(engine)}),
         };
-        status["stt"] = json!(self.stt_model());
+        let (stt, tts) = self.chosen();
+        status["stt"] = json!(stt);
         status["stt_models"] = stt_models();
+        status["tts"] = json!(tts);
+        status["tts_models"] = tts_models();
         status
     }
 
@@ -112,20 +119,22 @@ impl VoiceService {
         }
     }
 
-    /// Download (first time) and load the models in the background, with
-    /// the speech recognition model `stt` (an id from `stt_models`; empty
-    /// keeps the one chosen before). Choosing another model while voice is
-    /// on unloads the one in use first: holding both would double the
-    /// memory voice needs, for the few seconds a switch takes.
+    /// Download (first time) and load the models in the background: the
+    /// speech recognition model `stt` and the speech synthesis model `tts`
+    /// (ids from `stt_models` and `tts_models`; empty keeps the one chosen
+    /// before). Choosing another model while voice is on unloads the ones
+    /// in use first: holding both would double the memory voice needs, for
+    /// the few seconds a switch takes.
     #[cfg(feature = "voice")]
-    pub fn enable(&'static self, stt: &str) {
-        let current = self.stt_model();
-        let wanted = shepherd_voice::SttModel::from_id(if stt.is_empty() { &current } else { stt }).unwrap_or_default();
+    pub fn enable(&'static self, stt: &str, tts: &str) {
+        let current = self.chosen();
+        let stt = shepherd_voice::SttModel::from_id(if stt.is_empty() { &current.0 } else { stt }).unwrap_or_default();
+        let tts = shepherd_voice::TtsModel::from_id(if tts.is_empty() { &current.1 } else { tts }).unwrap_or_default();
         {
             let mut state = self.state.write().unwrap();
             match &*state {
                 State::Loading(_) => return,
-                State::Ready(_) if current == wanted.id() => return,
+                State::Ready(_) if current.0 == stt.id() && current.1 == tts.id() => return,
                 _ => *state = State::Loading("starting".into()),
             }
         }
@@ -133,7 +142,8 @@ impl VoiceService {
             let config = shepherd_voice::VoiceConfig {
                 model_dir: self.model_dir.clone(),
                 threads: 0,
-                stt: wanted,
+                stt,
+                tts,
                 download_env: shepherd_protocol::proxy::current().env_vars(),
             };
             let progress = |line: &str| {
@@ -145,7 +155,7 @@ impl VoiceService {
                 std::fs::create_dir_all(&self.model_dir).map_err(|e| e.to_string()).and_then(|_| Engine::load(&config, &progress).map_err(|e| e.to_string()));
             let next = match loaded {
                 Ok(engine) => {
-                    let _ = std::fs::write(self.marker(), wanted.id());
+                    let _ = std::fs::write(self.marker(), format!("{} {}", stt.id(), tts.id()));
                     shepherd_protocol::info!("voice: ready");
                     State::Ready(Arc::new(engine))
                 }
@@ -160,7 +170,7 @@ impl VoiceService {
     }
 
     #[cfg(not(feature = "voice"))]
-    pub fn enable(&'static self, _stt: &str) {
+    pub fn enable(&'static self, _stt: &str, _tts: &str) {
         *self.state.write().unwrap() = State::Failed("this build does not include voice support".into());
     }
 
@@ -178,8 +188,9 @@ impl VoiceService {
     }
 }
 
-/// The speech recognition model voice starts with.
+/// The models voice starts with.
 const DEFAULT_STT: &str = "parakeet-110m";
+const DEFAULT_TTS: &str = "supertonic-2";
 
 #[cfg(feature = "voice")]
 fn stt_models() -> Value {
@@ -187,6 +198,15 @@ fn stt_models() -> Value {
 }
 #[cfg(not(feature = "voice"))]
 fn stt_models() -> Value {
+    json!([])
+}
+
+#[cfg(feature = "voice")]
+fn tts_models() -> Value {
+    shepherd_voice::TtsModel::ALL.iter().map(|m| json!({"id": m.id(), "name": m.name(), "download_mb": m.download_size() / 1_000_000})).collect()
+}
+#[cfg(not(feature = "voice"))]
+fn tts_models() -> Value {
     json!([])
 }
 
@@ -200,6 +220,9 @@ fn transcribe(engine: &Engine, samples: &[f32]) -> Result<String, String> {
 }
 #[cfg(feature = "voice")]
 fn synthesize(engine: &Engine, text: &str, voice: &str, speed: f32) -> Result<Speech, String> {
+    // Each model has voices of its own, and a browser remembers the one it
+    // chose: a voice this model lacks is the default voice, not an error.
+    let voice = if engine.voices().iter().any(|name| name.eq_ignore_ascii_case(voice)) { voice } else { "" };
     let options = shepherd_voice::TtsOptions { voice: voice.to_owned(), speed: if speed.is_finite() { speed.clamp(0.5, 2.0) } else { 1.0 } };
     engine.synthesize(text, &options).map(|audio| Speech { samples: audio.samples, sample_rate: audio.sample_rate }).map_err(|e| e.to_string())
 }
@@ -357,15 +380,22 @@ struct Enable {
     /// The speech recognition model; empty keeps the current one.
     #[serde(default)]
     stt: String,
+    /// The speech synthesis model; empty keeps the current one.
+    #[serde(default)]
+    tts: String,
 }
 
 async fn enable(req: &mut Request) -> Api {
     // An empty body (older pages) enables voice as it was.
     let input: Enable = req.parse_json_with_max_size(1024).await.unwrap_or_default();
-    if !input.stt.is_empty() && !stt_models().as_array().is_some_and(|models| models.iter().any(|m| m["id"] == input.stt.as_str())) {
+    let offered = |models: Value, id: &str| id.is_empty() || models.as_array().is_some_and(|models| models.iter().any(|m| m["id"] == id));
+    if !offered(stt_models(), &input.stt) {
         return Err(ApiError::bad("unknown speech recognition model"));
     }
-    app().voice.enable(&input.stt);
+    if !offered(tts_models(), &input.tts) {
+        return Err(ApiError::bad("unknown speech synthesis model"));
+    }
+    app().voice.enable(&input.stt, &input.tts);
     Ok(app().voice.status())
 }
 crate::endpoint!(enable_handler => enable);

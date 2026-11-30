@@ -11,7 +11,7 @@
 
 use std::time::Instant;
 
-use shepherd_voice::{Audio, SttModel, TtsOptions, Voice, VoiceConfig, resample, wav_decode, wav_encode};
+use shepherd_voice::{Audio, SttModel, TtsModel, TtsOptions, Voice, VoiceConfig, resample, wav_decode, wav_encode};
 
 type AnyResult<T> = Result<T, Box<dyn std::error::Error>>;
 
@@ -28,7 +28,8 @@ fn load() -> AnyResult<Voice> {
     let threads = std::env::var("SHEPHERD_VOICE_THREADS").ok().and_then(|t| t.parse().ok()).unwrap_or(0);
     let start = Instant::now();
     let stt = std::env::var("SHEPHERD_VOICE_STT").ok().and_then(|id| SttModel::from_id(&id)).unwrap_or_default();
-    let voice = Voice::load(&VoiceConfig { model_dir, threads, stt, download_env: Vec::new() }, &|line| eprintln!("  {line}"))?;
+    let tts = std::env::var("SHEPHERD_VOICE_TTS").ok().and_then(|id| TtsModel::from_id(&id)).unwrap_or_default();
+    let voice = Voice::load(&VoiceConfig { model_dir, threads, stt, tts, download_env: Vec::new() }, &|line| eprintln!("  {line}"))?;
     eprintln!("load: {:.0} ms", ms(start));
     Ok(voice)
 }

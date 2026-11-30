@@ -7,14 +7,17 @@
 //!   Two sizes ([`SttModel`]): the 110M model (English) is the default and
 //!   runs live on a fraction of one core in under 400 MB; the 0.6B v3 model
 //!   (25 European languages, 4-bit encoder) needs about twice that.
-//! * Text-to-speech: Supertonic (Supertone), character-level, 44.1 kHz out.
+//! * Text-to-speech, two models ([`TtsModel`]): Supertonic 2 (Supertone),
+//!   character-level, 44.1 kHz, is the default and the fast one; Kokoro 82M
+//!   sounds more natural and costs several times the compute. Kokoro reads
+//!   phonemes, which `phonemes.rs` makes from a downloaded lexicon.
 //!
-//! Both run on the CPU through ONNX Runtime. Model files are downloaded once
+//! All run on the CPU through ONNX Runtime. Model files are downloaded once
 //! into [`VoiceConfig::model_dir`] (see `download.rs` for the pinned URLs).
 //!
 //! The environment variable `SHEPHERD_VOICE_TTS_STEPS` (1..=32, default 5)
-//! overrides the number of synthesis refinement steps; each step costs about
-//! 5 ms per second of generated audio.
+//! overrides the number of Supertonic's refinement steps; each step costs
+//! about 5 ms per second of generated audio.
 
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
@@ -22,9 +25,12 @@ use std::sync::{Mutex, MutexGuard};
 mod audio;
 mod download;
 mod json;
+mod kokoro;
 mod mel;
+mod phonemes;
 mod rt;
 mod stt;
+mod supertonic;
 mod text;
 mod tts;
 
@@ -101,6 +107,52 @@ impl SttModel {
     }
 }
 
+/// The speech synthesis model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TtsModel {
+    /// Supertonic 2: reads characters, so it needs no phonemes. About
+    /// 265 MB to download; a sentence takes a fraction of a second.
+    #[default]
+    Supertonic2,
+    /// Kokoro 82M v1.0, American English. More natural; about 335 MB to
+    /// download and several times the compute of Supertonic.
+    Kokoro82m,
+}
+
+impl TtsModel {
+    pub const ALL: [TtsModel; 2] = [TtsModel::Supertonic2, TtsModel::Kokoro82m];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            TtsModel::Supertonic2 => "supertonic-2",
+            TtsModel::Kokoro82m => "kokoro-82m",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<TtsModel> {
+        TtsModel::ALL.into_iter().find(|m| m.id() == id)
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            TtsModel::Supertonic2 => "Supertonic 2 — fast, light",
+            TtsModel::Kokoro82m => "Kokoro 82M — more natural, slower",
+        }
+    }
+
+    /// Download size, in bytes.
+    pub fn download_size(self) -> u64 {
+        self.files().iter().map(|f| f.size).sum()
+    }
+
+    fn files(self) -> &'static [download::ModelFile] {
+        match self {
+            TtsModel::Supertonic2 => download::SUPERTONIC_FILES,
+            TtsModel::Kokoro82m => download::KOKORO_FILES,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct VoiceConfig {
     /// Directory the model files live in (downloaded on first use).
@@ -109,6 +161,8 @@ pub struct VoiceConfig {
     pub threads: usize,
     /// Which speech recognition model to use.
     pub stt: SttModel,
+    /// Which speech synthesis model to use.
+    pub tts: TtsModel,
     /// Extra environment for the one-time model download, which is where a
     /// proxy is configured (`HTTPS_PROXY` and friends).
     pub download_env: Vec<(String, String)>,
@@ -177,11 +231,11 @@ impl Voice {
     /// `progress` receives short human-readable status lines.
     pub fn load(cfg: &VoiceConfig, progress: &dyn Fn(&str)) -> Result<Voice> {
         let threads = if cfg.threads == 0 { physical_cores().clamp(1, MAX_AUTO_THREADS) } else { cfg.threads.min(64) };
-        let files: Vec<download::ModelFile> = cfg.stt.files().iter().chain(download::TTS_FILES).cloned().collect();
+        let files: Vec<download::ModelFile> = cfg.stt.files().iter().chain(cfg.tts.files()).cloned().collect();
         download::ensure(&cfg.model_dir, &files, &cfg.download_env, progress)?;
         progress(&format!("loading voice models ({threads} threads)"));
         let stt = cfg.stt.load(&cfg.model_dir, threads)?;
-        let tts = tts::Tts::load(&cfg.model_dir.join(download::TTS_DIR), threads)?;
+        let tts = tts::Tts::load(cfg.tts, &cfg.model_dir, threads)?;
         // What an earlier version downloaded and nothing uses any more.
         for dir in download::OBSOLETE_DIRS {
             let path = cfg.model_dir.join(dir);

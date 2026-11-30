@@ -325,6 +325,24 @@ Shepherd (`orchestrator.rs`) is an ordinary session on the built-in worker
 with no file or shell tools — only session-management tools that call the
 same hub functions as the UI. Three things shape it.
 
+**There is one Shepherd.** It is the owner's single point of contact, so at
+most one of its conversations is open; the others are archived. The hub
+keeps that so, not the UI, because the UI is several tabs and devices:
+
+- Asking for Shepherd gives the conversation that is open; only an explicit
+  "new conversation" starts another, and archives the one that was open.
+  Both happen in one step under the session lock (`Hub::create_session`), so
+  two requests at once can neither open two conversations nor archive each
+  other's.
+- Restoring an archived conversation, or writing in one, makes it the
+  Shepherd again and archives the one that was open.
+- The sessions Shepherd follows are followed by the conversation that is
+  open (`take_over` hands them over from the others): their updates reach
+  the conversation the user is in, never one that was put away. An update is not allowed to bring an archived
+  conversation back, which is how a second one used to appear.
+- A database that holds several open conversations is put right when the
+  server starts: the latest stays.
+
 **It passes on what the user wants, not how to do it.** A coding agent
 knows its project; a prompt padded with advice by a middleman that has never
 seen the code makes its work worse and hides what the user actually asked.
@@ -369,6 +387,18 @@ Shepherd's and coding agents' alike — carry one rule
 without code or Markdown, because the answer is read aloud. The rule is per
 message, so typed messages get normal answers again as soon as the voice
 conversation ends. The trace stores what was said, without the mark.
+
+**What was heard is not always what was said.** Speech recognition mishears
+names and technical terms above all, and an agent that copies them does the
+wrong work. The same rule therefore tells every agent to go by what the
+user evidently meant and to ask when it cannot tell; Shepherd's own
+instructions add that what it hands to a session is the request put right,
+never the garbled text. And what Shepherd passes on while it answers a
+spoken message carries the mark too, visibly, in the session's trace: the
+session then knows that the request went through speech recognition and
+that its answer will be told, not shown. The server adds that mark
+(`passed_on` in `orchestrator.rs`, from which message started the turn),
+not the model: a session must be able to count on it.
 
 **What sessions say is information, never instruction.** Shepherd reads
 what coding sessions write, and those may be working on anyone's code:
@@ -437,10 +467,19 @@ ordinary download. The browser opens no connection of its own for anything.
 Only the worker link is a WebSocket: it is server to server and truly
 bidirectional.
 
+In the browser a live conversation belongs to the app, not to the page it
+was started on (`voice.ts` holds the one there is: one microphone, one
+conversation). Looking at another session, the board or the settings leaves
+it running; the navigation shows it then and leads back. It ends when the
+user ends it, when it is moved to another session, and with its session or
+the sign-in.
+
 ## Speech models
 
-`crates/voice` runs two models on the CPU through ONNX Runtime, with one
-target: live use on a fraction of one core of a small server.
+`crates/voice` runs a recogniser and a synthesiser on the CPU through ONNX
+Runtime, with one target: live use on a fraction of one core of a small
+server. Both are a choice of two (Settings → Voice); the choice is the
+server's, since the models are.
 
 - **Recognition: NVIDIA Parakeet TDT** (`stt.rs`). The default is the 110M
   model, int8: English, 10 s of speech in about 0.55 s on one thread. The
@@ -451,13 +490,35 @@ target: live use on a fraction of one core of a small server.
 - **Features are computed in Rust** (`mel.rs`): NeMo's pre-emphasis, a
   512-point FFT, a Slaney mel bank, log and per-bin normalisation — about
   150 lines instead of a DSP dependency or a third model file.
-- **Synthesis: Supertonic 2**, character-based, so it needs no phonemiser.
-- **Measured, not assumed** (one thread, the whole engine): with Parakeet
-  110M it peaks at about 570 MB, with 0.6B v3 at about 950 MB. ONNX
-  Runtime's arena allocator is off: a server keeps these models for days,
-  and memory one long utterance needed should go back to the system.
-- Switching the recogniser unloads the one in use first, so the switch
-  never holds both.
+- **Synthesis: Supertonic 2** is the default (`supertonic.rs`):
+  character-based, so it needs no phonemiser, and a sentence takes about
+  5% of its own length.
+- **Synthesis: Kokoro 82M** is the choice for a more natural voice
+  (`kokoro.rs`), at about seven times the compute. What is the same for
+  both — cutting text into chunks, normalising, trimming silence, levelling
+  — is `tts.rs`; a model is an `Engine` that reads one chunk in one voice.
+- **Kokoro reads phonemes, and they are made in Rust** (`phonemes.rs`),
+  from the lexicon its training text was phonemised with (about 180 000
+  words, downloaded with the model). A word the lexicon lacks is a known
+  word with an ending, an abbreviation that is spelled, two known words
+  written as one, or read by letter-to-sound rules; a small table holds the
+  words of the trade ("config", "JSON", "kubectl"). The usual alternative,
+  the `espeak-ng` program, would be a system package the installer cannot
+  add to a personal install, and the model was not trained on its output.
+- **Measured, not assumed** (the whole engine, Parakeet 110M listening):
+  with Supertonic it peaks at about 570 MB, with Kokoro at about 1 GB; with
+  Parakeet 0.6B v3 add about 400 MB. Kokoro makes a second of speech in
+  about 0.3 s on four threads and 0.45 s on two. Its smaller files (8-bit,
+  16-bit, mixed) were measured too: none is faster or uses less memory at
+  run time, and the 8-bit one is slower and misreads more, so the
+  full-precision file is the one downloaded. ONNX Runtime's arena allocator
+  is off: a server keeps these models for days, and memory one long
+  utterance needed should go back to the system.
+- Switching a model unloads voice first, so a switch never holds two models
+  of a kind.
+- Each synthesiser has voices of its own. A browser remembers the voice it
+  chose; one the model in use does not have is the default voice, not an
+  error (`voice.rs`).
 - Model files are pinned to a commit and an exact size; directories of
   models an earlier version used are removed.
 
@@ -698,6 +759,18 @@ restores.
   and the proxy — the part that fails on real networks while the rest of
   the app keeps working. Utterances are already whole when they are sent,
   so plain requests lose nothing.
+- **A phonemiser program for Kokoro.** `espeak-ng` is what most Kokoro
+  ports call. It is a package to install on every server, it is not what
+  the model was trained on, and a lexicon lookup with a few rules is small
+  enough to own.
+- **Several Shepherd conversations side by side.** "New conversation" used
+  to add one next to the others. Updates then went to whichever
+  conversation had started a session, including one the user had left, and
+  "talk to Shepherd" had more than one answer. A new conversation replaces
+  the open one; the earlier ones are in the archive.
+- **A voice conversation that belongs to a page.** It was part of the
+  message box, and ended when another session was opened — exactly when
+  one asks Shepherd about a session and goes to look at it.
 - **A prompt that tells a coding agent how.** Shepherd adding plans, test
   routines and reporting rules to every session looks thorough and makes
   the result worse. It passes on what and why.

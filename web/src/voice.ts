@@ -4,6 +4,7 @@
 // The heavy lifting (speech recognition and synthesis) happens on the
 // server; the browser only detects when someone is speaking and plays audio.
 
+import { useSyncExternalStore } from 'react';
 import { api } from './api';
 
 export interface VoicePrefs {
@@ -381,3 +382,64 @@ export class LiveVoice {
     this.stream = null;
   }
 }
+
+// ---- the one live conversation ----------------------------------------------------------
+
+/** The live conversation that is going on: with which session, and how it stands. */
+export interface Live {
+  sessionId: string;
+  snapshot: LiveSnapshot;
+}
+
+// The conversation belongs to the app, not to the page it was started on:
+// looking at another session, the board or the settings leaves it running.
+// There is one microphone, so there is one conversation.
+let conversation: LiveVoice | null = null;
+let live: Live | null = null;
+const watchers = new Set<() => void>();
+
+function publish(next: Live | null) {
+  live = next;
+  watchers.forEach((watcher) => watcher());
+}
+
+/** Start talking with a session; a conversation with another one ends. */
+export function startLive(sessionId: string) {
+  if (live?.sessionId === sessionId) return;
+  endLive();
+  const started = new LiveVoice(sessionId);
+  conversation = started;
+  started.onChange = (snapshot) => {
+    if (conversation === started) publish({ sessionId, snapshot });
+  };
+  publish({ sessionId, snapshot: started.snapshot });
+  void started.start();
+}
+
+export function endLive() {
+  conversation?.stop();
+  conversation = null;
+  if (live) publish(null);
+}
+
+export const currentLive = () => live;
+
+/** The live conversation, for a component that shows it. */
+export function useLive(): Live | null {
+  return useSyncExternalStore(
+    (watcher) => {
+      watchers.add(watcher);
+      return () => watchers.delete(watcher);
+    },
+    () => live,
+  );
+}
+
+export const LIVE_LABEL: Record<LivePhase, string> = {
+  connecting: 'Connecting…',
+  listening: 'Listening — just talk',
+  hearing: 'Hearing you…',
+  thinking: 'Thinking…',
+  speaking: 'Speaking — talk to interrupt',
+  error: 'Voice unavailable',
+};

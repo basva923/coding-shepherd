@@ -9,6 +9,7 @@ import { costLabel, isActive, navigate, sessionPath, setPrefs, stateLabel, timeA
 import { archiveSessions, attempt, createSession, getState, useStore } from '../store';
 import type { SearchHit, Session } from '../types';
 import { Icon, IconButton, Spinner, StateDot, type IconName } from '../ui';
+import { endLive, LIVE_LABEL, useLive } from '../voice';
 
 /** `place`: where the session runs (its project), said when the list mixes projects. */
 function SessionItem({ session, active, now, place, mixed, offline }: { session: Session; active: boolean; now: number; place?: string; mixed?: boolean; offline: boolean }) {
@@ -73,7 +74,9 @@ function SearchResults({ query, onPick }: { query: string; onPick: () => void })
   );
 }
 
-/** Open the Shepherd conversation, starting one if there is none. */
+/** Open the Shepherd conversation, starting one if there is none. There is
+ *  one: `fresh` starts a new conversation and archives the one that was open
+ *  (the server sees to that, and to two tabs asking at once). */
 export async function openShepherd(fresh = false) {
   const sessions = Object.values(getState().sessions);
   const existing = sessions.filter((s) => s.kind === 'orchestrator' && !s.archived_at).sort((a, b) => b.updated_at - a.updated_at)[0];
@@ -81,8 +84,47 @@ export async function openShepherd(fresh = false) {
     navigate(sessionPath(existing.id));
     return;
   }
-  const session = await attempt(() => createSession({ kind: 'orchestrator' }));
+  const session = await attempt(() => createSession({ kind: 'orchestrator', fresh }));
   if (session) navigate(sessionPath(session.id));
+}
+
+/** The live voice conversation, shown while another page is open: it goes
+ *  on wherever you look. A click leads back to the session it is with. */
+export function VoiceDock({ activeId, compact, onNavigate }: { activeId: string; compact?: boolean; onNavigate?: () => void }) {
+  const live = useLive();
+  const session = useStore((s) => (live ? s.sessions[live.sessionId] : undefined));
+  if (!live || live.sessionId === activeId) return null;
+  const { phase, level, error, caption } = live.snapshot;
+  const who = !session ? 'a session' : session.kind === 'orchestrator' ? 'Shepherd' : session.title;
+  const label = phase === 'error' ? error || LIVE_LABEL.error : LIVE_LABEL[phase];
+  const orb = (
+    <span className="live-orb" style={{ transform: `scale(${1 + level * 0.55})` }}>
+      <Icon name={phase === 'speaking' ? 'speaker' : 'mic'} size={compact ? 16 : 18} />
+    </span>
+  );
+  const open = () => {
+    navigate(sessionPath(live.sessionId));
+    onNavigate?.();
+  };
+  if (compact) {
+    return (
+      <button type="button" className={`voice-dock compact live-${phase}`} onClick={open} title={`Voice conversation with ${who} — ${label}`} aria-label={`Voice conversation with ${who}`}>
+        {orb}
+      </button>
+    );
+  }
+  return (
+    <div className={`voice-dock live live-${phase}`} role="status" aria-label="Voice conversation">
+      <button type="button" className="voice-dock-open" onClick={open} title="Open the conversation">
+        {orb}
+        <span className="live-text">
+          <strong>Talking with {who}</strong>
+          <span>{caption && phase !== 'error' ? caption : label}</span>
+        </span>
+      </button>
+      <IconButton icon="x" label="End voice" onClick={endLive} />
+    </div>
+  );
 }
 
 
@@ -109,14 +151,15 @@ export function Nav({ route, collapsed, open, onNew, onNavigate }: Props) {
   const projectList = useMemo(() => Object.values(projects).sort((a, b) => a.name.localeCompare(b.name)), [projects]);
   // One project's sessions, or everyone's; a project that is gone shows all.
   const only = projects[prefs.project] ? prefs.project : '';
-  const { orchestrators, attention, working, rest, archived } = useMemo(() => {
+  const { shepherd, attention, working, rest, archived } = useMemo(() => {
     const all = Object.values(sessions)
       .filter((s) => !only || s.kind !== 'coding' || s.project_id === only)
       .sort((a, b) => b.updated_at - a.updated_at);
     const live = all.filter((s) => !s.archived_at);
     const coding = live.filter((s) => s.kind === 'coding');
     return {
-      orchestrators: live.filter((s) => s.kind === 'orchestrator'),
+      // There is one (the server keeps it that way).
+      shepherd: live.find((s) => s.kind === 'orchestrator'),
       attention: coding.filter((s) => s.state === 'waiting' || s.state === 'error'),
       working: coding.filter((s) => s.state === 'running' || s.state === 'starting'),
       rest: coding.filter((s) => s.state === 'idle' || s.state === 'closed'),
@@ -131,7 +174,6 @@ export function Nav({ route, collapsed, open, onNew, onNavigate }: Props) {
 
   // A project with nothing but history shows it, unless it was closed.
   const showArchived = archivedOpen ?? (!!only && attention.length + working.length + rest.length === 0);
-  const shepherd = orchestrators[0];
   const offlineWorkers = Object.values(workers).filter((w) => !w.online).length;
   const destinations: { path: string; page: Route['page']; label: string; icon: IconName; badge?: number }[] = [
     { path: '/board', page: 'board', label: 'Board', icon: 'grid' },
@@ -170,6 +212,7 @@ export function Nav({ route, collapsed, open, onNew, onNavigate }: Props) {
         </div>
         <div className="nav-scroll">
           <IconButton icon="crook" label="Shepherd" active={!!shepherd && shepherd.id === activeId} onClick={() => void openShepherd()} />
+          <VoiceDock activeId={activeId} compact />
           {[...attention, ...working].slice(0, 10).map((session) => (
             <a key={session.id} className={`rail-session ${session.id === activeId ? 'active' : ''}`} href={`#${sessionPath(session.id)}`} title={`${session.title} — ${stateLabel[session.state]}`}>
               <StateDot state={session.state} />
@@ -271,9 +314,8 @@ export function Nav({ route, collapsed, open, onNew, onNavigate }: Props) {
                 </span>
                 {shepherd && <StateDot state={shepherd.state} offline={!workers[shepherd.worker_id]?.online} />}
               </button>
-              <IconButton icon="plus" label="New Shepherd conversation" onClick={() => void openShepherd(true).then(onNavigate)} />
+              <IconButton icon="plus" label="New Shepherd conversation (this one is archived)" onClick={() => void openShepherd(true).then(onNavigate)} />
             </div>
-            {orchestrators.slice(1).map((session) => item(session))}
             {elsewhere > 0 && (
               <button type="button" className="nav-label nav-elsewhere" onClick={() => setPrefs({ project: '' })} title="Show all projects">
                 Needs you in other projects <span>{elsewhere}</span>
@@ -296,6 +338,7 @@ export function Nav({ route, collapsed, open, onNew, onNavigate }: Props) {
           </>
         )}
       </div>
+      <VoiceDock activeId={activeId} onNavigate={onNavigate} />
       {foot}
     </aside>
   );

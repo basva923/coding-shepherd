@@ -167,6 +167,9 @@ pub struct NewSession {
     pub parent_id: Option<String>,
     /// Who wrote the prompt: `user`, `voice`, `orchestrator`.
     pub source: String,
+    /// Shepherd only: start a new conversation although one is open, which
+    /// is then archived. Otherwise asking for Shepherd gives the open one.
+    pub fresh: bool,
 }
 
 type PendingReply = (String, oneshot::Sender<Result<Value, String>>);
@@ -191,6 +194,9 @@ pub struct Hub {
     /// Per orchestrator, while it is answering session updates and no person
     /// has spoken since: the sessions those updates were about.
     auto_scope: Mutex<HashMap<String, HashSet<String>>>,
+    /// Orchestrators whose turn in progress answers something the user said
+    /// aloud: what they pass on to sessions in it is marked as spoken.
+    spoken: Mutex<HashSet<String>>,
     /// Orchestrator conversations are compacted beyond this many tokens of
     /// context (0 = never), and when each was compacted last.
     compact_limit: AtomicU64,
@@ -217,9 +223,17 @@ impl Hub {
             seen_by_parent: Mutex::new(HashMap::new()),
             auto_turns: Mutex::new(HashMap::new()),
             auto_scope: Mutex::new(HashMap::new()),
+            spoken: Mutex::new(HashSet::new()),
             compact_limit: AtomicU64::new(0),
             compacted: Mutex::new(HashMap::new()),
         });
+        // A database from before there was one Shepherd may hold several
+        // open conversations: the latest stays.
+        let latest = hub.shepherd().map(|s| s.id);
+        if let Some(latest) = latest {
+            let moved = take_over(&mut hub.sessions.write().unwrap(), &latest, now_ms());
+            hub.settle(moved);
+        }
         tokio::spawn(notifier(Arc::downgrade(&hub), update_rx));
         Ok(hub)
     }
@@ -921,7 +935,42 @@ impl Hub {
         Ok(snapshot)
     }
 
+    /// The Shepherd conversation: the one orchestrator session that is not
+    /// archived (the latest, should there ever be more).
+    pub fn shepherd(&self) -> Option<SessionRow> {
+        self.sessions.read().unwrap().values().filter(|s| s.kind == SessionKind::Orchestrator && s.archived_at.is_none()).max_by_key(|s| s.updated_at).cloned()
+    }
+
+    /// Store and announce what [`take_over`] changed, and release the
+    /// agents of the conversations it archived.
+    fn settle(&self, moved: Vec<SessionRow>) {
+        for session in moved {
+            if session.kind == SessionKind::Orchestrator && session.archived_at.is_some() {
+                self.spoken.lock().unwrap().remove(&session.id);
+                let _ = self.send_to_worker(&session.worker_id, ToWorker::Close { session_id: session.id.clone(), delete: false });
+            }
+            let stored = session.clone();
+            self.db.write_behind(move |c| store::session_upsert(c, &stored), |_| {});
+            self.publish_session(&session);
+        }
+    }
+
     pub fn create_session(&self, mut new: NewSession) -> Result<SessionRow, String> {
+        let shepherd = new.spec.kind == SessionKind::Orchestrator;
+        // There is one Shepherd: asking for it gives the conversation that is open.
+        let open = |hub: &Hub, prompt: Option<&str>, source: &str| match hub.shepherd() {
+            Some(existing) => match prompt {
+                Some(prompt) => hub.send_message(&existing.id, prompt, Delivery::Enqueue, source).map(|_| Some(existing)),
+                None => Ok(Some(existing)),
+            },
+            None => Ok(None),
+        };
+        if shepherd
+            && !new.fresh
+            && let Some(existing) = open(self, new.prompt.as_deref(), &new.source)?
+        {
+            return Ok(existing);
+        }
         // A coding session runs where its project is, nowhere else.
         match (new.project_id.as_deref(), new.spec.kind) {
             (Some(id), _) => {
@@ -949,7 +998,25 @@ impl Hub {
             new.spec.title.clone().filter(|t| !t.trim().is_empty()).or_else(|| new.prompt.as_deref().map(first_line)).unwrap_or_else(|| "New session".into());
         let title_locked = new.spec.title.as_deref().is_some_and(|t| !t.trim().is_empty());
         let session = new_row(&new.worker_id, new.project_id, new.spec.clone(), new.parent_id, title, title_locked, now, now);
-        self.sessions.write().unwrap().insert(session.id.clone(), session.clone());
+        // In one step, so that two requests at once cannot both open a
+        // Shepherd conversation, nor archive each other's.
+        let moved = {
+            let mut sessions = self.sessions.write().unwrap();
+            let raced = shepherd && !new.fresh && sessions.values().any(|s| s.kind == SessionKind::Orchestrator && s.archived_at.is_none());
+            if raced {
+                None
+            } else {
+                sessions.insert(session.id.clone(), session.clone());
+                Some(if shepherd { take_over(&mut sessions, &session.id, now) } else { Vec::new() })
+            }
+        };
+        let Some(moved) = moved else {
+            return open(self, new.prompt.as_deref(), &new.source)?.ok_or_else(|| "the Shepherd conversation was just archived; try again".into());
+        };
+        self.settle(moved);
+        if shepherd && new.source == "voice" && new.prompt.is_some() {
+            self.spoken.lock().unwrap().insert(session.id.clone());
+        }
         let stored = session.clone();
         self.db.write_behind(move |c| store::session_upsert(c, &stored), |_| {});
         self.publish_session(&session);
@@ -976,7 +1043,19 @@ impl Hub {
             self.auto_scope.lock().unwrap().remove(session_id);
         }
         if session.archived_at.is_some() {
-            let _ = self.update_session(session_id, |s| s.archived_at = None);
+            // An update must not bring back a conversation the user put away.
+            if source == "system" {
+                return Err("the session is archived".into());
+            }
+            self.set_archived(session_id, false)?;
+        }
+        if session.kind == SessionKind::Orchestrator {
+            let mut spoken = self.spoken.lock().unwrap();
+            if source == "voice" {
+                spoken.insert(session_id.to_owned());
+            } else {
+                spoken.remove(session_id);
+            }
         }
         self.send_to_worker(&session.worker_id, ToWorker::Send { session_id: session_id.to_owned(), text: text.to_owned(), mode, source: source.to_owned() })
     }
@@ -1110,8 +1189,14 @@ impl Hub {
         self.update_session(child, |s| s.parent_id = parent).map(drop)
     }
 
+    /// Archive or restore a session. Restoring a Shepherd conversation
+    /// makes it the Shepherd: the one that was open is archived in turn.
     pub fn set_archived(&self, session_id: &str, archived: bool) -> Result<(), String> {
         let session = self.update_session(session_id, |s| s.archived_at = archived.then(now_ms))?;
+        if !archived && session.kind == SessionKind::Orchestrator {
+            let moved = take_over(&mut self.sessions.write().unwrap(), session_id, now_ms());
+            self.settle(moved);
+        }
         if archived {
             // Free the agent on the worker; the history stays.
             let _ = self.send_to_worker(&session.worker_id, ToWorker::Close { session_id: session_id.to_owned(), delete: false });
@@ -1160,6 +1245,8 @@ impl Hub {
         self.db.write(move |c| store::session_delete(c, &id)).await?;
         self.seen_by_parent.lock().unwrap().remove(session_id);
         self.auto_turns.lock().unwrap().remove(session_id);
+        self.auto_scope.lock().unwrap().remove(session_id);
+        self.spoken.lock().unwrap().remove(session_id);
         self.compacted.lock().unwrap().remove(session_id);
         self.publish(None, json!({"t": "session_removed", "id": session_id}), None);
         Ok(())
@@ -1256,6 +1343,11 @@ impl Hub {
         self.auto_scope.lock().unwrap().get(orchestrator).cloned()
     }
 
+    /// Whether the orchestrator's turn in progress answers a spoken message.
+    pub fn spoken_turn(&self, orchestrator: &str) -> bool {
+        self.spoken.lock().unwrap().contains(orchestrator)
+    }
+
     /// Where a session runs, in a few words: its project, or failing that
     /// its worker.
     pub fn place(&self, session: &SessionRow) -> String {
@@ -1269,6 +1361,30 @@ impl Hub {
     pub fn mark_seen(&self, child: &SessionRow) {
         self.seen_by_parent.lock().unwrap().insert(child.id.clone(), child.last_seq);
     }
+}
+
+/// Make `keep` the one Shepherd conversation: every other open one is
+/// archived, and the sessions the other conversations followed are followed
+/// by `keep` from now on, so their updates reach the conversation the user
+/// is in. (A conversation that was deleted took its claims with it: what it
+/// followed stays as it is.) Returns the sessions that changed.
+fn take_over(sessions: &mut HashMap<String, SessionRow>, keep: &str, now: i64) -> Vec<SessionRow> {
+    let others: HashSet<String> = sessions.values().filter(|s| s.kind == SessionKind::Orchestrator && s.id != keep).map(|s| s.id.clone()).collect();
+    let mut moved = Vec::new();
+    for session in sessions.values_mut().filter(|s| s.id != keep) {
+        let displaced = session.kind == SessionKind::Orchestrator && session.archived_at.is_none();
+        let followed_elsewhere = session.parent_id.as_ref().is_some_and(|parent| others.contains(parent));
+        if displaced {
+            session.archived_at = Some(now);
+        }
+        if followed_elsewhere {
+            session.parent_id = Some(keep.to_owned());
+        }
+        if displaced || followed_elsewhere {
+            moved.push(session.clone());
+        }
+    }
+    moved
 }
 
 /// A session that has only just been made: nothing happened in it yet.
@@ -1316,6 +1432,8 @@ fn new_row(
 
 /// First line of a prompt, shortened, as a provisional title.
 fn first_line(text: &str) -> String {
+    // The mark of a spoken request is for the agent, not part of a title.
+    let text = text.trim_start().strip_prefix(shepherd_protocol::voice::TAG).unwrap_or(text);
     let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("New session").trim();
     let mut title: String = line.chars().take(80).collect();
     if line.chars().count() > 80 {
@@ -1588,6 +1706,41 @@ pub(crate) mod tests {
         // A conversation belongs to the project its folder is in, not to one that only starts the same.
         assert!(within("/srv/shop", "/srv/shop") && within("/srv/shop/api", "/srv/shop"));
         assert!(!within("/srv/shop-old", "/srv/shop") && !within("/srv", "/srv/shop"));
+    }
+
+    #[test]
+    fn there_is_one_shepherd() {
+        let row = |id: &str, kind: SessionKind, parent: Option<&str>, archived: bool| {
+            let mut session = blank_session();
+            session.id = id.into();
+            session.kind = kind;
+            session.parent_id = parent.map(str::to_owned);
+            session.archived_at = archived.then_some(1);
+            (session.id.clone(), session)
+        };
+        let mut sessions: HashMap<String, SessionRow> = [
+            row("old", SessionKind::Orchestrator, None, false),
+            row("older", SessionKind::Orchestrator, None, true),
+            row("new", SessionKind::Orchestrator, None, false),
+            row("followed", SessionKind::Coding, Some("old"), false),
+            row("followed-long-ago", SessionKind::Coding, Some("older"), true),
+            row("own", SessionKind::Coding, None, false),
+            row("orphan", SessionKind::Coding, Some("deleted"), false),
+        ]
+        .into();
+        let mut moved: Vec<String> = take_over(&mut sessions, "new", 7).into_iter().map(|s| s.id).collect();
+        moved.sort();
+        assert_eq!(moved, ["followed", "followed-long-ago", "old"]);
+        assert_eq!(sessions["old"].archived_at, Some(7), "the conversation that was open is archived");
+        assert_eq!(sessions["older"].archived_at, Some(1));
+        assert_eq!(sessions["new"].archived_at, None);
+        // What the earlier conversations followed reports to the one that is open.
+        assert_eq!(sessions["followed"].parent_id.as_deref(), Some("new"));
+        assert_eq!(sessions["followed-long-ago"].parent_id.as_deref(), Some("new"));
+        assert_eq!(sessions["own"].parent_id, None, "a session nobody followed stays that way");
+        assert_eq!(sessions["orphan"].parent_id.as_deref(), Some("deleted"), "a deleted conversation took its claims with it");
+        assert_eq!(sessions["followed"].archived_at, None);
+        assert!(take_over(&mut sessions, "new", 9).is_empty(), "nothing left to do");
     }
 
     #[test]

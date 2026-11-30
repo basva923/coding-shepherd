@@ -560,6 +560,35 @@ said = await tell(`approve ${wants}: ${pendingRequest}`);
 run = await eventsUntil(wants, reached('idle'));
 check(/Permission approved/.test(said) && run.events.some((e) => e.kind === 'permission_done' && e.data.allow === true && e.data.by === 'orchestrator'), 'and can once the owner allows it', said);
 await api('PUT', '/api/settings', settings);
+
+console.log('spoken requests and the one Shepherd');
+const byTitle = async (title) => (await api('GET', '/api/sessions')).json.sessions.find((x) => x.title === title);
+await api('POST', `/api/sessions/${orch}/messages`, { text: `in ${project.id} start: say it aloud`, source: 'voice' });
+let aloud;
+for (let i = 0; i < 100 && !(aloud = await byTitle('say it aloud')); i++) await new Promise((r) => setTimeout(r, 100));
+check(!!aloud, 'a session started from a spoken request is named after the request, not the mark');
+run = await eventsUntil(aloud.id, reached('idle'));
+const firstSaid = run.events.find((e) => e.kind === 'user');
+check(firstSaid?.data.text === '[voice] say it aloud' && firstSaid.data.source === 'orchestrator', 'what Shepherd passes on from a spoken message is marked as spoken', JSON.stringify(firstSaid?.data));
+await eventsUntil(orch, reached('idle'));
+await tell('tell say it aloud: and now typed');
+run = await eventsUntil(aloud.id, (ev) => ev.some((e) => e.kind === 'user' && e.data.text.includes('and now typed')));
+check(run.events.some((e) => e.kind === 'user' && e.data.text === 'and now typed'), 'what it passes on from a typed message is not', JSON.stringify(run.events.filter((e) => e.kind === 'user').map((e) => e.data.text)));
+await eventsUntil(aloud.id, reached('idle'));
+
+const openShepherds = async () => (await api('GET', '/api/sessions')).json.sessions.filter((x) => x.kind === 'orchestrator' && !x.archived_at).map((x) => x.id);
+res = await api('POST', '/api/sessions', { kind: 'orchestrator', backend: 'mock' });
+check(res.json.id === orch && (await openShepherds()).length === 1, 'asking for Shepherd gives the conversation that is open');
+const both = await Promise.all([1, 2].map(() => api('POST', '/api/sessions', { kind: 'orchestrator', backend: 'mock', fresh: true })));
+const openNow = await openShepherds();
+check(both.every((r) => r.status === 200) && openNow.length === 1 && both.some((r) => r.json.id === openNow[0]), 'two fresh conversations at once leave one open', JSON.stringify(openNow));
+check((await byTitle('say it aloud')).parent_id === openNow[0], 'the sessions the earlier conversation followed report to the open one');
+res = await api('PATCH', `/api/sessions/${orch}`, { archived: false });
+check(res.status === 200 && JSON.stringify(await openShepherds()) === JSON.stringify([orch]), 'restoring a conversation makes it the Shepherd again', JSON.stringify(await openShepherds()));
+check((await byTitle('say it aloud')).parent_id === orch, 'and what is followed comes with it');
+for (const r of both) await api('DELETE', `/api/sessions/${r.json.id}`);
+await api('DELETE', `/api/sessions/${aloud.id}`);
+
 for (const title of ['think hard about it', 'use the defaults', 'Wants approval']) {
   const gone = (await api('GET', '/api/sessions')).json.sessions.find((x) => x.title === title);
   if (gone) await api('DELETE', `/api/sessions/${gone.id}`);

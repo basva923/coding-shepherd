@@ -86,7 +86,7 @@ test.describe('Claude Code', () => {
   });
 
   test('Shepherd runs on Claude Code, with its own tools', async ({ request }) => {
-    const shepherd = await startSession(request, { kind: 'orchestrator', backend: 'claude', prompt: 'list sessions', title: 'Shepherd on Claude' });
+    const shepherd = await startSession(request, { kind: 'orchestrator', fresh: true, backend: 'claude', prompt: 'list sessions', title: 'Shepherd on Claude' });
     await waitForState(request, shepherd.id, 'idle');
     // Its tools come from the host, over the control channel.
     expect(await events(request, shepherd.id)).toContain('Shepherd on Claude: ');

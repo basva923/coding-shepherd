@@ -2196,6 +2196,57 @@ a.nav-item:hover {
   color: var(--on-error-container);
 }
 
+/* The voice conversation, shown in the navigation while another page is open. */
+.voice-dock {
+  margin: 0 8px 8px;
+  gap: 4px;
+  padding: 6px 4px 6px 8px;
+}
+.voice-dock-open {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.voice-dock .live-orb {
+  width: 32px;
+  height: 32px;
+}
+.voice-dock.compact {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  margin: 4px 0;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: none;
+  cursor: pointer;
+}
+.voice-dock.compact.live-error .live-orb {
+  background: var(--error);
+  color: var(--on-error);
+}
+/* Where the navigation is off screen: next to the button that opens it. */
+.voice-float {
+  position: fixed;
+  top: 8px;
+  left: 56px;
+  z-index: 5;
+}
+.voice-float .voice-dock.compact {
+  margin: 0;
+}
+
 /* ---- changes (diff) -------------------------------------------------------------------- */
 
 .diff {
