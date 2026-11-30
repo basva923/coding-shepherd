@@ -1,0 +1,523 @@
+//! REST API for the web UI. Everything here requires a signed-in user and a
+//! same-origin request (enforced by the router's middleware).
+
+use crate::app::app;
+use crate::http::{Api, ApiError, body, param, to_json};
+use crate::hub::{LOCAL_WORKER, NewSession};
+use crate::store;
+use salvo::prelude::*;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use shepherd_protocol::{Delivery, DiffMode, PermissionMode, SessionKind, SessionSpec, WorktreeSpec, now_ms};
+
+/// Everything the UI needs to draw its first frame, in one round trip.
+async fn bootstrap(_req: &mut Request) -> Api {
+    let app = app();
+    let owner = app.hub.db.read(store::owner).await.map_err(ApiError::internal)?;
+    let settings = app.settings.get();
+    Ok(json!({
+        "user": owner,
+        "defaults": {
+            "shepherd_agent": settings.shepherd_agent,
+            "session_agent": settings.session_agent,
+            "shepherd_model": settings.shepherd_model,
+            "shepherd_effort": settings.shepherd_effort,
+            "session_model": settings.session_model,
+            "session_effort": settings.session_effort,
+        },
+        "workers": app.hub.workers(),
+        "projects": app.hub.projects(),
+        "sessions": app.hub.sessions(),
+        "voice": app.voice.status(),
+        "version": env!("CARGO_PKG_VERSION"),
+        "public_url": app.config.public_url,
+        "local_worker": LOCAL_WORKER,
+        "now": now_ms(),
+    }))
+}
+crate::endpoint!(bootstrap_handler => bootstrap);
+
+// ---- sessions -----------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct CreateSession {
+    #[serde(default)]
+    kind: SessionKind,
+    /// The project a coding session works in.
+    #[serde(default)]
+    project_id: String,
+    #[serde(default)]
+    backend: String,
+    model: Option<String>,
+    effort: Option<String>,
+    #[serde(default)]
+    permission_mode: PermissionMode,
+    /// Isolate the session in its own git worktree.
+    #[serde(default)]
+    worktree: bool,
+    branch: Option<String>,
+    prompt: Option<String>,
+    title: Option<String>,
+    #[serde(default)]
+    source: String,
+    /// False when the caller already showed its user the model and effort
+    /// and sends what they chose; otherwise the owner's defaults fill in
+    /// whatever is left out.
+    #[serde(default = "yes")]
+    defaults: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+async fn create_session(req: &mut Request) -> Api {
+    let input: CreateSession = body(req).await?;
+    let source = if input.source == "voice" { "voice" } else { "user" }.to_owned();
+    let worker_id = match input.kind {
+        SessionKind::Orchestrator => LOCAL_WORKER.to_owned(),
+        SessionKind::Coding if input.project_id.is_empty() => return Err(ApiError::bad("a coding session needs a project")),
+        SessionKind::Coding => app().hub.project(&input.project_id).ok_or_else(|| ApiError::not_found("unknown project"))?.worker_id,
+    };
+    let backend = if input.backend.is_empty() { app().hub.default_backend(&worker_id, app().settings.get().agent(input.kind)) } else { input.backend };
+    let mut new = match input.kind {
+        SessionKind::Orchestrator => crate::orchestrator::new_orchestrator_session(&backend, input.model, input.effort, input.title, input.prompt, &source)?,
+        SessionKind::Coding => NewSession {
+            project_id: Some(input.project_id),
+            worker_id,
+            spec: SessionSpec {
+                kind: SessionKind::Coding,
+                backend,
+                // Where its project is: filled in by the hub.
+                cwd: String::new(),
+                model: input.model.filter(|m| !m.is_empty()),
+                effort: input.effort.filter(|e| !e.is_empty()),
+                permission_mode: input.permission_mode,
+                worktree: input.worktree.then(|| WorktreeSpec { branch: input.branch.filter(|b| !b.trim().is_empty()), base: None }),
+                system_prompt: None,
+                title: input.title.filter(|t| !t.trim().is_empty()),
+                resume: None,
+            },
+            prompt: input.prompt.filter(|p| !p.trim().is_empty()),
+            parent_id: None,
+            source,
+        },
+    };
+    if input.defaults {
+        let offered = app().hub.worker(&new.worker_id).and_then(|w| w.info.backends.into_iter().find(|b| b.name == new.spec.backend));
+        app().settings.get().apply_defaults(&mut new.spec, offered.as_ref());
+    }
+    to_json(&app().hub.create_session(new)?)
+}
+crate::endpoint!(create_session_handler => create_session);
+
+async fn list_sessions(_req: &mut Request) -> Api {
+    Ok(json!({"sessions": app().hub.sessions()}))
+}
+crate::endpoint!(list_sessions_handler => list_sessions);
+
+fn known_session(req: &Request) -> Result<String, ApiError> {
+    let id = param(req, "id")?;
+    if app().hub.session(&id).is_none() {
+        return Err(ApiError::not_found("unknown session"));
+    }
+    Ok(id)
+}
+
+/// A page of the trace. `after=N` reads forward from N; `before=N` reads the
+/// page that precedes N; with neither, the newest page is returned.
+async fn events(req: &mut Request) -> Api {
+    let id = known_session(req)?;
+    let limit = req.query::<u32>("limit").unwrap_or(300).clamp(1, 2000);
+    let hub = &app().hub;
+    let events = match (req.query::<u64>("after"), req.query::<u64>("before")) {
+        (Some(after), _) => hub.events_after(&id, after, limit).await,
+        (None, before) => hub.events_before(&id, before.unwrap_or(u64::MAX >> 1), limit).await,
+    }
+    .map_err(ApiError::internal)?;
+    Ok(json!({"events": events, "session": hub.session(&id)}))
+}
+crate::endpoint!(events_handler => events);
+
+#[derive(Deserialize)]
+struct Message {
+    text: String,
+    #[serde(default)]
+    mode: Delivery,
+    #[serde(default)]
+    source: String,
+}
+
+async fn send_message(req: &mut Request) -> Api {
+    let id = known_session(req)?;
+    let input: Message = body(req).await?;
+    let source = if input.source == "voice" { "voice" } else { "user" };
+    app().hub.send_message(&id, &input.text, input.mode, source)?;
+    Ok(json!({"ok": true}))
+}
+crate::endpoint!(send_message_handler => send_message);
+
+#[derive(Deserialize)]
+struct Command {
+    name: String,
+    #[serde(default)]
+    input: String,
+    #[serde(default)]
+    source: String,
+}
+
+/// Run one of the agent's own slash commands.
+async fn command(req: &mut Request) -> Api {
+    let id = known_session(req)?;
+    let input: Command = body(req).await?;
+    let source = if input.source == "voice" { "voice" } else { "user" };
+    app().hub.send_command(&id, &input.name, &input.input, source)?;
+    Ok(json!({"ok": true}))
+}
+crate::endpoint!(command_handler => command);
+
+/// The slash commands the session's agent offers.
+async fn commands(req: &mut Request) -> Api {
+    let id = known_session(req)?;
+    let commands = app().hub.commands(&id).await.map_err(ApiError::unavailable)?;
+    Ok(json!({"commands": commands}))
+}
+crate::endpoint!(commands_handler => commands);
+
+#[derive(Deserialize)]
+struct Aside {
+    question: String,
+}
+
+/// Ask a side question: answered from a copy of the conversation, so it
+/// does not become part of what the agent remembers.
+async fn aside(req: &mut Request) -> Api {
+    let id = known_session(req)?;
+    let input: Aside = body(req).await?;
+    let aside = app().hub.aside(&id, &input.question).map_err(ApiError::unavailable)?;
+    Ok(json!({"id": aside}))
+}
+crate::endpoint!(aside_handler => aside);
+
+async fn abort(req: &mut Request) -> Api {
+    app().hub.abort(&known_session(req)?)?;
+    Ok(json!({"ok": true}))
+}
+crate::endpoint!(abort_handler => abort);
+
+#[derive(Deserialize)]
+struct Configure {
+    model: Option<String>,
+    effort: Option<String>,
+    permission_mode: Option<PermissionMode>,
+}
+
+async fn configure(req: &mut Request) -> Api {
+    let id = known_session(req)?;
+    let input: Configure = body(req).await?;
+    app().hub.configure(&id, input.model, input.effort, input.permission_mode)?;
+    Ok(json!({"ok": true}))
+}
+crate::endpoint!(configure_handler => configure);
+
+#[derive(Deserialize)]
+struct Decision {
+    request_id: String,
+    allow: bool,
+}
+
+async fn permission(req: &mut Request) -> Api {
+    let id = known_session(req)?;
+    let input: Decision = body(req).await?;
+    app().hub.decide_permission(&id, &input.request_id, input.allow, "user")?;
+    Ok(json!({"ok": true}))
+}
+crate::endpoint!(permission_handler => permission);
+
+#[derive(Deserialize)]
+struct Answer {
+    request_id: String,
+    answer: String,
+}
+
+async fn answer(req: &mut Request) -> Api {
+    let id = known_session(req)?;
+    let input: Answer = body(req).await?;
+    app().hub.answer(&id, &input.request_id, &input.answer)?;
+    Ok(json!({"ok": true}))
+}
+crate::endpoint!(answer_handler => answer);
+
+#[derive(Deserialize)]
+struct Patch {
+    title: Option<String>,
+    archived: Option<bool>,
+}
+
+async fn patch_session(req: &mut Request) -> Api {
+    let id = known_session(req)?;
+    let input: Patch = body(req).await?;
+    if let Some(title) = input.title {
+        app().hub.rename(&id, &title)?;
+    }
+    if let Some(archived) = input.archived {
+        app().hub.set_archived(&id, archived)?;
+    }
+    to_json(&app().hub.session(&id))
+}
+crate::endpoint!(patch_session_handler => patch_session);
+
+#[derive(Deserialize)]
+struct Archive {
+    /// The sessions to archive or restore; at most [`MAX_ARCHIVE`].
+    #[serde(default)]
+    ids: Vec<String>,
+    /// Instead of `ids`: every coding session that is done.
+    #[serde(default)]
+    done: bool,
+    #[serde(default = "yes")]
+    archived: bool,
+}
+
+const MAX_ARCHIVE: usize = 1000;
+
+/// `POST /api/sessions/archive` — archive or restore several sessions; busy
+/// sessions are skipped. Answers with the ids that changed, so the UI can
+/// offer to undo exactly that.
+async fn archive_sessions(req: &mut Request) -> Api {
+    let input: Archive = body(req).await?;
+    if input.ids.len() > MAX_ARCHIVE {
+        return Err(ApiError::bad(format!("at most {MAX_ARCHIVE} sessions at a time")));
+    }
+    let ids = if input.done { app().hub.done_sessions().into_iter().map(|s| s.id).collect() } else { input.ids };
+    let changed = app().hub.archive_many(&ids, input.archived);
+    Ok(json!({"ids": changed}))
+}
+crate::endpoint!(archive_sessions_handler => archive_sessions);
+
+async fn delete_session(req: &mut Request) -> Api {
+    let id = known_session(req)?;
+    app().hub.delete_session(&id).await?;
+    Ok(json!({"ok": true}))
+}
+crate::endpoint!(delete_session_handler => delete_session);
+
+async fn diff(req: &mut Request) -> Api {
+    let id = known_session(req)?;
+    let mode = match req.query::<String>("mode").as_deref() {
+        Some("session") => DiffMode::Session,
+        Some("branch") => DiffMode::Branch,
+        _ => DiffMode::Worktree,
+    };
+    // An offline worker is a temporary condition, not a bad request.
+    to_json(&app().hub.diff(&id, mode).await.map_err(ApiError::unavailable)?)
+}
+crate::endpoint!(diff_handler => diff);
+
+async fn search(req: &mut Request) -> Api {
+    let query = req.query::<String>("q").unwrap_or_default();
+    let session = req.query::<String>("session").filter(|s| !s.is_empty());
+    let hits = app().hub.search(&query, session, 60).await.map_err(ApiError::internal)?;
+    Ok(json!({"hits": hits}))
+}
+crate::endpoint!(search_handler => search);
+
+// ---- projects ------------------------------------------------------------------
+
+async fn list_projects(_req: &mut Request) -> Api {
+    Ok(json!({"projects": app().hub.projects()}))
+}
+crate::endpoint!(list_projects_handler => list_projects);
+
+#[derive(Deserialize)]
+struct CreateProject {
+    worker_id: String,
+    /// The folder on that worker.
+    dir: String,
+    /// Its folder's name when left out.
+    #[serde(default)]
+    name: String,
+}
+
+/// Make a folder on a worker a project. A folder that is one already
+/// answers with that project.
+async fn create_project(req: &mut Request) -> Api {
+    let input: CreateProject = body(req).await?;
+    if app().hub.worker(&input.worker_id).is_none() {
+        return Err(ApiError::not_found("unknown worker"));
+    }
+    to_json(&app().hub.create_project(&input.worker_id, &input.dir, &input.name).await?)
+}
+crate::endpoint!(create_project_handler => create_project);
+
+fn known_project(req: &Request) -> Result<String, ApiError> {
+    let id = param(req, "id")?;
+    if app().hub.project(&id).is_none() {
+        return Err(ApiError::not_found("unknown project"));
+    }
+    Ok(id)
+}
+
+async fn rename_project(req: &mut Request) -> Api {
+    let id = known_project(req)?;
+    let input: Rename = body(req).await?;
+    to_json(&app().hub.rename_project(&id, &input.name)?)
+}
+crate::endpoint!(rename_project_handler => rename_project);
+
+/// Remove a project; its sessions are archived. Nothing on the worker changes.
+async fn remove_project(req: &mut Request) -> Api {
+    let id = known_project(req)?;
+    app().hub.remove_project(&id).await?;
+    Ok(json!({"ok": true}))
+}
+crate::endpoint!(remove_project_handler => remove_project);
+
+// ---- workers -------------------------------------------------------------------
+
+async fn list_workers(_req: &mut Request) -> Api {
+    Ok(json!({"workers": app().hub.workers()}))
+}
+crate::endpoint!(list_workers_handler => list_workers);
+
+#[derive(Deserialize)]
+struct Enroll {
+    #[serde(default)]
+    name: String,
+}
+
+/// Create a one-time install command for a new worker.
+async fn enroll(req: &mut Request) -> Api {
+    let app = app();
+    let input: Enroll = body(req).await?;
+    let (code, expires_at) = app.hub.db.write(move |c| crate::install::create_enrollment(c, &input.name, "owner")).await.map_err(ApiError::internal)?;
+    Ok(json!({
+        "command": crate::install::command(&app.config.public_url, &code),
+        "expires_at": expires_at,
+        "targets": crate::install::available_targets(),
+    }))
+}
+crate::endpoint!(enroll_handler => enroll);
+
+// ---- join keys ------------------------------------------------------------------
+
+async fn join_keys(_req: &mut Request) -> Api {
+    let app = app();
+    let keys = app.hub.db.read(store::join_key_list).await.map_err(ApiError::internal)?;
+    Ok(json!({"keys": keys, "command": crate::install::join_command(&app.config.public_url), "targets": crate::install::available_targets()}))
+}
+crate::endpoint!(join_keys_handler => join_keys);
+
+/// Create a reusable join key. The key itself is only in this answer.
+async fn create_join_key(req: &mut Request) -> Api {
+    let app = app();
+    let input: Enroll = body(req).await?;
+    let (id, key) = app.hub.db.write(move |c| crate::install::create_join_key(c, &input.name, "owner")).await.map_err(ApiError::internal)?;
+    Ok(json!({"id": id, "key": key, "command": crate::install::join_command(&app.config.public_url)}))
+}
+crate::endpoint!(create_join_key_handler => create_join_key);
+
+async fn revoke_join_key(req: &mut Request) -> Api {
+    let id = param(req, "id")?;
+    let revoked = app()
+        .hub
+        .db
+        .write(move |c| {
+            let revoked = store::join_key_revoke(c, &id)?;
+            if revoked {
+                store::audit(c, "owner", "join_key.revoked", &id)?;
+            }
+            Ok(revoked)
+        })
+        .await
+        .map_err(ApiError::internal)?;
+    if !revoked {
+        return Err(ApiError::not_found("unknown join key"));
+    }
+    Ok(json!({"ok": true}))
+}
+crate::endpoint!(revoke_join_key_handler => revoke_join_key);
+
+fn known_worker(req: &Request) -> Result<String, ApiError> {
+    let id = param(req, "id")?;
+    if app().hub.worker(&id).is_none() {
+        return Err(ApiError::not_found("unknown worker"));
+    }
+    Ok(id)
+}
+
+#[derive(Deserialize)]
+struct Rename {
+    name: String,
+}
+
+async fn rename_worker(req: &mut Request) -> Api {
+    let id = known_worker(req)?;
+    let input: Rename = body(req).await?;
+    if input.name.trim().is_empty() {
+        return Err(ApiError::bad("the name is empty"));
+    }
+    app().hub.rename_worker(&id, &input.name).await?;
+    Ok(json!({"ok": true}))
+}
+crate::endpoint!(rename_worker_handler => rename_worker);
+
+/// Remove a worker, and uninstall it from its machine: now when it is
+/// connected (`uninstalling`), otherwise as soon as it connects again.
+async fn remove_worker(req: &mut Request) -> Api {
+    let id = known_worker(req)?;
+    let hub = &app().hub;
+    let uninstalling = hub.remove_worker(&id, true).await?;
+    let detail = format!("{id}{}", if uninstalling { " (uninstalling)" } else { " (offline: uninstalls when it connects)" });
+    hub.db.write_behind(move |c| store::audit(c, "owner", "worker.removed", &detail), |_| {});
+    Ok(json!({"ok": true, "uninstalling": uninstalling}))
+}
+crate::endpoint!(remove_worker_handler => remove_worker);
+
+async fn list_dir(req: &mut Request) -> Api {
+    let id = known_worker(req)?;
+    let path = req.query::<String>("path").unwrap_or_default();
+    to_json(&app().hub.list_dir(&id, &path).await?)
+}
+crate::endpoint!(list_dir_handler => list_dir);
+
+#[derive(Deserialize)]
+struct Login {
+    backend: String,
+}
+
+/// Start signing an agent in on a worker. Answers with the code the owner
+/// enters at the agent provider; the worker reports back when it is done.
+async fn login(req: &mut Request) -> Api {
+    let id = known_worker(req)?;
+    let input: Login = body(req).await?;
+    let prompt = app().hub.login(&id, &input.backend).await.map_err(ApiError::unavailable)?;
+    // The address comes from the worker and is opened by the owner: it has
+    // to be a web page, and the UI shows which host it is on.
+    if !prompt.verification_uri.starts_with("https://")
+        || prompt.verification_uri.chars().any(|c| c.is_whitespace() || c.is_control())
+        || prompt.user_code.len() > 40
+    {
+        return Err(ApiError::unavailable("the worker answered with a sign-in page that is not an https address"));
+    }
+    let detail = format!("{} on {id}", input.backend);
+    app().hub.db.write_behind(move |c| store::audit(c, "owner", "agent.login_started", &detail), |_| {});
+    to_json(&prompt)
+}
+crate::endpoint!(login_handler => login);
+
+async fn login_cancel(req: &mut Request) -> Api {
+    let id = known_worker(req)?;
+    let backend = req.query::<String>("backend").unwrap_or_default();
+    app().hub.login_cancel(&id, &backend).await.map_err(ApiError::unavailable)?;
+    Ok(json!({"ok": true}))
+}
+crate::endpoint!(login_cancel_handler => login_cancel);
+
+/// Ask a worker to re-detect its agents and models.
+async fn refresh_worker(req: &mut Request) -> Api {
+    let id = known_worker(req)?;
+    let info: Value = app().hub.request(&id, shepherd_protocol::Request::Refresh, std::time::Duration::from_secs(45)).await.map_err(ApiError::unavailable)?;
+    Ok(json!({"info": info}))
+}
+crate::endpoint!(refresh_worker_handler => refresh_worker);

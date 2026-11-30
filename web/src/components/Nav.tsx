@@ -1,0 +1,300 @@
+// The navigation drawer: Shepherd (the orchestrator), the coding sessions
+// grouped by what needs attention — of every project, or of the one chosen
+// here — full-text search across every transcript, and the app's few
+// destinations. It collapses to a narrow rail.
+
+import { useEffect, useMemo, useState } from 'react';
+import { api } from '../api';
+import { costLabel, isActive, navigate, sessionPath, setPrefs, stateLabel, timeAgo, useNow, usePrefs, type Route } from '../lib';
+import { archiveSessions, attempt, createSession, getState, useStore } from '../store';
+import type { SearchHit, Session } from '../types';
+import { Icon, IconButton, Spinner, StateDot, type IconName } from '../ui';
+
+/** `place`: where the session runs (its project), said when the list mixes projects. */
+function SessionItem({ session, active, now, place, mixed, offline }: { session: Session; active: boolean; now: number; place?: string; mixed?: boolean; offline: boolean }) {
+  const cost = costLabel(session);
+  // Archiving releases the agent, so a session with work in flight keeps its place.
+  const archivable = !session.archived_at && !isActive(session.state);
+  return (
+    <div className="nav-row">
+      <a className={`nav-item ${active ? 'active' : ''} ${session.archived_at ? 'nav-item-archived' : ''}`} href={`#${sessionPath(session.id)}`} title={[place, cost].filter(Boolean).join(' · ')}>
+        <StateDot state={session.state} offline={offline} />
+        <span className="nav-item-main">
+          <span className="nav-item-title">{session.title}</span>
+          <span className="nav-item-sub">
+            {mixed && place && <span className="nav-item-place">{place}</span>}
+            {session.preview || stateLabel[session.state]}
+          </span>
+        </span>
+        <span className="nav-item-time">{timeAgo(session.updated_at, now)}</span>
+      </a>
+      {archivable && (
+        <IconButton className="nav-row-action" icon="archive" size={18} label={`Archive “${session.title}”`} onClick={() => void attempt(() => archiveSessions({ ids: [session.id] }))} />
+      )}
+    </div>
+  );
+}
+
+function SearchResults({ query, onPick }: { query: string; onPick: () => void }) {
+  const sessions = useStore((s) => s.sessions);
+  const [hits, setHits] = useState<SearchHit[] | null>(null);
+  useEffect(() => {
+    setHits(null);
+    // Debounce typing; ignore answers to outdated queries.
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      const result = await attempt(() => api.get<{ hits: SearchHit[] }>(`/api/search?q=${encodeURIComponent(query)}`));
+      if (!cancelled) setHits(result?.hits ?? []);
+    }, 180);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [query]);
+  if (!hits)
+    return (
+      <div className="nav-empty">
+        <Spinner />
+      </div>
+    );
+  if (hits.length === 0) return <div className="nav-empty">No transcript mentions “{query}”.</div>;
+  return (
+    <>
+      {hits.map((hit) => (
+        <a key={`${hit.session_id}-${hit.seq}`} className="nav-item" href={`#${sessionPath(hit.session_id)}`} onClick={onPick}>
+          <span className="nav-item-main">
+            <span className="nav-item-title">{sessions[hit.session_id]?.title ?? 'Session'}</span>
+            <span className="nav-item-sub">{hit.snippet.split(/(\[[^\]]*\])/).map((part, i) => (part.startsWith('[') && part.endsWith(']') ? <mark key={i}>{part.slice(1, -1)}</mark> : part))}</span>
+          </span>
+          <span className="nav-item-time">{timeAgo(hit.ts)}</span>
+        </a>
+      ))}
+    </>
+  );
+}
+
+/** Open the Shepherd conversation, starting one if there is none. */
+export async function openShepherd(fresh = false) {
+  const sessions = Object.values(getState().sessions);
+  const existing = sessions.filter((s) => s.kind === 'orchestrator' && !s.archived_at).sort((a, b) => b.updated_at - a.updated_at)[0];
+  if (existing && !fresh) {
+    navigate(sessionPath(existing.id));
+    return;
+  }
+  const session = await attempt(() => createSession({ kind: 'orchestrator' }));
+  if (session) navigate(sessionPath(session.id));
+}
+
+
+interface Props {
+  route: Route;
+  collapsed: boolean;
+  /** Shown as an overlay on narrow screens. */
+  open: boolean;
+  onNew: () => void;
+  onNavigate: () => void;
+}
+
+export function Nav({ route, collapsed, open, onNew, onNavigate }: Props) {
+  const sessions = useStore((s) => s.sessions);
+  const workers = useStore((s) => s.workers);
+  const projects = useStore((s) => s.projects);
+  const connection = useStore((s) => s.connection);
+  const prefs = usePrefs();
+  const [query, setQuery] = useState('');
+  const [showArchived, setShowArchived] = useState(false);
+  const now = useNow();
+  const activeId = route.page === 'session' ? route.id : '';
+
+  const projectList = useMemo(() => Object.values(projects).sort((a, b) => a.name.localeCompare(b.name)), [projects]);
+  // One project's sessions, or everyone's; a project that is gone shows all.
+  const only = projects[prefs.project] ? prefs.project : '';
+  const { orchestrators, attention, working, rest, archived } = useMemo(() => {
+    const all = Object.values(sessions)
+      .filter((s) => !only || s.kind !== 'coding' || s.project_id === only)
+      .sort((a, b) => b.updated_at - a.updated_at);
+    const live = all.filter((s) => !s.archived_at);
+    const coding = live.filter((s) => s.kind === 'coding');
+    return {
+      orchestrators: live.filter((s) => s.kind === 'orchestrator'),
+      attention: coding.filter((s) => s.state === 'waiting' || s.state === 'error'),
+      working: coding.filter((s) => s.state === 'running' || s.state === 'starting'),
+      rest: coding.filter((s) => s.state === 'idle' || s.state === 'closed'),
+      archived: all.filter((s) => s.archived_at),
+    };
+  }, [sessions, only]);
+  // Showing one project must not hide that another one is waiting for you.
+  const elsewhere = useMemo(
+    () => (only ? Object.values(sessions).filter((s) => s.kind === 'coding' && !s.archived_at && s.project_id !== only && (s.state === 'waiting' || s.state === 'error')).length : 0),
+    [sessions, only],
+  );
+
+  const shepherd = orchestrators[0];
+  const offlineWorkers = Object.values(workers).filter((w) => !w.online).length;
+  const destinations: { path: string; page: Route['page']; label: string; icon: IconName; badge?: number }[] = [
+    { path: '/board', page: 'board', label: 'Board', icon: 'grid' },
+    { path: '/projects', page: 'projects', label: 'Projects', icon: 'folder' },
+    { path: '/workers', page: 'workers', label: 'Workers', icon: 'server', badge: offlineWorkers },
+    { path: '/skills', page: 'skills', label: 'Skills', icon: 'book' },
+    { path: '/settings', page: 'settings', label: 'Settings', icon: 'settings' },
+  ];
+  const foot = (
+    <nav className="nav-foot" aria-label="Pages">
+      {destinations.map((d) => (
+        <a key={d.path} href={`#${d.path}`} className={`nav-dest ${route.page === d.page ? 'active' : ''}`} title={d.label} aria-label={d.label}>
+          <Icon name={d.icon} size={20} />
+          {!collapsed || open ? d.label : null}
+          {!!d.badge && (
+            <span className="badge" title={`${d.badge} offline`}>
+              {d.badge}
+            </span>
+          )}
+        </a>
+      ))}
+    </nav>
+  );
+  const close = (event: React.MouseEvent) => (event.target as HTMLElement).closest('a') && onNavigate();
+
+  if (collapsed && !open) {
+    return (
+      <aside className="nav collapsed" aria-label="Navigation" onClick={close}>
+        <div className="nav-head">
+          <IconButton icon="panel-left" label="Show the navigation" onClick={() => setPrefs({ navCollapsed: false })} />
+        </div>
+        <div className="nav-actions">
+          <button type="button" className="fab" onClick={onNew} title="New session (N)" aria-label="New session">
+            <Icon name="plus" size={20} />
+          </button>
+        </div>
+        <div className="nav-scroll">
+          <IconButton icon="crook" label="Shepherd" active={!!shepherd && shepherd.id === activeId} onClick={() => void openShepherd()} />
+          {[...attention, ...working].slice(0, 10).map((session) => (
+            <a key={session.id} className={`rail-session ${session.id === activeId ? 'active' : ''}`} href={`#${sessionPath(session.id)}`} title={`${session.title} — ${stateLabel[session.state]}`}>
+              <StateDot state={session.state} />
+            </a>
+          ))}
+        </div>
+        {foot}
+      </aside>
+    );
+  }
+
+  const mixed = !only && projectList.length > 1;
+  const item = (session: Session, offline = !workers[session.worker_id]?.online) => (
+    <SessionItem
+      key={session.id}
+      session={session}
+      active={session.id === activeId}
+      now={now}
+      place={session.project_id ? projects[session.project_id]?.name : undefined}
+      mixed={mixed}
+      offline={offline}
+    />
+  );
+  const group = (label: string, list: Session[], archiveAll = false) =>
+    list.length > 0 && (
+      <>
+        <div className="nav-label">
+          {label} <span>{list.length}</span>
+          {archiveAll && (
+            <button
+              type="button"
+              className="nav-label-action"
+              onClick={() => void attempt(() => archiveSessions(only ? { ids: list.slice(0, 1000).map((s) => s.id) } : { done: true }))}
+              title={only ? 'Archive the finished sessions of this project (you can undo)' : 'Archive every finished session (you can undo)'}
+            >
+              Archive all
+            </button>
+          )}
+        </div>
+        {list.map((session) => item(session))}
+      </>
+    );
+
+  return (
+    <aside className={`nav ${open ? 'open' : ''}`} aria-label="Navigation" onClick={close}>
+      <div className="nav-head">
+        <a className="nav-brand" href="#/">
+          <img src="/favicon.svg" alt="" width="24" height="24" />
+          <span>Coding Shepherd</span>
+          <span className={`conn conn-${connection}`} title={connection === 'live' ? 'Live' : 'Live updates are paused; reconnecting'} />
+        </a>
+        <IconButton icon="panel-left" label="Collapse the navigation" onClick={() => (open ? onNavigate() : setPrefs({ navCollapsed: true }))} />
+      </div>
+      <div className="nav-actions">
+        <button type="button" className="fab" onClick={onNew} title="New session (N)">
+          <Icon name="plus" size={20} /> New session
+        </button>
+        <label className="search">
+          <Icon name="search" size={18} />
+          <input
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === 'Escape') {
+                setQuery('');
+                event.currentTarget.blur();
+              }
+            }}
+            placeholder="Search all transcripts"
+            type="search"
+            aria-label="Search all transcripts"
+          />
+        </label>
+        {projectList.length > 1 && (
+          <select className="dense" aria-label="Project" title="Show the sessions of one project" value={only} onChange={(event) => setPrefs({ project: event.target.value })}>
+            <option value="">All projects</option>
+            {projectList.map((project) => (
+              <option key={project.id} value={project.id}>
+                {project.name}
+              </option>
+            ))}
+          </select>
+        )}
+      </div>
+
+      <div className="nav-scroll">
+        {query.trim() ? (
+          <SearchResults query={query.trim()} onPick={() => setQuery('')} />
+        ) : (
+          <>
+            <div className="nav-shepherd">
+              <button type="button" className={`nav-item ${shepherd && shepherd.id === activeId ? 'active' : ''}`} onClick={() => void openShepherd().then(onNavigate)}>
+                <span className="nav-item-icon">
+                  <Icon name="crook" size={18} />
+                </span>
+                <span className="nav-item-main">
+                  <span className="nav-item-title">Shepherd</span>
+                  <span className="nav-item-sub">{shepherd ? shepherd.preview || stateLabel[shepherd.state] : 'Tell it what you want done'}</span>
+                </span>
+                {shepherd && <StateDot state={shepherd.state} offline={!workers[shepherd.worker_id]?.online} />}
+              </button>
+              <IconButton icon="plus" label="New Shepherd conversation" onClick={() => void openShepherd(true).then(onNavigate)} />
+            </div>
+            {orchestrators.slice(1).map((session) => item(session))}
+            {elsewhere > 0 && (
+              <button type="button" className="nav-label nav-elsewhere" onClick={() => setPrefs({ project: '' })} title="Show all projects">
+                Needs you in other projects <span>{elsewhere}</span>
+              </button>
+            )}
+            {group('Needs you', attention)}
+            {group('Working', working)}
+            {group('Done', rest, true)}
+            {attention.length + working.length + rest.length === 0 && (
+              <div className="nav-empty">{only ? `No sessions in ${projects[only]?.name} right now.` : 'No coding sessions yet. Start one, or ask Shepherd.'}</div>
+            )}
+            {archived.length > 0 && (
+              <>
+                <button type="button" className="nav-label" onClick={() => setShowArchived(!showArchived)} aria-expanded={showArchived}>
+                  Archived <span>{archived.length}</span>
+                </button>
+                {showArchived && archived.map((session) => item(session, false))}
+              </>
+            )}
+          </>
+        )}
+      </div>
+      {foot}
+    </aside>
+  );
+}

@@ -1,0 +1,918 @@
+#!/usr/bin/env node
+// End-to-end smoke test against a running server started with --mock.
+//
+//   SHEPHERD_URL=http://localhost:7711 SHEPHERD_TOKEN=XXXX-XXXX-XXXX-XXXX node scripts/smoke.mjs
+//
+// It registers with a software passkey (an independent WebAuthn
+// implementation on Node's crypto), signs in again with it, and exercises
+// sessions, steering, permissions, questions, side questions, diffs, search,
+// the live event stream, files, slash commands, the orchestrator with its
+// skills and settings, projects, worker enrollment and uninstalling, join keys
+// (also from an env file),
+// a proxy, agent sign-in and updates through the public HTTP API only.
+// (The web UI itself is covered by the Playwright tests in e2e/.)
+
+import crypto from 'node:crypto';
+import { execFileSync, spawn as spawnProcess, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { Passkey as SoftwarePasskey } from './passkey.mjs';
+
+const URL_BASE = (process.env.SHEPHERD_URL || 'http://localhost:7700').replace(/\/$/, '');
+const TOKEN = process.env.SHEPHERD_TOKEN || '';
+const WORKER_BIN = process.env.SHEPHERD_WORKER_BIN || '';
+const origin = new URL(URL_BASE).origin;
+const rpId = new URL(URL_BASE).hostname;
+
+let cookie = '';
+let passed = 0;
+const b64 = (buf) => Buffer.from(buf).toString('base64url');
+/** A software passkey bound to the server under test. */
+class Passkey extends SoftwarePasskey {
+  constructor() {
+    super(origin);
+  }
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** Run a program to its end and return what it printed; never throws. */
+function spawnSyncText(bin, args, env) {
+  const done = spawnSync(bin, args, { encoding: 'utf8', env });
+  return { out: done.stdout ?? '', err: done.stderr ?? String(done.error ?? '') };
+}
+
+/** The same without blocking this process (for a program that talks to a server running in it). */
+function spawnText(bin, args, env) {
+  return new Promise((resolve) => {
+    const child = spawn(bin, args, { env, stdio: ['ignore', 'pipe', 'pipe'] });
+    let [out, err] = ['', ''];
+    child.stdout.on('data', (d) => (out += d));
+    child.stderr.on('data', (d) => (err += d));
+    child.on('close', () => resolve({ out, err }));
+  });
+}
+
+// Whatever this test starts is stopped when it ends, also when a check fails
+// half-way: a worker left running would keep knocking on the next test server.
+const started_ = [];
+function spawn(...args) {
+  const child = spawnProcess(...args);
+  started_.push(child);
+  return child;
+}
+process.on('exit', () => {
+  for (const child of started_) {
+    try { child.kill('SIGKILL'); } catch { /* already gone */ }
+  }
+});
+
+function check(condition, label, detail = '') {
+  if (!condition) {
+    console.error(`  FAIL ${label} ${detail}`);
+    process.exit(1);
+  }
+  passed += 1;
+  console.log(`  ok   ${label}`);
+}
+
+async function api(method, pathname, body, opts = {}) {
+  const headers = { origin: opts.origin ?? origin };
+  if (cookie && !opts.anonymous) headers.cookie = cookie;
+  if (body !== undefined) headers['content-type'] = 'application/json';
+  const res = await fetch(URL_BASE + pathname, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+  const setCookie = res.headers.get('set-cookie');
+  if (setCookie && !opts.keepCookie) cookie = setCookie.split(';')[0];
+  const text = await res.text();
+  let json = null;
+  try { json = JSON.parse(text); } catch { /* not json */ }
+  return { status: res.status, json, text, headers: res.headers };
+}
+
+/** The project for a folder on a worker (the built-in one unless named): made when it is not one yet. */
+async function projectFor(dir, workerId) {
+  const made = await api('POST', '/api/projects', { worker_id: workerId ?? (await api('GET', '/api/bootstrap')).json.local_worker, dir });
+  if (made.status !== 200) throw new Error(`no project for ${dir}: ${made.text}`);
+  return made.json;
+}
+
+/** Start a coding session in a folder, through its project. */
+async function startIn(dir, body, workerId) {
+  const project = await projectFor(dir, workerId);
+  return api('POST', '/api/sessions', { backend: 'mock', project_id: project.id, ...body });
+}
+
+/** A request with a raw body (uploads) or a raw answer (downloads). */
+async function raw(method, pathname, body) {
+  const headers = { origin, cookie };
+  if (body !== undefined) headers['content-type'] = 'application/octet-stream';
+  const res = await fetch(URL_BASE + pathname, { method, headers, body });
+  return { status: res.status, bytes: Buffer.from(await res.arrayBuffer()), headers: res.headers };
+}
+
+/** Open the live event stream; `next(predicate)` waits for a matching message. */
+async function liveStream() {
+  const controller = new AbortController();
+  const res = await fetch(`${URL_BASE}/api/live`, { headers: { cookie, accept: 'text/event-stream' }, signal: controller.signal });
+  const reader = res.body.getReader();
+  const seen = [];
+  const waiters = [];
+  let buffer = '';
+  (async () => {
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += Buffer.from(value).toString();
+        let end;
+        while ((end = buffer.indexOf('\n\n')) >= 0) {
+          const frame = buffer.slice(0, end);
+          buffer = buffer.slice(end + 2);
+          if (!frame.startsWith('data: ')) continue; // keepalive comment
+          const message = JSON.parse(frame.slice(6));
+          seen.push(message);
+          for (const waiter of [...waiters]) if (waiter.predicate(message)) { waiters.splice(waiters.indexOf(waiter), 1); waiter.resolve(message); }
+        }
+      }
+    } catch { /* closed */ }
+  })();
+  const next = (predicate, timeoutMs = 10000) => new Promise((resolve, reject) => {
+    const found = seen.find(predicate);
+    if (found) return resolve(found);
+    const waiter = { predicate, resolve };
+    waiters.push(waiter);
+    setTimeout(() => reject(new Error('timed out waiting for a live message')), timeoutMs);
+  });
+  return { status: res.status, type: res.headers.get('content-type'), seen, next, close: () => controller.abort() };
+}
+
+// ---- helpers -------------------------------------------------------------------
+
+async function eventsUntil(sessionId, predicate, timeoutMs = 20000) {
+  const deadline = Date.now() + timeoutMs;
+  let all = [];
+  while (Date.now() < deadline) {
+    const after = all.length ? all[all.length - 1].seq : 0;
+    const res = await api('GET', `/api/sessions/${sessionId}/events?after=${after}&limit=1000`);
+    all = all.concat(res.json.events);
+    if (predicate(all, res.json.session)) return { events: all, session: res.json.session };
+    await sleep(150);
+  }
+  console.error(all.map((e) => `${e.seq} ${e.kind} ${JSON.stringify(e.data).slice(0, 100)}`).join('\n'));
+  throw new Error(`timed out waiting on ${sessionId}`);
+}
+const lastState = (events) => [...events].reverse().find((e) => e.kind === 'state')?.data.state;
+const reached = (state) => (events) => lastState(events) === state;
+
+function tempRepo() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shepherd-smoke-repo-'));
+  const git = (...args) => execFileSync('git', args, { cwd: dir, stdio: 'ignore' });
+  git('init', '-q', '-b', 'main');
+  fs.writeFileSync(path.join(dir, 'README.md'), '# demo\n');
+  git('add', '-A');
+  git('-c', 'user.email=smoke@example.com', '-c', 'user.name=smoke', 'commit', '-qm', 'init');
+  return dir;
+}
+
+// ---- the test --------------------------------------------------------------------
+
+console.log(`Smoke test against ${URL_BASE}`);
+
+console.log('auth');
+let res = await api('GET', '/api/auth/state');
+check(res.status === 200 && res.json.authenticated === false, 'state is readable while signed out');
+check((await api('GET', '/api/bootstrap')).status === 401, 'the API requires sign-in');
+check(res.headers.get('content-security-policy')?.includes("default-src 'self'"), 'security headers are set');
+check(res.headers.get('cache-control') === 'no-store', 'API answers are never cached');
+check(!res.headers.get('strict-transport-security'), 'plain HTTP on localhost does not claim HTTPS');
+{
+  // The worker link is for programs: a web page (which always names itself) is turned away.
+  const status = await new Promise((resolve) => {
+    const req = http.get(`${URL_BASE}/api/worker/ws`, { headers: { connection: 'Upgrade', upgrade: 'websocket', 'sec-websocket-version': '13', 'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==', origin: 'https://evil.example' } }, (r) => resolve(r.statusCode));
+    req.on('upgrade', (r, socket) => { socket.destroy(); resolve(r.statusCode); });
+    req.on('error', () => resolve(0));
+  });
+  check(status === 403, 'a browser cannot open the worker link', String(status));
+}
+
+const passkey = new Passkey();
+if (res.json.setup_needed) {
+  check(TOKEN !== '', 'SHEPHERD_TOKEN provided for first registration');
+  check((await api('POST', '/api/auth/register/start', { token: 'AAAA-AAAA-AAAA-AAAA', name: 'x' })).status === 403, 'a wrong registration token is refused');
+  check((await api('POST', '/api/auth/register/start', { token: TOKEN, name: 'smoke' }, { origin: 'https://evil.example' })).status === 403, 'cross-site POST is refused');
+
+  res = await api('POST', '/api/auth/register/start', { token: TOKEN, name: 'Smoke Tester' });
+  check(res.status === 200 && res.json.options.rp.id === rpId, 'registration ceremony starts with the right token');
+  const phished = await api('POST', '/api/auth/register/finish', { flow: res.json.flow, token: TOKEN, ...passkey.create(res.json.options, 'https://evil.example'), label: 'x' });
+  check(phished.status === 400 && /evil\.example/.test(phished.json.error), 'a credential created on another origin is refused');
+  check((await api('POST', '/api/auth/register/finish', { flow: res.json.flow, token: TOKEN, ...passkey.create(res.json.options), label: 'x' })).status === 400, 'a ceremony cannot be replayed');
+
+  res = await api('POST', '/api/auth/register/start', { token: TOKEN, name: 'Smoke Tester' });
+  res = await api('POST', '/api/auth/register/finish', { flow: res.json.flow, token: TOKEN, ...passkey.create(res.json.options), label: 'software key' });
+  check(res.status === 200 && cookie.includes('shepherd_session='), 'passkey registered and signed in', JSON.stringify(res.json));
+  check((await api('POST', '/api/auth/register/start', { token: TOKEN, name: 'again' })).status === 403, 'the registration token is single use');
+
+  await api('POST', '/api/auth/logout');
+  check((await api('GET', '/api/bootstrap')).status === 401, 'logout ends the session');
+  cookie = '';
+
+  res = await api('POST', '/api/auth/login/start', {});
+  const stranger = new Passkey();
+  check((await api('POST', '/api/auth/login/finish', { flow: res.json.flow, ...stranger.get(res.json.options) })).status === 401, 'an unknown passkey cannot sign in');
+  res = await api('POST', '/api/auth/login/start', {});
+  const assertion = passkey.get(res.json.options);
+  const forged = { ...assertion, signature: b64(crypto.randomBytes(70)) };
+  check((await api('POST', '/api/auth/login/finish', { flow: res.json.flow, ...forged })).status === 401, 'a forged signature cannot sign in');
+  res = await api('POST', '/api/auth/login/start', {});
+  res = await api('POST', '/api/auth/login/finish', { flow: res.json.flow, ...passkey.get(res.json.options) });
+  check(res.status === 200 && cookie !== '', 'the passkey signs in');
+} else {
+  console.log('  (an account already exists; set SHEPHERD_COOKIE to reuse a login)');
+  cookie = process.env.SHEPHERD_COOKIE || '';
+}
+
+console.log('bootstrap');
+let boot;
+for (let i = 0; i < 100; i++) {
+  boot = (await api('GET', '/api/bootstrap')).json;
+  if (boot.workers[0]?.info.backends.some((b) => b.name === 'mock')) break;
+  await sleep(200);
+}
+const local = boot.workers.find((w) => w.id === boot.local_worker);
+check(local?.online && local.kind === 'embedded', 'the built-in worker is online');
+check(local.info.backends.some((b) => b.name === 'mock' && b.ready), 'the mock agent is offered (server runs with --mock)');
+res = await api('GET', '/api/auth/passkeys');
+check(res.json.passkeys.length === 1 && res.json.passkeys[0].last_used_at, 'passkey is listed with last use');
+check((await api('DELETE', `/api/auth/passkeys/${res.json.passkeys[0].id}`)).status === 400, 'the last passkey cannot be deleted');
+
+console.log('projects');
+const repo = tempRepo();
+res = await api('POST', '/api/projects', { worker_id: boot.local_worker, dir: `${repo}/../${path.basename(repo)}/` });
+const project = res.json;
+check(res.status === 200 && project.dir === repo && project.name === path.basename(repo) && project.worker_id === boot.local_worker, 'a folder on a worker becomes a project, named after it', res.text);
+check((await api('POST', '/api/projects', { worker_id: boot.local_worker, dir: repo, name: 'again' })).json.id === project.id, 'a folder is one project, however it is spelled');
+for (const [dir, why] of [['/definitely/not/here', 'that does not exist'], [os.homedir(), 'that is a home directory'], ['/', 'that is the whole machine'], [path.join(repo, 'README.md'), 'that is a file']]) {
+  check((await api('POST', '/api/projects', { worker_id: boot.local_worker, dir })).status === 400, `a folder ${why} is refused`);
+}
+check((await api('POST', '/api/projects', { worker_id: 'wrk_nope', dir: repo })).status === 404, 'a project needs a worker that exists');
+res = await api('PATCH', `/api/projects/${project.id}`, { name: 'Smoke project' });
+check(res.json.name === 'Smoke project' && (await api('GET', '/api/projects')).json.projects.some((p) => p.id === project.id && p.name === 'Smoke project'), 'a project is renamed');
+check((await api('PATCH', `/api/projects/${project.id}`, { name: '  ' })).status === 400, 'but not to nothing');
+check((await api('GET', '/api/bootstrap')).json.projects.length === 1, 'the first frame of the UI has the projects');
+{
+  const scratch = await projectFor(tempRepo());
+  res = await api('POST', '/api/sessions', { backend: 'mock', project_id: scratch.id, prompt: 'ask me a question' });
+  await eventsUntil(res.json.id, reached('waiting'));
+  check((await api('DELETE', `/api/projects/${scratch.id}`)).status === 400, 'a project with a session at work is not removed');
+  await api('POST', `/api/sessions/${res.json.id}/messages`, { text: 'Quick patch' });
+  await eventsUntil(res.json.id, reached('idle'));
+  check((await api('DELETE', `/api/projects/${scratch.id}`)).status === 200, 'a project is removed');
+  const kept = (await api('GET', '/api/sessions')).json.sessions.find((x) => x.id === res.json.id);
+  check(kept?.archived_at > 0 && kept.project_id === scratch.id, 'its sessions are archived and stay readable');
+  check((await api('POST', '/api/sessions', { backend: 'mock', project_id: scratch.id, prompt: 'x' })).status === 404, 'and no session starts in it any more');
+  await api('DELETE', `/api/sessions/${res.json.id}`);
+}
+
+console.log('sessions');
+check((await api('POST', '/api/sessions', { backend: 'mock', prompt: 'nowhere' })).status === 400, 'a coding session needs a project');
+res = await startIn(repo, { prompt: 'please write a file for the frobnicator' });
+check(res.status === 200 && res.json.state === 'starting', 'session created', JSON.stringify(res.json));
+const s1 = res.json.id;
+let run = await eventsUntil(s1, reached('idle'));
+const kinds = run.events.map((e) => e.kind);
+check(run.events.every((e, i) => e.seq === i + 1), 'events are gapless and ordered');
+check(['user', 'reasoning', 'tool_start', 'tool_end', 'assistant', 'usage'].every((k) => kinds.includes(k)), 'the trace has every expected kind', kinds.join(','));
+check(run.session.input_tokens > 0 && run.session.model_calls === 1 && run.session.model === 'mock-1', 'usage is aggregated on the session');
+check(run.session.preview.startsWith('Done.'), 'the session summary carries the latest message');
+
+res = await api('GET', `/api/sessions/${s1}/diff?mode=worktree`);
+check(res.json.is_git && res.json.files.length === 1 && res.json.files[0].status === 'A' && res.json.patch.includes('frobnicator'), 'worktree diff shows the new file', JSON.stringify(res.json.files));
+check((await api('GET', `/api/sessions/${s1}/diff?mode=session`)).json.files.length === 1, 'session diff works');
+
+res = await api('GET', `/api/sessions/${s1}/events?before=4&limit=2`);
+check(res.json.events.map((e) => e.seq).join() === '2,3', 'backward paging');
+
+console.log('live updates');
+const live = await liveStream();
+check(live.status === 200 && live.type === 'text/event-stream', 'the live stream opens as an event stream');
+const hello = await live.next((m) => m.t === 'hello');
+check(/^[0-9A-Z]{20}$/.test(hello.stream), 'the stream announces its id');
+check((await api('POST', `/api/live/${hello.stream}/watch`, { session_id: s1, on: true })).status === 200, 'a session can be watched');
+check((await api('POST', '/api/live/NOSUCHSTREAM/watch', { session_id: s1, on: true })).status === 404, 'an ended stream is reported, so the page reconnects');
+await api('POST', `/api/sessions/${s1}/messages`, { text: 'say something live' });
+const pushed = await live.next((m) => m.t === 'events' && m.session_id === s1 && m.events.some((e) => e.kind === 'assistant'));
+check(pushed.events.every((e) => e.seq > run.events.length), 'events of a watched session are pushed');
+check(live.seen.some((m) => m.t === 'live' && m.kind === 'assistant_delta'), 'streamed text is pushed while the agent writes');
+check(live.seen.some((m) => m.t === 'session' && m.session.id === s1), 'session summaries are pushed to everyone');
+const other = await startIn(repo, { prompt: 'not watched' });
+await eventsUntil(other.json.id, reached('idle'));
+check(!live.seen.some((m) => m.t === 'events' && m.session_id === other.json.id), 'events of other sessions are not pushed');
+check(live.seen.some((m) => m.t === 'session' && m.session.id === other.json.id), 'but their summaries are');
+await api('DELETE', `/api/sessions/${other.json.id}`);
+live.close();
+await eventsUntil(s1, reached('idle'));
+
+console.log('files');
+res = await api('GET', `/api/sessions/${s1}/files?path=`);
+const names = res.json.entries.map((e) => e.name);
+check(res.status === 200 && names.includes('README.md') && !names.includes('.git'), 'the working copy is listed, without .git', names.join(','));
+res = await api('GET', `/api/sessions/${s1}/files/text?path=README.md`);
+check(res.json.text === '# demo\n' && res.json.size === 7 && res.json.mtime > 0, 'a text file opens');
+const opened = res.json;
+check((await api('PUT', `/api/sessions/${s1}/files/text?path=README.md`, { text: 'clobber', mtime: opened.mtime - 1000 })).status === 409, 'saving over a file that changed on disk is refused');
+res = await api('PUT', `/api/sessions/${s1}/files/text?path=README.md`, { text: '# demo\n\nedited in the browser\n', mtime: opened.mtime });
+check(res.status === 200 && fs.readFileSync(path.join(repo, 'README.md'), 'utf8').includes('edited in the browser'), 'the editor saves to the worker');
+res = await api('PUT', `/api/sessions/${s1}/files/text?path=docs/new/notes.md`, { text: 'new file\n' });
+check(res.status === 200 && fs.existsSync(path.join(repo, 'docs/new/notes.md')), 'a new file is created with its directories');
+const blob = Buffer.from(Array.from({ length: 700_000 }, (_, i) => (i * 7) % 256));
+res = await raw('POST', `/api/sessions/${s1}/files/raw?path=${encodeURIComponent('assets/logo é.bin')}`, blob);
+check(res.status === 200 && fs.readFileSync(path.join(repo, 'assets/logo é.bin')).equals(blob), 'an upload arrives intact (in several parts)');
+res = await raw('GET', `/api/sessions/${s1}/files/raw?path=${encodeURIComponent('assets/logo é.bin')}`);
+check(res.status === 200 && res.bytes.equals(blob), 'a download is byte-identical');
+check(res.headers.get('content-disposition').startsWith('attachment') && res.headers.get('content-type') === 'application/octet-stream' && res.headers.get('content-security-policy').includes('sandbox'),
+  'downloads can never run as a page of the site');
+check((await api('GET', `/api/sessions/${s1}/files/text?path=${encodeURIComponent('assets/logo é.bin')}`)).status === 415, 'binary files are not opened in the editor');
+fs.writeFileSync(path.join(repo, 'big.log'), 'x'.repeat(1_200_000));
+check((await api('GET', `/api/sessions/${s1}/files/text?path=big.log`)).status === 413, 'big files are not opened in the editor');
+check((await raw('GET', `/api/sessions/${s1}/files/raw?path=big.log`)).bytes.length === 1_200_000, 'but they can be downloaded');
+for (const bad of ['../outside.txt', '/etc/hostname', '.git/config', 'docs/../../x']) {
+  check((await api('GET', `/api/sessions/${s1}/files/text?path=${encodeURIComponent(bad)}`)).status === 400, `reading ${bad} is refused`);
+}
+check((await api('PUT', `/api/sessions/${s1}/files/text?path=${encodeURIComponent('../escaped.txt')}`, { text: 'x' })).status === 400 && !fs.existsSync(path.join(repo, '..', 'escaped.txt')),
+  'writing outside the working copy is refused');
+check((await api('GET', `/api/sessions/${s1}/files/text?path=nope.txt`)).status === 404, 'a missing file is a 404');
+check((await api('DELETE', `/api/sessions/${s1}/files?path=big.log`)).status === 200 && !fs.existsSync(path.join(repo, 'big.log')), 'a file can be deleted');
+check((await api('DELETE', `/api/sessions/${s1}/files?path=docs`)).status === 400, 'directories are not deleted from here');
+
+console.log('slash commands');
+res = await api('GET', `/api/sessions/${s1}/commands`);
+check(res.status === 200 && ['compact', 'review', 'usage'].every((n) => res.json.commands.some((c) => c.name === n)), "the agent's commands are listed", JSON.stringify(res.json));
+check((await api('POST', `/api/sessions/${s1}/command`, { name: 'usage' })).status === 200, 'a command is accepted');
+run = await eventsUntil(s1, (ev) => ev.some((e) => e.kind === 'info' && e.data.sub === 'command' && e.data.command === 'usage'));
+check(run.events.some((e) => e.kind === 'user' && e.data.text === '/usage' && e.data.command === true), 'the trace records what was typed');
+check(run.events.find((e) => e.kind === 'info' && e.data.sub === 'command').data.text.includes('Turns:'), "the command's output lands in the trace");
+await api('POST', `/api/sessions/${s1}/command`, { name: '/review', input: 'focus on tests' });
+run = await eventsUntil(s1, (ev) => lastState(ev) === 'idle' && ev.some((e) => e.kind === 'assistant' && e.data.text.includes('Review the changes. focus on tests')));
+check(true, 'a command can start a turn of the agent');
+await api('POST', `/api/sessions/${s1}/command`, { name: 'nonsense' });
+run = await eventsUntil(s1, (ev) => ev.some((e) => e.kind === 'info' && e.data.command === 'nonsense'));
+check(run.events.some((e) => e.kind === 'info' && /not available/.test(e.data.text)), 'an unknown command is reported in the trace');
+check((await api('POST', `/api/sessions/${s1}/command`, { name: 'bad name!' })).status === 400, 'a malformed command name is refused');
+
+console.log('steering and stopping');
+res = await startIn(repo, { prompt: 'do something slow', title: 'Slow one' });
+const s2 = res.json.id;
+await eventsUntil(s2, (ev) => ev.some((e) => e.kind === 'tool_start' && String(e.data.intent).includes('step 1')));
+check((await api('POST', `/api/sessions/${s2}/messages`, { text: 'use the other approach', mode: 'steer' })).status === 200, 'steering message accepted');
+run = await eventsUntil(s2, (ev) => ev.some((e) => e.kind === 'assistant' && e.data.text.includes('adjusting course: use the other approach')));
+check(lastState(run.events) === 'running', 'steering lands inside the running turn');
+check((await api('POST', `/api/sessions/${s2}/abort`)).status === 200, 'stop accepted');
+run = await eventsUntil(s2, reached('idle'));
+check(run.events.some((e) => e.kind === 'info' && e.data.sub === 'abort'), 'the turn was stopped');
+check(run.session.title === 'Slow one', 'a given title is kept');
+
+console.log('permissions and questions');
+res = await startIn(repo, { permission_mode: 'ask', prompt: 'this needs permission' });
+const s3 = res.json.id;
+run = await eventsUntil(s3, reached('waiting'));
+const request = run.events.find((e) => e.kind === 'permission');
+check(request && run.session.state_reason === 'permission', 'the session waits for approval');
+check((await api('POST', `/api/sessions/${s3}/permission`, { request_id: request.data.id, allow: false })).status === 200, 'decision accepted');
+run = await eventsUntil(s3, reached('idle'));
+check(run.events.some((e) => e.kind === 'permission_done' && e.data.allow === false && e.data.by === 'user'), 'the denial is recorded');
+check(run.events.some((e) => e.kind === 'tool_end' && e.data.ok === false), 'the denied tool did not run');
+
+await api('POST', `/api/sessions/${s3}/messages`, { text: 'now ask me a question' });
+run = await eventsUntil(s3, (ev) => lastState(ev) === 'waiting' && ev.some((e) => e.kind === 'question'));
+await api('POST', `/api/sessions/${s3}/messages`, { text: 'Proper refactor' });
+run = await eventsUntil(s3, (ev) => lastState(ev) === 'idle' && ev.some((e) => e.kind === 'question_done'));
+check(run.events.some((e) => e.kind === 'question_done' && e.data.answer === 'Proper refactor'), 'a plain reply answers the pending question');
+
+console.log('side questions');
+res = await api('POST', `/api/sessions/${s1}/aside`, { question: 'why did you write that file?' });
+check(res.status === 200 && /^as_/.test(res.json.id), 'a side question is accepted', JSON.stringify(res.json));
+const asideId = res.json.id;
+run = await eventsUntil(s1, (ev) => ev.some((e) => e.kind === 'aside_done' && e.data.id === asideId));
+const asked = run.events.find((e) => e.kind === 'aside' && e.data.id === asideId);
+const answered = run.events.find((e) => e.kind === 'aside_done' && e.data.id === asideId);
+check(asked?.data.question === 'why did you write that file?' && /^Side answer/.test(answered.data.text), 'question and answer are in the trace', JSON.stringify(answered?.data));
+{
+  // It did not become a turn: no user message, no state change, and the agent's own count of turns is what it was.
+  const between = run.events.filter((e) => e.seq > asked.seq && e.seq <= answered.seq).map((e) => e.kind);
+  check(!between.includes('user') && !between.includes('state') && !between.includes('assistant'), 'it is not a turn of the conversation', between.join(','));
+  const usageNow = async () => {
+    const before = (await api('GET', `/api/sessions/${s1}/events?limit=1`)).json.session.last_seq;
+    await api('POST', `/api/sessions/${s1}/command`, { name: 'usage' });
+    const after = await eventsUntil(s1, (ev) => ev.some((e) => e.seq > before && e.kind === 'info' && e.data.sub === 'command'));
+    return Number(/Turns: (\d+)/.exec(after.events.filter((e) => e.kind === 'info' && e.data.sub === 'command').at(-1).data.text)?.[1]);
+  };
+  const first = await usageNow();
+  res = await api('POST', `/api/sessions/${s1}/aside`, { question: 'and once more?' });
+  await eventsUntil(s1, (ev) => ev.some((e) => e.kind === 'aside_done' && e.data.id === res.json.id));
+  check((await usageNow()) === first, 'and the agent does not remember it', String(first));
+}
+check((await api('POST', `/api/sessions/${s1}/aside`, { question: '  ' })).status === 503, 'an empty question is refused');
+
+console.log('errors, search, housekeeping');
+res = await startIn(repo, { prompt: 'please fail now' });
+run = await eventsUntil(res.json.id, reached('error'));
+check(run.session.state === 'error' && run.session.preview.startsWith('Error:'), 'a failed turn is visible as an error');
+{
+  // A project whose folder went away since it was added.
+  const gone = tempRepo();
+  const lost = await projectFor(gone);
+  fs.rmSync(gone, { recursive: true, force: true });
+  res = await api('POST', '/api/sessions', { backend: 'mock', project_id: lost.id, prompt: 'x' });
+  run = await eventsUntil(res.json.id, reached('error'));
+  check(run.events.some((e) => e.kind === 'error' && /not usable/.test(e.data.message)), 'a folder that is gone is reported, not swallowed');
+  await api('DELETE', `/api/sessions/${res.json.id}`);
+  await api('DELETE', `/api/projects/${lost.id}`);
+}
+check((await startIn(repo, { backend: 'nope', prompt: 'x' })).status === 400, 'an unknown agent is refused up front');
+
+res = await api('GET', '/api/search?q=frobnic');
+check(res.json.hits.length > 0 && res.json.hits.every((h) => h.session_id === s1), 'full-text search finds the session', JSON.stringify(res.json.hits.slice(0, 2)));
+check((await api('GET', '/api/search?q=' + encodeURIComponent('") OR NEAR(*'))).status === 200, 'hostile search input is harmless');
+
+check((await api('PATCH', `/api/sessions/${s2}`, { title: 'Renamed', archived: true })).json.archived_at > 0, 'rename and archive');
+check((await api('DELETE', `/api/sessions/${s2}`)).status === 200 && (await api('GET', `/api/sessions/${s2}/events`)).status === 404, 'delete removes the session');
+
+console.log('worktree isolation');
+res = await startIn(repo, { worktree: true, prompt: 'write in isolation' });
+const s4 = res.json.id;
+run = await eventsUntil(s4, reached('idle'));
+const wt = run.events.find((e) => e.kind === 'info' && e.data.sub === 'worktree');
+check(wt && fs.existsSync(wt.data.path) && wt.data.path !== repo, 'the session got its own worktree');
+check(fs.readdirSync(repo).filter((f) => f.startsWith('mock-')).length === 1, 'the main checkout was not touched by the isolated session');
+res = await api('GET', `/api/sessions/${s4}/diff?mode=worktree`);
+check(res.json.branch.startsWith('shepherd/') && res.json.files.length === 1, 'the isolated diff is on its own branch');
+await api('DELETE', `/api/sessions/${s4}`);
+await sleep(700);
+check(!fs.existsSync(wt.data.path), 'deleting the session removes its worktree');
+
+console.log('orchestrator');
+res = await api('POST', '/api/sessions', { kind: 'orchestrator', backend: 'mock', prompt: 'list workers' });
+check(res.status === 200 && res.json.kind === 'orchestrator' && res.json.worker_id === boot.local_worker && res.json.title === 'Shepherd', 'orchestrator conversation created', JSON.stringify(res.json));
+check(!('system_prompt' in res.json.spec), 'its instructions are not stored with the session');
+const orch = res.json.id;
+run = await eventsUntil(orch, reached('idle'));
+check(run.events.some((e) => e.kind === 'tool_start' && e.data.name === 'list_workers') && run.events.some((e) => e.kind === 'assistant' && e.data.text.includes('This server')),
+  'the orchestrator uses its tools');
+/** Say something to the orchestrator and return what it answers. */
+const tell = async (text) => {
+  const before = (await api('GET', `/api/sessions/${orch}/events?limit=1`)).json.session.last_seq;
+  await api('POST', `/api/sessions/${orch}/messages`, { text });
+  const after = await eventsUntil(orch, (ev) => lastState(ev) === 'idle' && ev.some((e) => e.seq > before && e.kind === 'assistant'), 30000);
+  return after.events.filter((e) => e.seq > before && e.kind === 'assistant').map((e) => e.data.text).join('\n');
+};
+await api('POST', `/api/sessions/${orch}/messages`, { text: `in ${project.id} start: write a file for the orchestrator` });
+run = await eventsUntil(orch, (ev) => ev.some((e) => e.kind === 'user' && e.data.source === 'system'), 30000);
+const started = run.events.find((e) => e.kind === 'tool_end' && /Started ".*" \((ses_[a-z0-9]+)\)/.test(e.data.output));
+const child = started?.data.output.match(/ses_[a-z0-9]+/)[0];
+res = (await api('GET', '/api/sessions')).json.sessions.find((x) => x.id === child);
+check(res && res.parent_id === orch && res.spec.cwd === repo && res.spec.backend === 'mock', 'the orchestrator starts a session that it owns', JSON.stringify(res));
+const update = run.events.find((e) => e.kind === 'user' && e.data.source === 'system');
+check(update.data.text.includes(child), 'it is told automatically when that session finishes');
+check(/finished\. It said: "Done\. You said: write a file for the orchestrator"/.test(update.data.text) && update.data.text.split('\n').length === 2, 'the update says how the session ended, and nothing more', update.data.text);
+run = await eventsUntil(orch, (ev) => lastState(ev) === 'idle' && ev.some((e) => e.kind === 'assistant' && e.data.text.startsWith('Update:')));
+check(true, 'and reports back');
+check((await api('GET', '/api/sessions')).json.sessions.find((x) => x.id === orch).preview.startsWith('Update:'), 'an automatic update is not shown as the latest news of the conversation');
+res = await api('GET', `/api/sessions/${orch}/commands`);
+check(res.json.commands.length > 0, 'the orchestrator session offers commands too');
+
+// While it answers an update and nobody has spoken since, its reach stays with that session.
+// (Speaking to it again, as the checks below do, lifts that.)
+
+// It can choose the model and the reasoning effort, and is told when the agent has no such thing.
+let said = await tell(`in ${project.id} model mock-2 effort high start: think hard about it`);
+let picked = (await api('GET', '/api/sessions')).json.sessions.find((x) => x.title === 'think hard about it');
+check(picked?.spec.model === 'mock-2' && picked.spec.effort === 'high', 'the orchestrator picks model and reasoning effort', JSON.stringify(picked?.spec) + said);
+said = await tell(`in ${project.id} effort enormous start: this cannot start`);
+check(/not "enormous"/.test(said), 'an effort the model does not have is refused with the ones it has', said);
+said = await tell(`in ${project.id} model gpt-none start: this cannot start either`);
+check(/has no model "gpt-none"; it offers: mock-1, mock-2/.test(said), 'so is a model the agent does not have', said);
+
+// Lean answers: a diff is a list of files until one file is asked for.
+said = await tell(`diff ${child}`);
+check(/file\(s\) changed\.\n/.test(said) && /^A mock-\d+\.txt \(\+1 -0\)$/m.test(said) && !said.includes('@@'), 'a diff is the list of files, not the patch', said);
+
+console.log('skills');
+res = await api('GET', '/api/skills');
+check(res.status === 200 && ['delegate', 'review', 'ship'].every((n) => res.json.skills.some((k) => k.name === n && k.builtin && k.enabled && !k.modified)), 'the shipped skills are listed', JSON.stringify(res.json.skills?.map((k) => k.name)));
+said = await tell('show instructions');
+check(said.includes('what and why, never how') && said.includes('- delegate: How to hand work to a coding session') && !said.includes('Use this when the user asks for work'), 'its instructions list the skills by name and one line, without their text', said.slice(-400));
+said = await tell('use skill delegate');
+check(said.includes('Use this when the user asks for work in a project'), 'a skill is read when it is used', said.slice(0, 200));
+res = await api('PUT', '/api/skills/release-notes', { description: 'How to write release notes; use it when the user asks for them.', body: 'Group the changes by kind.\nKeep it to ten lines.' });
+check(res.status === 200 && res.json.skill.builtin === false, 'a skill of your own is created', JSON.stringify(res.json));
+check((await api('PUT', `/api/skills/${encodeURIComponent('Bad Name')}`, { description: 'x', body: 'y' })).status === 400, 'a skill needs a usable name');
+check((await api('PUT', '/api/skills/empty', { description: '', body: 'y' })).status === 400, 'and a description');
+check((await api('PUT', '/api/skills/two', { description: 'Writes notes. Use it when asked.', body: 'y' })).status === 400, 'of one simple sentence');
+said = await tell('use skill release-notes');
+check(said.includes('Group the changes by kind.'), 'the orchestrator can use it at once', said);
+check((await tell('show instructions')).includes('- release-notes: How to write release notes'), 'and its instructions list it from the next message on');
+res = await api('PUT', '/api/skills/review', { description: 'How to check a session; use it when asked.', body: 'Always look at the tests first.' });
+check(res.json.skill.modified === true && res.json.skill.builtin === true, 'a shipped skill can be changed', JSON.stringify(res.json));
+check((await tell('use skill review')).includes('Always look at the tests first.'), 'the change is what the orchestrator reads');
+res = await api('DELETE', '/api/skills/review');
+check(res.json.skill.modified === false && res.json.skill.body.startsWith('Use this when'), 'and put back to the shipped text');
+const ship = (await api('GET', '/api/skills')).json.skills.find((k) => k.name === 'ship');
+res = await api('PUT', '/api/skills/ship', { description: ship.description, body: ship.body, enabled: false });
+check(res.json.skill.enabled === false && res.json.skill.modified === false, 'a skill can be switched off without changing it', JSON.stringify(res.json.skill));
+check(/there is no skill "ship"/.test(await tell('use skill ship')) && !(await tell('show instructions')).includes('- ship:'), 'a skill that is off is not offered');
+await api('DELETE', '/api/skills/ship');
+check((await api('DELETE', '/api/skills/release-notes')).json.skill === null && (await api('DELETE', '/api/skills/release-notes')).status === 404, 'a skill of your own is deleted');
+
+console.log('settings');
+res = await api('GET', '/api/settings');
+check(res.status === 200 && res.json.settings.shepherd_context_limit === 60000 && res.json.settings.shepherd_may_approve === false, 'settings have safe defaults', JSON.stringify(res.json.settings));
+const settings = res.json.settings;
+res = await api('PUT', '/api/settings', { ...settings, session_model: 'mock-2', session_effort: 'high', shepherd_instructions: 'Always answer like a pirate.' });
+check(res.status === 200 && res.json.settings.session_model === 'mock-2', 'settings are stored', JSON.stringify(res.json));
+check((await api('GET', '/api/bootstrap')).json.defaults.session_model === 'mock-2', 'the defaults reach the UI');
+res = await startIn(repo, { title: 'Default model' });
+check(res.json.spec.model === 'mock-2' && res.json.spec.effort === 'high', 'a session started without a model gets the default', JSON.stringify(res.json.spec));
+await api('DELETE', `/api/sessions/${res.json.id}`);
+res = await startIn(repo, { title: 'Chosen', model: 'mock-1', defaults: false });
+check(res.json.spec.model === 'mock-1' && res.json.spec.effort === undefined, 'what was chosen by hand is kept as it is', JSON.stringify(res.json.spec));
+await api('DELETE', `/api/sessions/${res.json.id}`);
+said = await tell(`in ${project.id} start: use the defaults`);
+picked = (await api('GET', '/api/sessions')).json.sessions.find((x) => x.title === 'use the defaults');
+check(picked?.spec.model === 'mock-2' && picked.spec.effort === 'high', 'sessions the orchestrator starts get the default too', JSON.stringify(picked?.spec));
+check((await tell('show instructions')).includes("The user's standing instructions\nAlways answer like a pirate."), 'standing instructions reach a conversation that is already open');
+check((await api('PUT', '/api/settings', { ...settings, proxy: { https: 'socks5://proxy:1080' } })).status === 400, 'a proxy that cannot be used is refused');
+check((await api('PUT', '/api/settings', { ...settings, shepherd_context_limit: 500 })).status === 400, 'so is a context limit that leaves no room');
+res = await api('PUT', '/api/settings', { ...settings, proxy: { https: 'http://user:secret@proxy.invalid:3128', no_proxy: 'localhost,.internal' } });
+check(res.status === 200 && res.json.settings.proxy.https.includes('secret'), 'a proxy is stored');
+check((await api('GET', '/api/audit')).json.entries.every((e) => !e.detail.includes('secret')), 'its password does not end up in the security log');
+
+// Approving a tool request stays with the owner unless they hand it over.
+res = await startIn(repo, { permission_mode: 'ask', prompt: 'this needs permission', title: 'Wants approval' });
+const wants = res.json.id;
+run = await eventsUntil(wants, reached('waiting'));
+const pendingRequest = run.events.find((e) => e.kind === 'permission').data.id;
+said = await tell(`approve ${wants}: ${pendingRequest}`);
+check(/the user's decision/.test(said) && (await api('GET', `/api/sessions/${wants}/events?limit=1`)).json.session.state === 'waiting', 'the orchestrator cannot approve requests by default', said);
+await api('PUT', '/api/settings', { ...settings, shepherd_may_approve: true });
+said = await tell(`approve ${wants}: ${pendingRequest}`);
+run = await eventsUntil(wants, reached('idle'));
+check(/Permission approved/.test(said) && run.events.some((e) => e.kind === 'permission_done' && e.data.allow === true && e.data.by === 'orchestrator'), 'and can once the owner allows it', said);
+await api('PUT', '/api/settings', settings);
+for (const title of ['think hard about it', 'use the defaults', 'Wants approval']) {
+  const gone = (await api('GET', '/api/sessions')).json.sessions.find((x) => x.title === title);
+  if (gone) await api('DELETE', `/api/sessions/${gone.id}`);
+}
+await api('DELETE', `/api/sessions/${child}`);
+
+console.log('folder picker');
+res = await api('GET', `/api/workers/${boot.local_worker}/dirs?path=${encodeURIComponent(path.dirname(repo))}`);
+check(res.json.dirs.some((d) => d.name === path.basename(repo) && d.is_git), 'directories are listed with git markers');
+
+console.log('remote worker');
+res = await api('POST', '/api/workers/enroll', { name: 'smoke-remote' });
+check(/^curl -fsSL \S+\/join\.sh \| sh -s -- --code [a-z0-9]{32}$/.test(res.json.command), 'install command generated', res.json.command);
+const code = res.json.command.match(/--code ([a-z0-9]+)/)[1];
+const fetched = res.json.command.match(/curl -fsSL (\S+)/)[1];
+check(!fetched.includes(code), 'the one-time code is an argument, not part of the address that is fetched');
+const script = await fetch(fetched).then((r) => r.text());
+if (!WORKER_BIN) {
+  console.log('  (set SHEPHERD_WORKER_BIN to also enroll and exercise a real remote worker)');
+} else {
+  check(script.includes('join --url') && !script.includes(code) && /want=[0-9a-f]{64}/.test(script), 'the install script holds the checksum and no secret');
+  const dl = await fetch(`${URL_BASE}/dl/worker/linux-x86_64`);
+  const sum = crypto.createHash('sha256').update(Buffer.from(await dl.arrayBuffer())).digest('hex');
+  check(script.includes(sum), 'downloaded worker matches the checksum in the script');
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shepherd-smoke-worker-'));
+  const manifest = await fetch(`${URL_BASE}/dl/worker/linux-x86_64/manifest`).then((r) => r.json());
+  check(manifest.sha256 === sum && manifest.version === boot.version && manifest.signature.length > 80, 'the update manifest vouches for that build', JSON.stringify(manifest));
+
+  // A machine may name folders it wants as projects when it joins.
+  const out = execFileSync(WORKER_BIN, ['join', '--url', URL_BASE, '--code', code, '--no-service', '--dir', dir, '--project', repo], { encoding: 'utf8' });
+  const workerId = out.match(/ as (wrk_[a-z0-9]+)/)?.[1];
+  check(workerId, 'worker enrolled with its own key pair', out);
+  check(out.includes(`project ${fs.realpathSync(repo)}`), 'it says which folders it brings as projects', out);
+  check((fs.statSync(path.join(dir, 'config', 'identity.key')).mode & 0o777) === 0o600, 'the private key is owner-only');
+  let failed = false;
+  try { execFileSync(WORKER_BIN, ['join', '--url', URL_BASE, '--code', code, '--no-service', '--dir', dir + '-2'], { stdio: 'pipe' }); } catch { failed = true; }
+  fs.rmSync(dir + '-2', { recursive: true, force: true });
+  check(failed, 'an enrollment code works exactly once');
+  check(execFileSync(WORKER_BIN, ['join', '--url', URL_BASE, '--no-service', '--dir', dir], { encoding: 'utf8' }).includes('Already joined'), 'joining again is harmless');
+  check(/up to date/.test(execFileSync(WORKER_BIN, ['update', '--dir', dir], { encoding: 'utf8' })), 'a worker of the server\'s version has nothing to update');
+
+  let worker = spawn(WORKER_BIN, ['run', '--dir', dir, '--mock'], { stdio: 'ignore' });
+  const online = async (want) => {
+    for (let i = 0; i < 100; i++) {
+      const w = (await api('GET', '/api/workers')).json.workers.find((x) => x.id === workerId);
+      if (w && w.online === want && (!want || w.info.backends.some((b) => b.name === 'mock'))) return w;
+      await sleep(100);
+    }
+    return null;
+  };
+  const w = await online(true);
+  check(w && w.name === 'smoke-remote' && w.kind === 'remote', 'the remote worker connects and authenticates');
+
+  const remoteProject = (await api('GET', '/api/projects')).json.projects.find((p) => p.worker_id === workerId);
+  check(remoteProject?.dir === fs.realpathSync(repo) && remoteProject.name === path.basename(repo), 'the folder named when joining is its first project', JSON.stringify(remoteProject));
+  check(remoteProject.id !== project.id, 'the same folder on another worker is another project');
+  res = await api('POST', '/api/sessions', { backend: 'mock', project_id: remoteProject.id, prompt: 'remote hello slow' });
+  check(res.json.worker_id === workerId && res.json.spec.cwd === remoteProject.dir, 'a session runs where its project is', JSON.stringify(res.json));
+  const s5 = res.json.id;
+  await eventsUntil(s5, (ev) => ev.some((e) => e.kind === 'tool_start' && String(e.data.intent).includes('step 2')));
+  // Kill the worker mid-turn, restart it: the trace must continue without gaps.
+  worker.kill('SIGKILL');
+  check(await online(false), 'the server notices the worker went away');
+  check((await api('POST', `/api/sessions/${s5}/messages`, { text: 'are you there' })).status === 400, 'messages to an offline worker fail loudly');
+  worker = spawn(WORKER_BIN, ['run', '--dir', dir, '--mock'], { stdio: 'ignore' });
+  check(await online(true), 'the worker reconnects');
+  run = await eventsUntil(s5, reached('idle'));
+  check(run.events.every((e, i) => e.seq === i + 1), 'no gaps or duplicates after the crash');
+  check(run.events.some((e) => e.kind === 'state' && /restarted/.test(e.data.reason || '')), 'the interrupted turn is reported');
+  await api('POST', `/api/sessions/${s5}/messages`, { text: 'continue after restart' });
+  run = await eventsUntil(s5, (ev) => lastState(ev) === 'idle' && ev.some((e) => e.kind === 'assistant' && e.data.text.includes('continue after restart')));
+  check(true, 'the session continues after the worker restart');
+
+  console.log('uninstalling a worker from the server');
+  const stopped = new Promise((resolve) => worker.on('exit', resolve));
+  res = await api('DELETE', `/api/workers/${workerId}`);
+  check(res.status === 200 && res.json.uninstalling === true, 'removing a connected worker tells it to uninstall itself', res.text);
+  check((await Promise.race([stopped, sleep(15000).then(() => 'still running')])) === 0, 'the worker stops by itself');
+  check(!fs.existsSync(dir), 'and has removed its identity and its session records from the machine');
+  check((await api('GET', '/api/workers')).json.workers.every((x) => x.id !== workerId), 'it is gone from the list');
+  check((await api('GET', '/api/projects')).json.projects.every((p) => p.worker_id !== workerId), 'and so are its projects');
+  const orphan = (await api('GET', '/api/sessions')).json.sessions.find((x) => x.id === s5);
+  check(orphan?.archived_at > 0 && (await api('GET', `/api/sessions/${s5}/events`)).json.events.length > 0, 'its sessions are archived and stay readable');
+  await api('DELETE', `/api/sessions/${s5}`);
+
+  {
+    // Removed while it is away: the order waits for it.
+    res = await api('POST', '/api/workers/enroll', { name: 'smoke-away' });
+    const awayDir = fs.mkdtempSync(path.join(os.tmpdir(), 'shepherd-smoke-away-'));
+    const joinedAway = execFileSync(WORKER_BIN, ['join', '--url', URL_BASE, '--code', res.json.command.match(/--code ([a-z0-9]+)/)[1], '--no-service', '--dir', awayDir], { encoding: 'utf8' });
+    const awayId = joinedAway.match(/ as (wrk_[a-z0-9]+)/)?.[1];
+    res = await api('DELETE', `/api/workers/${awayId}`);
+    check(res.status === 200 && res.json.uninstalling === false, 'a worker that is away is removed from the server at once', res.text);
+    check(fs.existsSync(path.join(awayDir, 'config', 'identity.key')), 'and is still installed on its machine');
+    const back = spawnSync(WORKER_BIN, ['run', '--dir', awayDir], { encoding: 'utf8', timeout: 30000 });
+    check(back.status === 0 && !fs.existsSync(awayDir), 'when it connects again it is told to uninstall, and does', `${back.status} ${back.stderr}`);
+    const entries = (await api('GET', '/api/audit')).json.entries;
+    check(entries.some((e) => e.action === 'worker.removed' && e.detail.includes(awayId)) && entries.some((e) => e.action === 'worker.uninstalled' && e.detail.includes(awayId)), 'both are in the security log');
+  }
+
+  console.log('one worker per machine (installed with the curl command)');
+  {
+    // A user of their own: home, data, configuration and state apart.
+    const user = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'shepherd-smoke-user-')));
+    const env = { ...process.env, HOME: user, XDG_DATA_HOME: path.join(user, 'data'), XDG_CONFIG_HOME: path.join(user, 'config'), XDG_STATE_HOME: path.join(user, 'state') };
+    const folder = (...parts) => {
+      const made = path.join(user, ...parts);
+      fs.mkdirSync(made, { recursive: true });
+      return made;
+    };
+    const [code, shop, blog, elsewhere] = [folder('code'), folder('code', 'shop'), folder('code', 'blog'), folder('elsewhere')];
+    res = await api('POST', '/api/workers/enroll', { name: '' });
+    const install = (extra) => spawnSync('sh', ['-c', `${res.json.command}${extra} --mock --no-service`], { cwd: user, env, encoding: 'utf8' });
+    const refusedHome = install(` --project ${user}`);
+    check(refusedHome.status !== 0 && /not a project folder/.test(refusedHome.stderr), 'a home directory is never a project', refusedHome.stderr);
+    const refusedOutside = install(` --root ${code} --project ${elsewhere}`);
+    check(refusedOutside.status !== 0 && /limited to/.test(refusedOutside.stderr), 'nor a folder outside the ones the machine allows', refusedOutside.stderr);
+
+    const first = install(` --root ${code} --project ${shop}`);
+    const machineId = first.stdout.match(/ as (wrk_[a-z0-9]+)/)?.[1];
+    const program = path.join(user, 'data', 'shepherd-worker', 'shepherd-worker');
+    const identity = path.join(user, 'config', 'shepherd-worker', 'identity.key');
+    check(machineId && fs.existsSync(identity) && fs.existsSync(program), 'the install script joins the machine: one worker, kept with its user', first.stdout + first.stderr);
+    check(first.stdout.includes(`projects limited to ${code}`), 'and passes --root and --project to the worker', first.stdout);
+    const machine = async (want) => {
+      for (let i = 0; i < 100; i++) {
+        const w = (await api('GET', '/api/workers')).json.workers.find((x) => x.id === machineId);
+        if (want(w)) return w ?? true;
+        await sleep(100);
+      }
+      return null;
+    };
+    check((await machine((w) => w))?.name === os.hostname(), 'it is named after the machine');
+    check(spawnSync(program, ['join', '--url', URL_BASE, '--no-service'], { cwd: blog, env, encoding: 'utf8' }).stdout.includes(`Already joined ${URL_BASE} as ${machineId}`), 'joining again, from any folder, finds the same worker');
+    const told = spawnSync(program, ['status'], { cwd: user, env, encoding: 'utf8' }).stdout;
+    check(told.includes(machineId) && told.includes(`projects in:  ${code}`), 'status describes it', told);
+
+    const running = spawn(program, ['run'], { env, stdio: 'ignore' });
+    const ended = new Promise((resolve) => running.on('exit', resolve));
+    check(await machine((w) => w?.online && w.info.backends.some((b) => b.name === 'mock')), 'it runs');
+    const mine = async () => (await api('GET', '/api/projects')).json.projects.filter((p) => p.worker_id === machineId);
+    check((await mine()).length === 1 && (await mine())[0].dir === shop, 'the folder named when joining is a project');
+    res = await api('GET', `/api/workers/${machineId}/dirs?path=`);
+    check(res.json.path === code && !res.json.parent, 'the folder picker opens in the allowed folder and does not leave it', JSON.stringify(res.json));
+    res = await api('POST', '/api/projects', { worker_id: machineId, dir: elsewhere });
+    check(res.status === 400 && /limited to/.test(res.json.error), 'a project outside the allowed folder is refused by the machine', res.text);
+    res = await api('POST', '/api/projects', { worker_id: machineId, dir: blog, name: 'Blog' });
+    check(res.status === 200 && (await mine()).length === 2, 'a second project on the machine needs no second worker', res.text);
+    res = await api('POST', '/api/sessions', { backend: 'mock', project_id: res.json.id, prompt: 'machine hello' });
+    check(res.json.spec.cwd === blog, 'a session starts in the folder of its project');
+    const machineSession = res.json.id;
+    run = await eventsUntil(machineSession, (ev) => lastState(ev) === 'idle' && ev.some((e) => e.kind === 'assistant'));
+    check(true, 'and runs there');
+    const second = spawn(program, ['run'], { env, stdio: ['ignore', 'pipe', 'ignore'] });
+    const refused = await new Promise((resolve) => { let text = ''; second.stdout.on('data', (d) => (text += d)); second.on('exit', (exit) => resolve({ exit, text })); });
+    check(refused.exit === 0 && /already running/.test(refused.text), 'a second copy of a running worker steps aside');
+
+    // Uninstalled on the machine: gone there, and on the server.
+    const removed = spawnSync(program, ['uninstall'], { cwd: user, env, encoding: 'utf8' });
+    check(removed.status === 0 && removed.stdout.includes(`removed from ${URL_BASE}`), 'uninstalling on the machine tells the server', removed.stdout + removed.stderr);
+    check((await Promise.race([ended, sleep(5000).then(() => 'still running')])) !== 'still running', 'it stops the worker that was running');
+    check(!fs.existsSync(identity) && !fs.existsSync(path.join(user, 'state', 'shepherd-worker')), 'removes its identity and its session records');
+    check(!fs.existsSync(program) && !fs.existsSync(path.join(user, 'data', 'shepherd-worker')), 'and the program, which no worker uses any more');
+    check(await machine((w) => !w), 'the server forgets the worker');
+    check((await mine()).length === 0, 'and its projects');
+    check((await api('GET', '/api/audit')).json.entries.some((e) => e.action === 'worker.left' && e.actor === machineId), 'which the security log records');
+    await api('DELETE', `/api/sessions/${machineSession}`);
+    fs.rmSync(user, { recursive: true, force: true });
+  }
+
+  console.log('join keys (machines that come and go)');
+  res = await api('POST', '/api/join-keys', { name: 'dev containers' });
+  check(res.status === 200 && /^shk_[0-9a-z]{32}$/.test(res.json.key) && res.json.command.endsWith('/join.sh | sh'), 'a join key is created', JSON.stringify(res.json));
+  const joinKey = res.json;
+  check(!(await fetch(`${URL_BASE}/join.sh`).then((r) => r.text())).includes('shk_'), 'the join script carries no secret');
+  check((await api('GET', '/api/join-keys')).json.keys.some((k) => k.id === joinKey.id && k.name === 'dev containers' && !('key' in k)), 'keys are listed without their secret');
+  const joinDir = fs.mkdtempSync(path.join(os.tmpdir(), 'shepherd-smoke-join-'));
+  const root = tempRepo();
+  const joinEnv = { ...process.env, SHEPHERD_JOIN_KEY: joinKey.key, SHEPHERD_MOCK_SIGNED_OUT: '1' };
+  // What a dev container runs at every start: its workspace is its project.
+  const join = (dirName) => execFileSync(WORKER_BIN, ['join', '--url', URL_BASE, '--name', 'webshop', '--project', root, '--mock', '--no-service', '--dir', path.join(joinDir, dirName)], { encoding: 'utf8', env: joinEnv });
+  const firstId = join('a').match(/ as (wrk_[a-z0-9]+)/)?.[1];
+  check(firstId, 'a machine joins with the key from its environment');
+  worker = spawn(WORKER_BIN, ['run', '--dir', path.join(joinDir, 'a')], { stdio: 'ignore', env: joinEnv });
+  const state = async (id, want) => {
+    for (let i = 0; i < 100; i++) {
+      const w = (await api('GET', '/api/workers')).json.workers.find((x) => x.id === id);
+      if (w && want(w)) return w;
+      await sleep(100);
+    }
+    return null;
+  };
+  let joined = await state(firstId, (w) => w.online && w.info.backends.some((b) => b.name === 'mock'));
+  const projectsOf = async (id) => (await api('GET', '/api/projects')).json.projects.filter((p) => p.worker_id === id);
+  check(joined?.name === 'webshop' && (await projectsOf(firstId))[0]?.dir === fs.realpathSync(root), 'it shows up under its own name, with its workspace as a project', JSON.stringify(joined));
+
+  console.log('agent sign-in from the UI');
+  const mock = joined.info.backends.find((b) => b.name === 'mock');
+  check(mock.ready === false && mock.can_login === true, 'an agent that needs a sign-in says so');
+  res = await api('POST', `/api/workers/${firstId}/login`, { backend: 'mock' });
+  check(res.status === 200 && res.json.user_code === 'MOCK-CODE' && res.json.verification_uri.startsWith('https://'), 'the sign-in code is handed to the owner', JSON.stringify(res.json));
+  joined = await state(firstId, (w) => w.info.backends.some((b) => b.name === 'mock' && b.ready));
+  check(joined, 'the worker reports the agent ready once signed in');
+  check((await api('POST', `/api/workers/${firstId}/login`, { backend: 'nope' })).status === 503, 'an agent that cannot sign in this way is refused');
+
+  // The container is rebuilt: same name, same key, a new identity.
+  worker.kill('SIGKILL');
+  check(await state(firstId, (w) => !w.online), 'the machine goes away');
+  const secondId = join('b').match(/ as (wrk_[a-z0-9]+)/)?.[1];
+  check(secondId === firstId, 'a machine that comes back under its name is the same worker', `${firstId} -> ${secondId}`);
+  check((await projectsOf(firstId)).length === 1, 'and its workspace is still the one project it was');
+  worker = spawn(WORKER_BIN, ['run', '--dir', path.join(joinDir, 'b')], { stdio: 'ignore', env: joinEnv });
+  check(await state(firstId, (w) => w.online), 'and connects with its new identity');
+  const stale = spawn(WORKER_BIN, ['run', '--dir', path.join(joinDir, 'a')], { stdio: 'ignore', env: joinEnv });
+  await sleep(1500);
+  check((await api('GET', '/api/audit')).json.entries.some((e) => e.action === 'worker.auth_rejected' && e.detail.includes(firstId)), 'its old identity no longer works');
+  stale.kill('SIGKILL');
+  const twinId = join('c').match(/ as (wrk_[a-z0-9]+)/)?.[1];
+  check(twinId !== firstId && (await api('GET', '/api/workers')).json.workers.find((w) => w.id === twinId)?.name === 'webshop-2', 'a second machine with a name in use gets its own entry');
+
+  console.log('join key in an env file, and a worker behind a proxy');
+  const envFile = path.join(root, '.env');
+  fs.writeFileSync(envFile, `# not for the repository\nSHEPHERD_JOIN_KEY=${joinKey.key}\nPATH=/nonexistent\n`);
+  const noKey = { ...process.env, SHEPHERD_MOCK_SIGNED_OUT: '' };
+  delete noKey.SHEPHERD_JOIN_KEY;
+  const viaFile = spawnSyncText(WORKER_BIN, ['join', '--url', URL_BASE, '--name', 'from-env-file', '--mock', '--no-service', '--dir', path.join(joinDir, 'e'), '--env-file', envFile], noKey);
+  check(/ as wrk_/.test(viaFile.out) && viaFile.out.includes(`Read SHEPHERD_JOIN_KEY from ${envFile}`), 'a machine joins with the key from an env file', viaFile.out + viaFile.err);
+  check(/not ignored by git/.test(viaFile.err), 'and is warned when git would commit that file', viaFile.err);
+  fs.writeFileSync(path.join(root, '.gitignore'), '.env\n');
+  const again = spawnSyncText(WORKER_BIN, ['join', '--url', URL_BASE, '--name', 'from-env-file-2', '--mock', '--no-service', '--dir', path.join(joinDir, 'f'), '--env-file', envFile], noKey);
+  check(/ as wrk_/.test(again.out) && !/not ignored/.test(again.err), 'an ignored env file is fine', again.err);
+  check(!spawnSyncText(WORKER_BIN, ['join', '--url', URL_BASE, '--no-service', '--dir', path.join(joinDir, 'g'), '--env-file', path.join(root, 'missing.env')], noKey).out.includes(' as wrk_'), 'without a key nothing joins');
+
+  // A proxy that tunnels every CONNECT to this server, whatever name it is asked for.
+  const tunnels = [];
+  const serverPort = Number(new URL(URL_BASE).port);
+  const proxy = net.createServer((client) => {
+    client.once('data', (head) => {
+      tunnels.push(head.toString().split('\r\n')[0]);
+      const upstream = net.connect(serverPort, '127.0.0.1', () => {
+        client.write('HTTP/1.1 200 Connection established\r\n\r\n');
+        client.pipe(upstream);
+        upstream.pipe(client);
+      });
+      upstream.on('error', () => client.destroy());
+      client.on('error', () => upstream.destroy());
+    });
+  });
+  await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+  const far = `http://shepherd.far.test:${serverPort}`;
+  const farArgs = ['join', '--url', far, '--name', 'behind-proxy', '--mock', '--no-service', '--dir', path.join(joinDir, 'p'), '--proxy', `http://127.0.0.1:${proxy.address().port}`];
+  const plainHttp = spawnSyncText(WORKER_BIN, farArgs, joinEnv);
+  check(/not an https address/.test(plainHttp.err) && !plainHttp.out.includes(' as wrk_'), 'a server that is not on this machine must be https, unless that is accepted', plainHttp.err);
+  const proxied = await spawnText(WORKER_BIN, [...farArgs, '--insecure'], joinEnv);
+  const proxiedId = proxied.out.match(/ as (wrk_[a-z0-9]+)/)?.[1];
+  check(proxiedId && tunnels[0] === `CONNECT shepherd.far.test:${serverPort} HTTP/1.1`, 'a worker joins through the proxy it was given', proxied.out + proxied.err + tunnels.join(','));
+  const proxiedWorker = spawn(WORKER_BIN, ['run', '--dir', path.join(joinDir, 'p')], { stdio: 'ignore', env: noKey });
+  check(await state(proxiedId, (w) => w.online) && tunnels.length >= 2, 'and stays connected through it, without the proxy in its environment');
+  check(/proxy:\s+http:\/\/127\.0\.0\.1/.test(execFileSync(WORKER_BIN, ['status', '--dir', path.join(joinDir, 'p')], { encoding: 'utf8' })), 'its status shows the proxy');
+  proxiedWorker.kill('SIGKILL');
+  proxy.close();
+  for (const w of (await api('GET', '/api/workers')).json.workers.filter((x) => ['from-env-file', 'from-env-file-2', 'behind-proxy'].includes(x.name))) await api('DELETE', `/api/workers/${w.id}`);
+
+  check((await api('DELETE', `/api/join-keys/${joinKey.id}`)).status === 200, 'the key is revoked');
+  let rejected = false;
+  try { join('d'); } catch { rejected = true; }
+  check(rejected, 'a revoked key no longer admits machines');
+  check((await api('GET', '/api/workers')).json.workers.find((w) => w.id === firstId)?.online, 'machines that joined before stay');
+  worker.kill('SIGKILL');
+  for (const id of [firstId, twinId]) await api('DELETE', `/api/workers/${id}`);
+  fs.rmSync(joinDir, { recursive: true, force: true });
+  fs.rmSync(root, { recursive: true, force: true });
+
+  console.log('worker self-update');
+  // A worker running an older build than the one its server hands out: the
+  // same program with a few bytes appended, started from its own copy.
+  const updDir = fs.mkdtempSync(path.join(os.tmpdir(), 'shepherd-smoke-update-'));
+  const exe = path.join(updDir, 'shepherd-worker');
+  fs.writeFileSync(exe, Buffer.concat([fs.readFileSync(WORKER_BIN), Buffer.from('\nan older build')]));
+  fs.chmodSync(exe, 0o755);
+  const sha = (file) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+  const offer = await fetch(`${URL_BASE}/dl/worker/linux-x86_64/manifest`).then((r) => r.json());
+  check(sha(exe) !== offer.sha256 && offer.published > 0, 'the server offers a build that differs from the running one');
+  res = await api('POST', '/api/workers/enroll', { name: 'smoke-update' });
+  const updCode = res.json.command.match(/--code ([a-z0-9]+)/)[1];
+  const updId = execFileSync(exe, ['join', '--url', URL_BASE, '--code', updCode, '--no-service', '--mock', '--dir', path.join(updDir, 'w')], { encoding: 'utf8' }).match(/ as (wrk_[a-z0-9]+)/)[1];
+  const updating = spawn(exe, ['run', '--dir', path.join(updDir, 'w')], { stdio: 'ignore' });
+  let replaced = false;
+  for (let i = 0; i < 150 && !replaced; i++) {
+    await sleep(100);
+    replaced = sha(exe) === offer.sha256;
+  }
+  check(replaced, 'a worker installs the newer build its server hands out');
+  check(await state(updId, (w) => w.online), 'and is back online running it');
+  const configFile = path.join(updDir, 'w', 'config', 'config.json');
+  // The worker records the build right after it swapped the executable: wait for that write.
+  let installedBuild = 0;
+  for (let i = 0; i < 50 && installedBuild !== offer.published; i++) {
+    try { installedBuild = JSON.parse(fs.readFileSync(configFile, 'utf8')).installed_build; } catch { /* being replaced */ }
+    if (installedBuild !== offer.published) await sleep(100);
+  }
+  check(installedBuild === offer.published, 'it remembers which build it installed, so an old offer cannot be replayed');
+  check(/up to date/.test(execFileSync(exe, ['update', '--dir', path.join(updDir, 'w')], { encoding: 'utf8' })), 'and has nothing more to update');
+  // A manifest that is not signed by the worker's own server is refused.
+  updating.kill('SIGKILL');
+  const older = path.join(updDir, 'older-worker');
+  fs.writeFileSync(older, Buffer.concat([fs.readFileSync(WORKER_BIN), Buffer.from('\nan older build')]));
+  fs.chmodSync(older, 0o755);
+  fs.writeFileSync(configFile, JSON.stringify({ ...JSON.parse(fs.readFileSync(configFile, 'utf8')), server_key: b64(crypto.randomBytes(32)), installed_build: 0 }));
+  let unsigned = '';
+  try { execFileSync(older, ['update', '--dir', path.join(updDir, 'w')], { stdio: 'pipe' }); } catch (e) { unsigned = String(e.stderr); }
+  check(/not signed by this worker's server/.test(unsigned) && sha(older) !== offer.sha256, 'an update is only taken from the server the worker pinned', unsigned);
+  await api('DELETE', `/api/workers/${updId}`);
+  fs.rmSync(updDir, { recursive: true, force: true });
+}
+
+console.log('sign-ins');
+{
+  // A second browser signs in; "sign out everywhere else" ends it and keeps this one.
+  const mine = cookie;
+  res = await api('POST', '/api/auth/login/start', {}, { anonymous: true });
+  cookie = '';
+  await api('POST', '/api/auth/login/finish', { flow: res.json.flow, ...passkey.get(res.json.options) });
+  const other = cookie;
+  check(other && other !== mine && (await api('GET', '/api/bootstrap')).status === 200, 'a second browser is signed in');
+  // It has its live updates open, as a browser does.
+  const theirs = await fetch(`${URL_BASE}/api/live`, { headers: { cookie: other } });
+  const reader = theirs.body.getReader();
+  const hello = new TextDecoder().decode((await reader.read()).value);
+  check(theirs.status === 200 && hello.includes('"hello"'), 'and receives live updates');
+  const closed = (async () => {
+    for (;;) if ((await reader.read()).done) return true;
+  })().catch(() => true);
+  cookie = mine;
+  res = await api('POST', '/api/auth/logout-others');
+  check(res.status === 200 && res.json.ended >= 1, 'other sign-ins can be ended', JSON.stringify(res.json));
+  check((await Promise.race([closed, sleep(3000).then(() => false)])) === true, 'which also ends the live updates they were receiving');
+  cookie = other;
+  check((await api('GET', '/api/bootstrap')).status === 401, 'the other browser is signed out');
+  cookie = mine;
+  check((await api('GET', '/api/bootstrap')).status === 200, 'this one stays signed in');
+}
+
+console.log('updates');
+res = await api('GET', '/api/update');
+check(res.status === 200 && res.json.current === boot.version && res.json.changelog.includes('## ['), 'the running version and the changelog are reported', JSON.stringify(res.json).slice(0, 200));
+check(res.json.can_install === false, 'a copy that was not installed by the installer does not offer to update itself');
+
+res = await api('GET', '/api/audit');
+const actions = res.json.entries.map((e) => e.action);
+const expected = ['passkey.created', 'login', 'login.rejected', 'worker.enrollment_created', 'settings.changed', 'skill.saved', 'skill.removed', ...(WORKER_BIN ? ['join_key.created', 'join_key.revoked', 'agent.login_started', 'worker.removed', 'worker.uninstalled', 'worker.left'] : [])];
+check(expected.every((a) => actions.includes(a)), 'security events are in the audit log', [...new Set(actions)].join(','));
+
+fs.rmSync(repo, { recursive: true, force: true });
+console.log(`\nAll ${passed} checks passed.`);

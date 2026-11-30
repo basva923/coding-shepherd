@@ -1,0 +1,456 @@
+//! A scripted stand-in for a real agent. It exercises every event kind so the
+//! UI, the sync path and the orchestrator tools can be developed and tested
+//! without spending model credits. Enabled with `--mock` / `SHEPHERD_MOCK=1`.
+//!
+//! Keywords in the prompt select behaviour: `slow` (long turn), `fail`
+//! (error), `write` (creates a file in the working directory), `permission`
+//! (asks for approval unless auto-approve is on), `question` (asks the user;
+//! with `long options` the choices are whole sentences).
+//!
+//! As an orchestrator it follows simple instructions by calling the real
+//! orchestration tools, so the whole chain can be tested end to end:
+//! `list workers`, `list sessions`,
+//! `[on <worker>] [in <dir>] [model <id>] [effort <level>] start: <task>`,
+//! `tell <session>: <message>`, `stop <session>`, `diff <session>`,
+//! `approve <session>: <request id>`, `use skill <name>`, and
+//! `show instructions` (what it was told to be).
+
+use crate::backend::{BackendEvent, EventSink, ToolHost};
+use serde_json::{Value, json};
+use shepherd_protocol::{CommandInfo, Delivery, SessionKind, SessionState, kind};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::{Notify, mpsc, oneshot};
+
+struct Shared {
+    native_id: String,
+    cwd: String,
+    sink: EventSink,
+    auto_approve: AtomicBool,
+    counter: AtomicU64,
+    turns: AtomicU64,
+    abort: Notify,
+    aborted: AtomicBool,
+    waiting: Mutex<HashMap<String, oneshot::Sender<String>>>,
+    steering: Mutex<Vec<String>>,
+    /// Present for orchestrator sessions: where their tools are run, and the
+    /// session id the tools act on behalf of.
+    tools: Option<(Arc<dyn ToolHost>, String)>,
+    /// The instructions this session was opened with.
+    instructions: String,
+}
+
+pub struct MockSession {
+    shared: Arc<Shared>,
+    queue: mpsc::UnboundedSender<String>,
+}
+
+/// What a new mock session needs to know about its place in the worker.
+pub struct MockOptions {
+    pub session_id: String,
+    pub kind: SessionKind,
+    pub cwd: String,
+    pub auto_approve: bool,
+    pub tool_host: Option<Arc<dyn ToolHost>>,
+}
+
+impl MockSession {
+    pub fn open(native_id: Option<&str>, options: MockOptions, sink: EventSink) -> MockSession {
+        let instructions = options.tool_host.as_ref().and_then(|host| host.instructions(options.kind)).unwrap_or_default();
+        let tools = options.tool_host.filter(|_| options.kind == SessionKind::Orchestrator).map(|host| (host, options.session_id));
+        let shared = Arc::new(Shared {
+            native_id: native_id.map(str::to_owned).unwrap_or_else(|| shepherd_protocol::enc::new_id("mock")),
+            cwd: options.cwd,
+            sink,
+            auto_approve: AtomicBool::new(options.auto_approve),
+            counter: AtomicU64::new(0),
+            turns: AtomicU64::new(0),
+            abort: Notify::new(),
+            aborted: AtomicBool::new(false),
+            waiting: Mutex::new(HashMap::new()),
+            steering: Mutex::new(Vec::new()),
+            tools,
+            instructions,
+        });
+        let (queue, mut rx) = mpsc::unbounded_channel::<String>();
+        let worker = shared.clone();
+        tokio::spawn(async move {
+            while let Some(prompt) = rx.recv().await {
+                worker.aborted.store(false, Ordering::SeqCst);
+                worker.turns.fetch_add(1, Ordering::Relaxed);
+                worker.emit_state(SessionState::Running);
+                let finished = tokio::select! {
+                    result = worker.turn(&prompt) => result,
+                    _ = worker.abort.notified() => {
+                        worker.persist(kind::INFO, json!({"sub": "abort", "text": "Stopped"}));
+                        Ok(())
+                    }
+                };
+                worker.waiting.lock().unwrap().clear();
+                match finished {
+                    Ok(()) => worker.emit_state(SessionState::Idle),
+                    Err(message) => {
+                        worker.persist(kind::ERROR, json!({"message": message}));
+                        let _ = worker.sink.send(BackendEvent::State(SessionState::Error, Some(message)));
+                    }
+                }
+            }
+        });
+        MockSession { shared, queue }
+    }
+
+    pub fn native_id(&self) -> &str {
+        &self.shared.native_id
+    }
+
+    pub async fn send(&self, text: &str, mode: Delivery) -> Result<(), String> {
+        match mode {
+            Delivery::Steer => self.shared.steering.lock().unwrap().push(text.to_owned()),
+            Delivery::Enqueue => self.queue.send(text.to_owned()).map_err(|_| "mock session ended".to_owned())?,
+        }
+        Ok(())
+    }
+
+    pub async fn abort(&self) -> Result<(), String> {
+        self.shared.aborted.store(true, Ordering::SeqCst);
+        self.shared.abort.notify_waiters();
+        Ok(())
+    }
+
+    pub fn commands(&self) -> Vec<CommandInfo> {
+        let command = |name: &str, description: &str, hint: Option<&str>, while_busy: bool| CommandInfo {
+            name: name.into(),
+            description: description.into(),
+            hint: hint.map(str::to_owned),
+            while_busy,
+        };
+        vec![
+            command("compact", "Summarize the conversation to free up context", Some("focus instructions"), false),
+            command("review", "Review the changes in this directory", Some("additional instructions"), false),
+            command("usage", "Show what this session has used", None, true),
+        ]
+    }
+
+    pub fn command(&self, name: &str, input: &str) -> Result<(), String> {
+        let note = |text: String| self.shared.persist(kind::INFO, json!({"sub": "command", "command": name, "text": text}));
+        match name {
+            "usage" => note(format!("Mock usage\n\nTurns: {}\nCredits: 0", self.shared.turns.load(Ordering::Relaxed))),
+            "compact" => note("Conversation compacted".into()),
+            // A command that turns into a prompt for the agent.
+            "review" => self.queue.send(format!("Review the changes. {input}").trim().to_owned()).map_err(|_| "mock session ended".to_owned())?,
+            other => return Err(format!("/{other} is not available in this session")),
+        }
+        Ok(())
+    }
+
+    /// A side question is answered next to whatever the session is doing,
+    /// and does not count as one of its turns.
+    pub fn aside(&self, id: &str, question: &str) -> Result<(), String> {
+        let (shared, id, question) = (self.shared.clone(), id.to_owned(), question.to_owned());
+        tokio::spawn(async move {
+            let answer = format!("Side answer to “{question}”, after {} turn(s) of the conversation.", shared.turns.load(Ordering::Relaxed));
+            for word in answer.split_inclusive(' ') {
+                shared.live(kind::ASIDE_DELTA, json!({"id": id, "text": word}));
+                tokio::time::sleep(Duration::from_millis(if question.contains("slow") { 150 } else { 5 })).await;
+            }
+            let data = if question.contains("fail") {
+                json!({"id": id, "error": "mock failure requested by the question"})
+            } else {
+                json!({"id": id, "text": answer})
+            };
+            shared.persist(kind::ASIDE_DONE, data);
+        });
+        Ok(())
+    }
+
+    pub async fn set_model(&self, model: &str, _effort: Option<&str>) -> Result<(), String> {
+        self.shared.persist(kind::MODEL, json!({"model": model}));
+        Ok(())
+    }
+
+    pub fn set_auto_approve(&self, auto: bool) {
+        self.shared.auto_approve.store(auto, Ordering::SeqCst);
+    }
+
+    pub fn is_waiting(&self) -> bool {
+        !self.shared.waiting.lock().unwrap().is_empty()
+    }
+
+    pub async fn permission(&self, request_id: &str, allow: bool, _by: &str) -> Result<(), String> {
+        self.resolve(request_id, if allow { "allow" } else { "deny" })
+    }
+
+    pub async fn answer(&self, request_id: &str, answer: &str) -> Result<(), String> {
+        self.resolve(request_id, answer)
+    }
+
+    fn resolve(&self, request_id: &str, value: &str) -> Result<(), String> {
+        let waiter = self.shared.waiting.lock().unwrap().remove(request_id);
+        waiter.ok_or_else(|| "that request is no longer pending".to_owned())?.send(value.to_owned()).ok();
+        Ok(())
+    }
+
+    pub async fn close(&self) {
+        let _ = self.abort().await;
+    }
+}
+
+/// What a scripted orchestrator instruction asks for.
+#[derive(Debug, PartialEq)]
+enum Instruction {
+    Tool(&'static str, Value),
+    /// An automatic "[session update …]" message: just acknowledge it.
+    Update(String),
+    /// Say what instructions the session was opened with.
+    Instructions,
+    Unknown,
+}
+
+fn parse_instruction(prompt: &str) -> Instruction {
+    let text = prompt.trim();
+    let lower = text.to_lowercase();
+    if lower.starts_with("[session update") {
+        let first = text.lines().find(|l| l.starts_with("- ")).unwrap_or("- (no details)");
+        return Instruction::Update(first.trim_start_matches("- ").to_owned());
+    }
+    if let Some(at) = lower.find("start:") {
+        // A scripted orchestrator starts scripted sessions: no credits spent.
+        let mut args = json!({"prompt": text[at + 6..].trim(), "agent": "mock"});
+        // `in <project>`, `model <id>` and `effort <level>` may precede
+        // `start:`, in any order.
+        let mut words = text[..at].split_whitespace();
+        while let Some(word) = words.next() {
+            match (word.to_lowercase().as_str(), words.clone().next()) {
+                ("in", Some(project)) => args["project"] = json!(project),
+                ("model", Some(model)) => args["model"] = json!(model),
+                ("effort", Some(effort)) => args["effort"] = json!(effort),
+                _ => continue,
+            }
+            words.next();
+        }
+        return Instruction::Tool("start_session", args);
+    }
+    if let Some(name) = lower.strip_prefix("use skill ") {
+        return Instruction::Tool("use_skill", json!({"name": name.trim()}));
+    }
+    if lower.starts_with("diff ") {
+        return Instruction::Tool("get_diff", json!({"session_id": text[5..].trim()}));
+    }
+    if lower.contains("show instructions") {
+        return Instruction::Instructions;
+    }
+    if let Some(rest) = lower.strip_prefix("tell ")
+        && let Some((session, _)) = rest.split_once(':')
+    {
+        let message = text[5 + session.len() + 1..].trim();
+        return Instruction::Tool("send_to_session", json!({"session_id": text[5..5 + session.len()].trim(), "message": message}));
+    }
+    if let Some(rest) = lower.strip_prefix("approve ")
+        && let Some((session, _)) = rest.split_once(':')
+    {
+        let request = text[8 + session.len() + 1..].trim();
+        return Instruction::Tool("decide_permission", json!({"session_id": text[8..8 + session.len()].trim(), "request_id": request, "allow": true}));
+    }
+    if lower == "archive done" {
+        return Instruction::Tool("archive_sessions", json!({"done": true}));
+    }
+    if lower.starts_with("archive ") {
+        return Instruction::Tool("archive_sessions", json!({"session_ids": [text[8..].trim()]}));
+    }
+    if lower.starts_with("stop ") {
+        return Instruction::Tool("stop_session", json!({"session_id": text[5..].trim()}));
+    }
+    if lower.contains("list workers") {
+        return Instruction::Tool("list_workers", json!({}));
+    }
+    if lower.contains("list projects") {
+        return Instruction::Tool("list_projects", json!({}));
+    }
+    if lower.contains("list sessions") {
+        return Instruction::Tool("list_sessions", json!({}));
+    }
+    Instruction::Unknown
+}
+
+impl Shared {
+    fn persist(&self, kind: &'static str, data: serde_json::Value) {
+        let _ = self.sink.send(BackendEvent::Persist { kind, data });
+    }
+
+    fn live(&self, kind: &'static str, data: serde_json::Value) {
+        let _ = self.sink.send(BackendEvent::Live { kind, data });
+    }
+
+    fn emit_state(&self, state: SessionState) {
+        let _ = self.sink.send(BackendEvent::State(state, None));
+    }
+
+    fn next_id(&self, prefix: &str) -> String {
+        format!("{prefix}{}", self.counter.fetch_add(1, Ordering::Relaxed))
+    }
+
+    async fn wait_for(&self, id: &str, reason: &str) -> String {
+        let (tx, rx) = oneshot::channel();
+        self.waiting.lock().unwrap().insert(id.to_owned(), tx);
+        let _ = self.sink.send(BackendEvent::State(SessionState::Waiting, Some(reason.to_owned())));
+        let value = rx.await.unwrap_or_default();
+        self.emit_state(SessionState::Running);
+        value
+    }
+
+    async fn say(&self, text: &str, pace: Duration) {
+        let id = self.next_id("msg");
+        for word in text.split_inclusive(' ') {
+            self.live(kind::ASSISTANT_DELTA, json!({"id": id, "text": word}));
+            tokio::time::sleep(pace).await;
+        }
+        self.persist(kind::ASSISTANT, json!({"id": id, "text": text, "model": "mock-1"}));
+    }
+
+    async fn tool(&self, name: &str, command: &str, output: &str, ok: bool) {
+        let id = self.next_id("call");
+        self.persist(kind::TOOL_START, json!({"id": id, "name": name, "title": "Running command", "intent": command, "args": {"command": command}}));
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        self.live(kind::TOOL_DELTA, json!({"id": id, "text": output}));
+        self.persist(kind::TOOL_END, json!({"id": id, "ok": ok, "output": output, "exit_code": if ok { 0 } else { 1 }}));
+    }
+
+    fn usage(&self, prompt: &str) {
+        let words = prompt.split_whitespace().count() as u64;
+        self.persist(
+            kind::USAGE,
+            json!({"model": "mock-1", "input": 4200 + words * 2, "output": 60 + words, "cache_read": 3800, "cache_write": 0, "reasoning": 20, "cost": 0.0, "duration_ms": 900}),
+        );
+    }
+
+    /// Call one of the host's tools the way a real agent would, recording
+    /// the call in the trace.
+    async fn call_tool(&self, host: &Arc<dyn ToolHost>, session_id: &str, name: &str, args: Value) -> String {
+        let id = self.next_id("call");
+        self.persist(kind::TOOL_START, json!({"id": id, "name": name, "args": args}));
+        let result = host.call(session_id.to_owned(), name.to_owned(), args).await;
+        self.persist(kind::TOOL_END, json!({"id": id, "ok": result.ok, "output": result.text}));
+        result.text
+    }
+
+    async fn orchestrate(&self, host: &Arc<dyn ToolHost>, session_id: &str, prompt: &str) -> Result<(), String> {
+        let pace = Duration::from_millis(5);
+        match parse_instruction(prompt) {
+            Instruction::Tool(name, args) => {
+                let result = self.call_tool(host, session_id, name, args).await;
+                self.say(&result, pace).await;
+            }
+            Instruction::Update(line) => self.say(&format!("Update: {line}"), pace).await,
+            Instruction::Instructions => self.say(&self.instructions, Duration::ZERO).await,
+            Instruction::Unknown => {
+                self.say("I am the scripted test orchestrator. Try: list workers, list sessions, archive <session>, archive done, [on <worker>] [in <dir>] start: <task>, tell <session>: <message>, stop <session>, use skill <name>.", pace)
+                    .await
+            }
+        }
+        self.usage(prompt);
+        Ok(())
+    }
+
+    async fn turn(&self, prompt: &str) -> Result<(), String> {
+        self.live(kind::CONTEXT, json!({"tokens": 4200 + prompt.len() as u64 * 3, "limit": 128000}));
+        if let Some((host, session_id)) = self.tools.as_ref() {
+            return self.orchestrate(host, session_id, prompt).await;
+        }
+        let lower = prompt.to_lowercase();
+        let has = |word: &str| lower.contains(word);
+        let pace = Duration::from_millis(if has("slow") { 400 } else { 15 });
+
+        self.live(kind::INTENT, json!({"text": "Thinking"}));
+        let reasoning = self.next_id("r");
+        self.persist(kind::REASONING, json!({"id": reasoning, "text": format!("The user asked: {prompt:?}. I will look around, then answer.")}));
+        self.tool("bash", "ls -la", "total 0\ndrwxr-xr-x  2 user user 40 .\n", true).await;
+
+        if has("fail") {
+            return Err("mock failure requested by the prompt".into());
+        }
+        if has("permission") && !self.auto_approve.load(Ordering::SeqCst) {
+            let id = self.next_id("perm");
+            self.persist(kind::PERMISSION, json!({"id": id, "kind": "shell", "title": "Run a shell command", "detail": "rm -rf build/"}));
+            let decision = self.wait_for(&id, "permission").await;
+            self.tool("bash", "rm -rf build/", if decision == "allow" { "" } else { "denied by user" }, decision == "allow").await;
+        }
+        if has("question") {
+            let id = self.next_id("q");
+            let choices = if has("long options") {
+                json!([
+                    "Keep the current behaviour and only fix the crash, which is the smallest change but leaves the confusing error message as it is",
+                    "Rewrite the whole validation layer so that every field is checked in one place, which takes longer and touches many files",
+                    "Something else"
+                ])
+            } else {
+                json!(["Quick fix", "Proper refactor"])
+            };
+            self.persist(kind::QUESTION, json!({"id": id, "question": "Which approach do you prefer?", "choices": choices, "freeform": true}));
+            let answer = self.wait_for(&id, "question").await;
+            self.say(&format!("Going with: {answer}. "), pace).await;
+        }
+        if has("write") {
+            let name = format!("mock-{}.txt", self.counter.load(Ordering::Relaxed));
+            let path = std::path::Path::new(&self.cwd).join(&name);
+            let ok = std::fs::write(&path, format!("written by the mock agent for: {prompt}\n")).is_ok();
+            self.tool("write", &format!("create {name}"), if ok { "file created" } else { "could not write" }, ok).await;
+        }
+        if has("slow") {
+            for step in 1..=20 {
+                if self.aborted.load(Ordering::SeqCst) {
+                    break;
+                }
+                let steering: Vec<String> = std::mem::take(&mut *self.steering.lock().unwrap());
+                for note in steering {
+                    self.say(&format!("Understood, adjusting course: {note}. "), Duration::from_millis(15)).await;
+                }
+                self.live(kind::INTENT, json!({"text": format!("Working, step {step} of 20")}));
+                self.tool("bash", &format!("sleep 1 # step {step}"), "", true).await;
+                tokio::time::sleep(Duration::from_millis(850)).await;
+            }
+        }
+        self.say(&format!("Done. You said: {prompt}"), pace).await;
+        self.usage(prompt);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn orchestrator_instructions() {
+        assert_eq!(parse_instruction("list workers please"), Instruction::Tool("list_workers", json!({})));
+        assert_eq!(parse_instruction("archive done"), Instruction::Tool("archive_sessions", json!({"done": true})));
+        assert_eq!(parse_instruction("archive Fix it"), Instruction::Tool("archive_sessions", json!({"session_ids": ["Fix it"]})));
+        assert_eq!(parse_instruction("start: add tests"), Instruction::Tool("start_session", json!({"prompt": "add tests", "agent": "mock"})));
+        assert_eq!(
+            parse_instruction("In Webshop start: Fix the cart"),
+            Instruction::Tool("start_session", json!({"prompt": "Fix the cart", "agent": "mock", "project": "Webshop"}))
+        );
+        assert_eq!(
+            parse_instruction("tell Fix the cart: also add tests"),
+            Instruction::Tool("send_to_session", json!({"session_id": "Fix the cart", "message": "also add tests"}))
+        );
+        assert_eq!(parse_instruction("stop Fix the cart"), Instruction::Tool("stop_session", json!({"session_id": "Fix the cart"})));
+        assert_eq!(
+            parse_instruction("in Webshop model mock-2 effort high start: Fix the cart"),
+            Instruction::Tool("start_session", json!({"prompt": "Fix the cart", "agent": "mock", "project": "Webshop", "model": "mock-2", "effort": "high"}))
+        );
+        assert_eq!(parse_instruction("Use skill Review-Changes "), Instruction::Tool("use_skill", json!({"name": "review-changes"})));
+        assert_eq!(parse_instruction("diff Fix the cart"), Instruction::Tool("get_diff", json!({"session_id": "Fix the cart"})));
+        assert_eq!(parse_instruction("please show instructions"), Instruction::Instructions);
+        assert_eq!(
+            parse_instruction("approve Clean the build: perm3"),
+            Instruction::Tool("decide_permission", json!({"session_id": "Clean the build", "request_id": "perm3", "allow": true}))
+        );
+        assert_eq!(
+            parse_instruction("[session update — automatic]\n- \"Fix\" (ses_1) finished.\nTell the user."),
+            Instruction::Update("\"Fix\" (ses_1) finished.".into())
+        );
+        assert_eq!(parse_instruction("hello"), Instruction::Unknown);
+    }
+}

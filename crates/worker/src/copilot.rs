@@ -1,0 +1,1386 @@
+//! GitHub Copilot backend: drives the Copilot CLI through the Copilot SDK
+//! wire protocol (JSON-RPC, see [`crate::rpc`]) and normalizes its event
+//! stream.
+//!
+//! One CLI process serves all sessions of a worker. It is started lazily and
+//! restarted transparently if it dies; sessions re-attach with
+//! `session.resume` the next time they are used.
+
+use crate::backend::{BackendEvent, EventSink, ToolDef, ToolHost};
+use crate::rpc::{Incoming, RpcClient, RpcError};
+use serde_json::{Value, json};
+use shepherd_protocol::{BackendInfo, CommandInfo, Delivery, LoginPrompt, ModelInfo, PermissionMode, SessionKind, SessionSpec, SessionState, kind};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::mpsc;
+
+const CLIENT_NAME: &str = "coding-shepherd";
+/// Tool output kept per `tool_end` event; the agent itself still sees it all.
+const MAX_TOOL_OUTPUT: usize = 48 * 1024;
+/// Unmapped agent events larger than this are recorded by type only.
+const MAX_RAW_EVENT: usize = 4 * 1024;
+const GITHUB: &str = "https://github.com";
+/// Slash commands that would move a session out of its project folder.
+const ROAMING_COMMANDS: [&str; 2] = ["cwd", "add-dir"];
+/// The only agent commands that make sense for the orchestrator, which has
+/// no files, shell or permissions to manage.
+const ORCHESTRATOR_COMMANDS: [&str; 3] = ["compact", "context", "usage"];
+/// A side question that takes longer than this is given up.
+const ASIDE_LIMIT: Duration = Duration::from_secs(300);
+const ASIDE_NOTE: &str = "The next message is a side question from the user. Answer it directly and briefly from what you already know of this \
+conversation. You may look something up to check a fact, but change nothing: do not edit files, run commands that modify anything, or continue \
+the task you were working on. The question and your answer are not part of the main conversation.";
+
+type Routes = Arc<Mutex<HashMap<String, mpsc::UnboundedSender<Incoming>>>>;
+
+#[derive(Clone)]
+struct Conn {
+    client: Arc<RpcClient>,
+    routes: Routes,
+    version: String,
+}
+
+/// Owns the shared Copilot CLI process.
+pub struct CopilotHub {
+    program: String,
+    conn: tokio::sync::Mutex<Option<Conn>>,
+    /// The device sign-in in progress, if any.
+    login: Mutex<Option<String>>,
+}
+
+fn is_authenticated(status: &Value) -> bool {
+    status.get("isAuthenticated").and_then(Value::as_bool) == Some(true)
+}
+
+impl CopilotHub {
+    pub fn new(program: Option<String>) -> Self {
+        Self { program: program.unwrap_or_else(find_program), conn: tokio::sync::Mutex::new(None), login: Mutex::new(None) }
+    }
+
+    /// Forget the CLI process if no session uses it, so the next call starts
+    /// a fresh one. A running CLI does not notice a sign-in done elsewhere
+    /// (`copilot login` in a terminal, a new token in the environment) or a
+    /// change of the proxy settings.
+    pub async fn restart_if_unused(&self) -> bool {
+        let mut guard = self.conn.lock().await;
+        let unused = guard.as_ref().is_some_and(|conn| conn.routes.lock().unwrap().is_empty());
+        if unused {
+            *guard = None;
+        }
+        unused
+    }
+
+    async fn conn(&self) -> Result<Conn, String> {
+        let mut guard = self.conn.lock().await;
+        if let Some(conn) = guard.as_ref()
+            && conn.client.is_alive()
+        {
+            return Ok(conn.clone());
+        }
+        // The agent reaches its model through the same proxy as this process.
+        let env = shepherd_protocol::proxy::current().env_vars();
+        let (client, mut incoming) = RpcClient::spawn(&self.program, &["--server", "--stdio", "--no-auto-update"], &env)
+            .map_err(|e| format!("cannot start `{}`: {e}. Install the GitHub Copilot CLI and sign in with `copilot login`.", self.program))?;
+        let status = client.call_timeout("status.get", json!({}), Duration::from_secs(30)).await.map_err(|e| format!("Copilot CLI did not answer: {e}"))?;
+        let version = status.get("version").and_then(Value::as_str).unwrap_or("unknown").to_owned();
+        shepherd_protocol::info!("copilot cli {version} ready (protocol {})", status.get("protocolVersion").and_then(Value::as_u64).unwrap_or(0));
+
+        let routes: Routes = Arc::new(Mutex::new(HashMap::new()));
+        let (router_routes, router_client) = (routes.clone(), client.clone());
+        tokio::spawn(async move {
+            while let Some(item) = incoming.recv().await {
+                let params = match &item {
+                    Incoming::Notification { method, params } if method == "session.event" => params,
+                    Incoming::Request { params, .. } => params,
+                    Incoming::Notification { .. } => continue,
+                };
+                let session = params.get("sessionId").and_then(Value::as_str).unwrap_or_default().to_owned();
+                let target = router_routes.lock().unwrap().get(&session).cloned();
+                match (target, item) {
+                    (Some(tx), item) => {
+                        let _ = tx.send(item);
+                    }
+                    (None, Incoming::Request { id, method, .. }) => {
+                        router_client.respond(id, Err(RpcError { code: -32601, message: format!("{method} is not handled") }))
+                    }
+                    _ => {}
+                }
+            }
+            // Process exited: closing the routes tells every session.
+            router_routes.lock().unwrap().clear();
+        });
+
+        let conn = Conn { client, routes, version };
+        *guard = Some(conn.clone());
+        Ok(conn)
+    }
+
+    /// Version, sign-in state and models, for the worker description.
+    pub async fn describe(&self) -> BackendInfo {
+        let mut info = BackendInfo { name: "copilot".into(), ..Default::default() };
+        let mut conn = match self.conn().await {
+            Ok(conn) => conn,
+            Err(e) => {
+                info.detail = Some(e);
+                return info;
+            }
+        };
+        let status = |conn: Conn| async move { conn.client.call_timeout("auth.getStatus", json!({}), Duration::from_secs(30)).await };
+        let mut auth = status(conn.clone()).await;
+        if auth.as_ref().is_ok_and(|a| !is_authenticated(a))
+            && self.restart_if_unused().await
+            && let Ok(fresh) = self.conn().await
+        {
+            conn = fresh;
+            auth = status(conn.clone()).await;
+        }
+        info.version = Some(conn.version.clone());
+        match auth {
+            Ok(auth) if is_authenticated(&auth) => {
+                info.ready = true;
+                info.detail = auth.get("login").and_then(Value::as_str).map(|login| format!("signed in as {login}"));
+            }
+            Ok(_) => {
+                info.can_login = true;
+                info.detail = Some("not signed in".into());
+            }
+            Err(e) => info.detail = Some(format!("auth check failed: {e}")),
+        }
+        if info.ready {
+            match conn.client.call_timeout("models.list", json!({}), Duration::from_secs(30)).await {
+                Ok(list) => info.models = parse_models(&list),
+                Err(e) => shepherd_protocol::warn!("copilot models.list failed: {e}"),
+            }
+        }
+        info
+    }
+
+    /// Start a device sign-in: the owner enters the returned code on GitHub.
+    /// `done` is called once, with the account that signed in or the reason
+    /// it did not happen. The credentials stay with the CLI on this machine
+    /// (its keychain or, where there is none, its own configuration file).
+    pub async fn login(&self, done: impl FnOnce(Result<String, String>) + Send + 'static) -> Result<LoginPrompt, String> {
+        self.cancel_login().await;
+        let conn = self.conn().await?;
+        let begun = conn
+            .client
+            .call_timeout("account.deviceCodeLogin.begin", json!({"host": GITHUB}), Duration::from_secs(30))
+            .await
+            .map_err(|e| format!("could not start the sign-in: {e}"))?;
+        let flow = begun.get("flowId").and_then(Value::as_str).ok_or("the agent did not start a sign-in")?.to_owned();
+        let step = begun.get("step").cloned().unwrap_or(Value::Null);
+        if step.get("kind").and_then(Value::as_str) != Some("device-code") {
+            return Err(format!("this agent version does not offer a device sign-in (got {})", step.get("kind").unwrap_or(&Value::Null)));
+        }
+        let text = |key: &str| step.get(key).and_then(Value::as_str).unwrap_or_default().to_owned();
+        let prompt = LoginPrompt {
+            user_code: text("userCode"),
+            verification_uri: text("verificationUri"),
+            expires_in: step.get("expiresIn").and_then(Value::as_u64).unwrap_or(900),
+        };
+        *self.login.lock().unwrap() = Some(flow.clone());
+        let limit = Duration::from_secs(prompt.expires_in + 30);
+        tokio::spawn(async move {
+            let mut params = json!({"flowId": flow});
+            let outcome = loop {
+                let step = match conn.client.call_timeout("account.deviceCodeLogin.advance", params.clone(), limit).await {
+                    Ok(step) => step,
+                    Err(e) => break Err(e.to_string()),
+                };
+                let result = step.get("result").cloned().unwrap_or(Value::Null);
+                match (step.get("kind").and_then(Value::as_str), result.get("status").and_then(Value::as_str)) {
+                    (Some("completed"), Some("completed")) => break Ok(result.get("login").and_then(Value::as_str).unwrap_or("your account").to_owned()),
+                    // No keychain on this machine (the usual case for servers
+                    // and containers): let the CLI keep the sign-in in its
+                    // own configuration file, as `copilot login` offers.
+                    (Some("completed"), Some("needs-plaintext-consent")) => params["allowPlaintext"] = json!(true),
+                    (Some("completed"), Some(other)) => break Err(format!("the sign-in ended as \"{other}\"")),
+                    (Some("error"), _) => break Err(step.get("message").and_then(Value::as_str).unwrap_or("the sign-in failed").to_owned()),
+                    (Some("awaiting"), _) => {}
+                    (other, _) => break Err(format!("the sign-in needs a step this worker cannot do ({})", other.unwrap_or("unknown"))),
+                }
+            };
+            done(outcome);
+        });
+        Ok(prompt)
+    }
+
+    pub async fn cancel_login(&self) {
+        let flow = self.login.lock().unwrap().take();
+        if let (Some(flow), Ok(conn)) = (flow, self.conn().await) {
+            let _ = conn.client.call_timeout("account.deviceCodeLogin.cancel", json!({"flowId": flow}), Duration::from_secs(10)).await;
+        }
+    }
+
+    /// Delete a session's persisted conversation state (best effort).
+    pub async fn forget(&self, native_id: &str) {
+        if let Ok(conn) = self.conn().await {
+            let _ = conn.client.call_timeout("session.delete", json!({"sessionId": native_id}), Duration::from_secs(15)).await;
+        }
+    }
+
+    /// Create a session, or re-attach to `resume` (a native session id).
+    pub async fn open(
+        &self,
+        session: SessionContext<'_>,
+        resume: Option<&str>,
+        host: Option<Arc<dyn ToolHost>>,
+        sink: EventSink,
+    ) -> Result<CopilotSession, String> {
+        let SessionContext { session_id, spec, cwd } = session;
+        let conn = self.conn().await?;
+        let tools = host.as_ref().map(|h| h.tools(spec.kind)).unwrap_or_default();
+        // The host's instructions are asked for at every attach, so they are current.
+        let instructions = host.as_ref().and_then(|h| h.instructions(spec.kind)).or_else(|| spec.system_prompt.clone());
+        let native_id = resume.map(str::to_owned).unwrap_or_else(uuid_v4);
+
+        // Route before the call so no early event is lost.
+        let (tx, rx) = mpsc::unbounded_channel();
+        conn.routes.lock().unwrap().insert(native_id.clone(), tx);
+
+        let params = session_params(&native_id, spec, cwd, &tools, instructions.as_deref());
+        let method = if resume.is_some() { "session.resume" } else { "session.create" };
+        if let Err(e) = conn.client.call_timeout(method, params, Duration::from_secs(90)).await {
+            conn.routes.lock().unwrap().remove(&native_id);
+            return Err(format!("{method} failed: {e}"));
+        }
+
+        let shared = Arc::new(Shared {
+            client: conn.client.clone(),
+            native_id: native_id.clone(),
+            session_id: session_id.to_owned(),
+            auto_approve: AtomicBool::new(spec.permission_mode == PermissionMode::Auto),
+            custom_tools: tools.iter().map(|t| t.name.clone()).collect(),
+            pending: Mutex::new(Pending::default()),
+            kind: spec.kind,
+            sink: sink.clone(),
+            closed: AtomicBool::new(false),
+            spec: spec.clone(),
+            cwd: cwd.to_owned(),
+            host: host.clone(),
+        });
+        tokio::spawn(pump(shared.clone(), rx, sink, host));
+        Ok(CopilotSession { shared, routes: conn.routes })
+    }
+}
+
+/// The worker session an agent session is opened for.
+pub struct SessionContext<'a> {
+    pub session_id: &'a str,
+    pub spec: &'a SessionSpec,
+    /// Directory the agent runs in.
+    pub cwd: &'a str,
+}
+
+/// Requests the agent is blocked on.
+#[derive(Default)]
+struct Pending {
+    /// Permission request ids awaiting a human decision.
+    permissions: Vec<String>,
+    /// Question id -> JSON-RPC request id to answer, and the choices offered.
+    questions: HashMap<String, (Value, Vec<String>)>,
+}
+
+impl Pending {
+    fn is_empty(&self) -> bool {
+        self.permissions.is_empty() && self.questions.is_empty()
+    }
+}
+
+struct Shared {
+    client: Arc<RpcClient>,
+    native_id: String,
+    session_id: String,
+    auto_approve: AtomicBool,
+    custom_tools: Vec<String>,
+    pending: Mutex<Pending>,
+    kind: SessionKind,
+    /// The worker limits sessions to certain directories.
+    sink: EventSink,
+    /// Released on purpose: the end of its event stream is not a failure.
+    closed: AtomicBool,
+    /// What a copy of this session (for a side question) is opened with.
+    spec: SessionSpec,
+    cwd: String,
+    host: Option<Arc<dyn ToolHost>>,
+}
+
+impl Shared {
+    fn command_allowed(&self, name: &str) -> bool {
+        match self.kind {
+            SessionKind::Orchestrator => ORCHESTRATOR_COMMANDS.contains(&name),
+            SessionKind::Coding => !ROAMING_COMMANDS.contains(&name),
+        }
+    }
+}
+
+pub struct CopilotSession {
+    shared: Arc<Shared>,
+    routes: Routes,
+}
+
+impl CopilotSession {
+    pub fn native_id(&self) -> &str {
+        &self.shared.native_id
+    }
+
+    async fn call(&self, method: &str, mut params: Value) -> Result<Value, String> {
+        params["sessionId"] = json!(self.shared.native_id);
+        self.shared.client.call(method, params).await.map_err(|e| e.to_string())
+    }
+
+    pub async fn send(&self, text: &str, mode: Delivery) -> Result<(), String> {
+        let mode = match mode {
+            Delivery::Enqueue => "enqueue",
+            Delivery::Steer => "immediate",
+        };
+        self.call("session.send", json!({"prompt": text, "mode": mode})).await.map(drop)
+    }
+
+    pub async fn abort(&self) -> Result<(), String> {
+        self.call("session.abort", json!({})).await.map(drop)
+    }
+
+    /// The agent's own slash commands, as far as they work without its
+    /// terminal UI and within this session's limits.
+    pub async fn commands(&self) -> Result<Vec<CommandInfo>, String> {
+        let list = self.call("session.commands.list", json!({"includeBuiltins": true, "includeSkills": true, "includeClientCommands": false})).await?;
+        let commands = list.get("commands").and_then(Value::as_array).cloned().unwrap_or_default();
+        Ok(commands
+            .iter()
+            .filter_map(|c| {
+                let name = c.get("name")?.as_str()?.to_owned();
+                self.shared.command_allowed(&name).then(|| CommandInfo {
+                    description: c.get("description").and_then(Value::as_str).unwrap_or_default().to_owned(),
+                    hint: c.pointer("/input/hint").and_then(Value::as_str).map(str::to_owned),
+                    while_busy: c.get("allowDuringAgentExecution").and_then(Value::as_bool).unwrap_or(false),
+                    name,
+                })
+            })
+            .collect())
+    }
+
+    /// Run a slash command. Returns at once; what the command produces (a
+    /// note for the trace, or a prompt that starts a turn) arrives as events.
+    pub fn command(&self, name: &str, input: &str) -> Result<(), String> {
+        let name = name.trim_start_matches('/').to_lowercase();
+        if !self.shared.command_allowed(&name) {
+            return Err(format!("/{name} is not available in this session"));
+        }
+        let (shared, input) = (self.shared.clone(), input.to_owned());
+        tokio::spawn(async move {
+            let note = |text: String| {
+                let _ = shared.sink.send(BackendEvent::Persist { kind: kind::INFO, data: json!({"sub": "command", "command": name, "text": text}) });
+            };
+            let params = json!({"sessionId": shared.native_id, "name": name, "input": input});
+            // Some commands (compaction, reviews) run for a long time.
+            let result = match shared.client.call_timeout("session.commands.invoke", params, Duration::from_secs(900)).await {
+                Ok(result) => result,
+                Err(e) => return note(format!("/{name} failed: {}", e.message)),
+            };
+            let text = |key: &str| result.get(key).and_then(Value::as_str).unwrap_or_default().to_owned();
+            match result.get("kind").and_then(Value::as_str).unwrap_or_default() {
+                "text" => note(strip_ansi(&text("text"))),
+                "agent-prompt" => {
+                    if !text("notice").is_empty() {
+                        note(text("notice"));
+                    }
+                    let _ = shared.sink.send(BackendEvent::State(SessionState::Running, None));
+                    let send = json!({"sessionId": shared.native_id, "prompt": text("prompt"), "mode": "enqueue"});
+                    if let Err(e) = shared.client.call("session.send", send).await {
+                        note(format!("/{name} could not start: {}", e.message));
+                        let _ = shared.sink.send(BackendEvent::State(SessionState::Idle, None));
+                    }
+                }
+                "completed" => note(non_empty(text("message"), &format!("/{name} done"))),
+                "select-subcommand" => {
+                    let options: Vec<String> = result
+                        .get("options")
+                        .and_then(Value::as_array)
+                        .map(|list| {
+                            list.iter()
+                                .filter_map(|o| o.get("name").or_else(|| o.get("value")).or(Some(o)).and_then(Value::as_str))
+                                .map(str::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    note(format!("/{name} needs one of: {}", if options.is_empty() { "(see the agent's documentation)".into() } else { options.join(", ") }));
+                }
+                other => note(format!("/{name} needs the agent's own terminal interface ({other})")),
+            }
+        });
+        Ok(())
+    }
+
+    pub async fn set_model(&self, model: &str, effort: Option<&str>) -> Result<(), String> {
+        let mut params = json!({"modelId": model});
+        if let Some(effort) = effort.filter(|e| !e.is_empty()) {
+            params["reasoningEffort"] = json!(effort);
+        }
+        self.call("session.model.switchTo", params).await.map(drop)
+    }
+
+    pub fn set_auto_approve(&self, auto: bool) {
+        self.shared.auto_approve.store(auto, Ordering::SeqCst);
+    }
+
+    /// True while the agent is blocked on a permission decision or an answer.
+    pub fn is_waiting(&self) -> bool {
+        !self.shared.pending.lock().unwrap().is_empty()
+    }
+
+    pub async fn permission(&self, request_id: &str, allow: bool, _by: &str) -> Result<(), String> {
+        {
+            let mut pending = self.shared.pending.lock().unwrap();
+            let Some(index) = pending.permissions.iter().position(|id| id == request_id) else {
+                return Err("that permission request is no longer pending".into());
+            };
+            pending.permissions.swap_remove(index);
+        }
+        decide_permission(&self.shared, request_id, allow).await
+    }
+
+    pub async fn answer(&self, request_id: &str, answer: &str) -> Result<(), String> {
+        let question = self.shared.pending.lock().unwrap().questions.remove(request_id);
+        let Some((rpc_id, choices)) = question else {
+            return Err("that question is no longer pending".into());
+        };
+        let chosen = choices.iter().any(|choice| choice == answer);
+        self.shared.client.respond(rpc_id, Ok(json!({"answer": answer, "wasFreeform": !chosen})));
+        Ok(())
+    }
+
+    /// Answer a side question: fork the conversation, ask the copy, report
+    /// its answer, delete the copy. The session itself never sees any of it.
+    pub fn aside(&self, id: &str, question: &str) -> Result<(), String> {
+        let (shared, routes, id, question) = (self.shared.clone(), self.routes.clone(), id.to_owned(), question.to_owned());
+        tokio::spawn(async move {
+            let data = match run_aside(&shared, &routes, &id, &question).await {
+                Ok(text) => json!({"id": id, "text": text}),
+                Err(error) => json!({"id": id, "error": error}),
+            };
+            let _ = shared.sink.send(BackendEvent::Persist { kind: kind::ASIDE_DONE, data });
+        });
+        Ok(())
+    }
+
+    /// Release the session in the CLI. Its conversation state stays on disk
+    /// (under `~/.copilot`), so it can be resumed later.
+    pub async fn close(&self) {
+        self.shared.closed.store(true, Ordering::SeqCst);
+        self.routes.lock().unwrap().remove(&self.shared.native_id);
+        let _ = self.shared.client.call_timeout("session.detach", json!({"sessionId": self.shared.native_id}), Duration::from_secs(10)).await;
+    }
+}
+
+impl Drop for CopilotSession {
+    fn drop(&mut self) {
+        self.shared.closed.store(true, Ordering::SeqCst);
+        self.routes.lock().unwrap().remove(&self.shared.native_id);
+    }
+}
+
+async fn decide_permission(shared: &Shared, request_id: &str, allow: bool) -> Result<(), String> {
+    let result = if allow { json!({"kind": "approve-once"}) } else { json!({"kind": "reject"}) };
+    shared
+        .client
+        .call("session.permissions.handlePendingPermissionRequest", json!({"sessionId": shared.native_id, "requestId": request_id, "result": result}))
+        .await
+        .map(drop)
+        .map_err(|e| e.to_string())
+}
+
+/// The copy of a conversation that answers a side question may read, never change.
+fn aside_allows(read_only_tools: &[ToolDef], request: &Value) -> bool {
+    match request.get("kind").and_then(Value::as_str).unwrap_or_default() {
+        "read" => true,
+        "custom-tool" => request.get("toolName").and_then(Value::as_str).is_some_and(|name| read_only_tools.iter().any(|t| t.name == name)),
+        _ => false,
+    }
+}
+
+async fn run_aside(shared: &Arc<Shared>, routes: &Routes, id: &str, question: &str) -> Result<String, String> {
+    let client = &shared.client;
+    let forked = client
+        .call_timeout("sessions.fork", json!({"sessionId": shared.native_id}), Duration::from_secs(60))
+        .await
+        .map_err(|e| format!("this agent cannot answer side questions here: {}", e.message))?;
+    let fork = forked.get("sessionId").and_then(Value::as_str).ok_or("the agent did not create a copy of the conversation")?.to_owned();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    routes.lock().unwrap().insert(fork.clone(), tx);
+
+    // Only tools that look things up; everything that would change something
+    // is refused when the agent asks for permission.
+    let tools: Vec<ToolDef> = shared.host.as_ref().map(|h| h.tools(shared.kind)).unwrap_or_default().into_iter().filter(|t| t.read_only).collect();
+    let instructions = shared.host.as_ref().and_then(|h| h.instructions(shared.kind)).or_else(|| shared.spec.system_prompt.clone());
+    let note = match instructions.filter(|_| shared.kind == SessionKind::Orchestrator) {
+        Some(own) => format!("{own}\n\n{ASIDE_NOTE}"),
+        None => ASIDE_NOTE.to_owned(),
+    };
+    let mut spec = shared.spec.clone();
+    spec.permission_mode = PermissionMode::Ask;
+    let mut params = session_params(&fork, &spec, &shared.cwd, &tools, Some(&note));
+    params["requestUserInput"] = json!(false);
+
+    let answer = async {
+        client.call_timeout("session.resume", params, Duration::from_secs(90)).await.map_err(|e| e.message)?;
+        client.call("session.send", json!({"sessionId": fork, "prompt": question, "mode": "enqueue"})).await.map_err(|e| e.message)?;
+        let mut parts: Vec<String> = Vec::new();
+        let mut streaming = String::new();
+        while let Some(item) = rx.recv().await {
+            let Incoming::Notification { params, .. } = item else {
+                if let Incoming::Request { id, method, .. } = item {
+                    client.respond(id, Err(RpcError { code: -32601, message: format!("{method} is not available in a side question") }));
+                }
+                continue;
+            };
+            let Some(event) = params.get("event") else { continue };
+            let data = event.get("data").cloned().unwrap_or(Value::Null);
+            let text = |key: &str| data.get(key).and_then(Value::as_str).unwrap_or_default();
+            match event.get("type").and_then(Value::as_str).unwrap_or_default() {
+                "assistant.message_delta" => {
+                    // A second message of the same answer starts a new paragraph.
+                    let delta = if !streaming.is_empty() && streaming != text("messageId") {
+                        format!("\n\n{}", text("deltaContent"))
+                    } else {
+                        text("deltaContent").to_owned()
+                    };
+                    streaming = text("messageId").to_owned();
+                    let _ = shared.sink.send(BackendEvent::Live { kind: kind::ASIDE_DELTA, data: json!({"id": id, "text": delta}) });
+                }
+                "assistant.message" if !text("content").trim().is_empty() => parts.push(text("content").trim().to_owned()),
+                "assistant.usage" => {
+                    // The answer was paid for by this session.
+                    for mapped in map_event("assistant.usage", &data, false) {
+                        let _ = shared.sink.send(mapped);
+                    }
+                }
+                "permission.requested" => {
+                    let request = data.get("permissionRequest").cloned().unwrap_or(Value::Null);
+                    if let Some(request_id) = data.get("requestId").and_then(Value::as_str) {
+                        let result = if aside_allows(&tools, &request) { json!({"kind": "approve-once"}) } else { json!({"kind": "reject"}) };
+                        let decision = json!({"sessionId": fork, "requestId": request_id, "result": result});
+                        let _ = client.call("session.permissions.handlePendingPermissionRequest", decision).await;
+                    }
+                }
+                "external_tool.requested" => {
+                    let Some(request_id) = data.get("requestId").and_then(Value::as_str) else { continue };
+                    let name = text("toolName").to_owned();
+                    let result = match shared.host.as_ref().filter(|_| tools.iter().any(|t| t.name == name)) {
+                        Some(host) => host.call(shared.session_id.clone(), name, data.get("arguments").cloned().unwrap_or_else(|| json!({}))).await,
+                        None => crate::backend::ToolResult::err("that tool is not available in a side question"),
+                    };
+                    let reply = json!({
+                        "sessionId": fork,
+                        "requestId": request_id,
+                        "result": {"textResultForLlm": result.text, "resultType": if result.ok { "success" } else { "failure" }},
+                    });
+                    let _ = client.call("session.tools.handlePendingToolCall", reply).await;
+                }
+                "session.error" => return Err(non_empty(text("message").to_owned(), "the agent could not answer")),
+                "session.idle" => break,
+                _ => {}
+            }
+        }
+        if parts.is_empty() { Err("the agent gave no answer".to_owned()) } else { Ok(parts.join("\n\n")) }
+    };
+    let outcome = match tokio::time::timeout(ASIDE_LIMIT, answer).await {
+        Ok(outcome) => outcome,
+        Err(_) => {
+            let _ = client.call_timeout("session.abort", json!({"sessionId": fork}), Duration::from_secs(10)).await;
+            Err("the answer took too long".into())
+        }
+    };
+    // The copy has served its purpose: it must not pile up on disk.
+    routes.lock().unwrap().remove(&fork);
+    let _ = client.call_timeout("session.delete", json!({"sessionId": fork}), Duration::from_secs(15)).await;
+    outcome
+}
+
+fn session_params(native_id: &str, spec: &SessionSpec, cwd: &str, tools: &[ToolDef], instructions: Option<&str>) -> Value {
+    let mut params = json!({
+        "sessionId": native_id,
+        "clientName": CLIENT_NAME,
+        "streaming": true,
+        "workingDirectory": cwd,
+        "envValueMode": "direct",
+        "requestUserInput": true,
+        "requestPermission": true,
+        "requestExitPlanMode": false,
+        "requestAutoModeSwitch": false,
+        "requestElicitation": false,
+        "requestMcpApps": false,
+        "hooks": false,
+    });
+    if let Some(model) = spec.model.as_deref().filter(|m| !m.is_empty()) {
+        params["model"] = json!(model);
+    }
+    if let Some(effort) = spec.effort.as_deref().filter(|e| !e.is_empty()) {
+        params["reasoningEffort"] = json!(effort);
+    }
+    if !tools.is_empty() {
+        params["tools"] =
+            tools.iter().map(|t| json!({"name": t.name, "description": t.description, "parameters": t.parameters, "skipPermission": true})).collect();
+    }
+    let instructions = instructions.filter(|text| !text.trim().is_empty());
+    match spec.kind {
+        SessionKind::Coding => {
+            // The agent keeps its own prompt; ours is added to it.
+            let content = match instructions {
+                Some(text) => format!("{text}\n\n{}", shepherd_protocol::voice::RULE),
+                None => shepherd_protocol::voice::RULE.to_owned(),
+            };
+            params["systemMessage"] = json!({"mode": "append", "content": content});
+        }
+        SessionKind::Orchestrator => {
+            // The orchestrator only manages sessions: it gets its own prompt
+            // and no file or shell tools.
+            if let Some(text) = instructions {
+                params["systemMessage"] = json!({"mode": "replace", "content": text});
+            }
+            params["availableTools"] = tools.iter().map(|t| json!(t.name)).collect();
+        }
+    }
+    params
+}
+
+/// Translate the CLI's stream for one session until it closes.
+async fn pump(shared: Arc<Shared>, mut rx: mpsc::UnboundedReceiver<Incoming>, sink: EventSink, host: Option<Arc<dyn ToolHost>>) {
+    let mut turn_failed = false;
+    // Some models report the same reasoning twice (on the message and as its
+    // own event); remember the last one so it is stored once.
+    let mut last_reasoning = String::new();
+    while let Some(item) = rx.recv().await {
+        match item {
+            Incoming::Notification { params, .. } => {
+                let Some(event) = params.get("event") else { continue };
+                let name = event.get("type").and_then(Value::as_str).unwrap_or_default();
+                let data = event.get("data").cloned().unwrap_or(Value::Null);
+                let ephemeral = event.get("ephemeral").and_then(Value::as_bool).unwrap_or(false);
+                match name {
+                    "permission.requested" => on_permission(&shared, &sink, &data),
+                    "external_tool.requested" => on_tool_call(&shared, &host, &data),
+                    "assistant.turn_start" => {
+                        turn_failed = false;
+                        let _ = sink.send(BackendEvent::State(SessionState::Running, None));
+                    }
+                    "session.idle" => {
+                        // An idle that ends a failed turn keeps the error visible.
+                        if !std::mem::take(&mut turn_failed) {
+                            let _ = sink.send(BackendEvent::State(SessionState::Idle, None));
+                        }
+                    }
+                    "session.error" => {
+                        turn_failed = true;
+                        let message = data.get("message").and_then(Value::as_str).unwrap_or("unknown error").to_owned();
+                        let _ = sink.send(BackendEvent::Persist { kind: kind::ERROR, data: json!({"message": message, "code": data.get("errorType")}) });
+                        let _ = sink.send(BackendEvent::State(SessionState::Error, Some(message)));
+                    }
+                    _ => {
+                        for mapped in map_event(name, &data, ephemeral) {
+                            if let BackendEvent::Persist { kind: kind::REASONING, data } = &mapped {
+                                let text = data.get("text").and_then(Value::as_str).unwrap_or_default().trim();
+                                if text == last_reasoning {
+                                    continue;
+                                }
+                                last_reasoning = text.to_owned();
+                            }
+                            let _ = sink.send(mapped);
+                        }
+                    }
+                }
+            }
+            Incoming::Request { id, method, params } => match method.as_str() {
+                "userInput.request" => {
+                    let question_id = shepherd_protocol::enc::new_id("q");
+                    let choices: Vec<String> = params
+                        .get("choices")
+                        .and_then(Value::as_array)
+                        .map(|list| list.iter().filter_map(|c| c.as_str().map(str::to_owned)).collect())
+                        .unwrap_or_default();
+                    shared.pending.lock().unwrap().questions.insert(question_id.clone(), (id, choices));
+                    let _ = sink.send(BackendEvent::Persist {
+                        kind: kind::QUESTION,
+                        data: json!({
+                            "id": question_id,
+                            "question": params.get("question"),
+                            "choices": params.get("choices"),
+                            "freeform": params.get("allowFreeform").and_then(Value::as_bool).unwrap_or(true),
+                        }),
+                    });
+                    let _ = sink.send(BackendEvent::State(SessionState::Waiting, Some("question".into())));
+                }
+                other => shared.client.respond(id, Err(RpcError { code: -32601, message: format!("{other} is not handled") })),
+            },
+        }
+    }
+    // A session that was released on purpose just ends; anything else means
+    // the agent process is gone.
+    if !shared.closed.load(Ordering::SeqCst) {
+        let _ = sink.send(BackendEvent::Detached("the Copilot CLI process exited".into()));
+    }
+}
+
+fn on_permission(shared: &Arc<Shared>, sink: &EventSink, data: &Value) {
+    let Some(request_id) = data.get("requestId").and_then(Value::as_str).map(str::to_owned) else { return };
+    let request = data.get("permissionRequest").cloned().unwrap_or(Value::Null);
+    let request_kind = request.get("kind").and_then(Value::as_str).unwrap_or("unknown");
+    let is_own_tool =
+        request_kind == "custom-tool" && request.get("toolName").and_then(Value::as_str).is_some_and(|n| shared.custom_tools.iter().any(|t| t == n));
+
+    if is_own_tool || shared.auto_approve.load(Ordering::SeqCst) {
+        let shared = shared.clone();
+        tokio::spawn(async move {
+            if let Err(e) = decide_permission(&shared, &request_id, true).await {
+                shepherd_protocol::warn!("auto-approve failed for {}: {e}", shared.session_id);
+            }
+        });
+        return;
+    }
+
+    let (title, detail) = describe_permission(request_kind, &request);
+    shared.pending.lock().unwrap().permissions.push(request_id.clone());
+    let _ = sink.send(BackendEvent::Persist {
+        kind: kind::PERMISSION,
+        data: json!({
+            "id": request_id,
+            "kind": request_kind,
+            "title": title,
+            "detail": detail,
+            "tool_id": request.get("toolCallId"),
+        }),
+    });
+    let _ = sink.send(BackendEvent::State(SessionState::Waiting, Some("permission".into())));
+}
+
+/// A one-line title and the text a human needs to judge the request.
+fn describe_permission(request_kind: &str, request: &Value) -> (String, String) {
+    let text = |key: &str| request.get(key).and_then(Value::as_str).unwrap_or_default().to_owned();
+    match request_kind {
+        "shell" => (non_empty(text("intention"), "Run a shell command"), text("fullCommandText")),
+        "write" => (format!("Edit {}", text("fileName")), non_empty(text("diff"), &text("intention"))),
+        "read" => (format!("Read {}", text("path")), text("intention")),
+        "url" => ("Fetch a URL".into(), text("url")),
+        "mcp" => (format!("Call {} / {}", text("serverName"), text("toolName")), request.get("args").map(Value::to_string).unwrap_or_default()),
+        _ => (format!("Allow {request_kind}"), request.get("args").map(Value::to_string).unwrap_or_else(|| request.to_string())),
+    }
+}
+
+fn non_empty(text: String, fallback: &str) -> String {
+    if text.trim().is_empty() { fallback.to_owned() } else { text }
+}
+
+fn on_tool_call(shared: &Arc<Shared>, host: &Option<Arc<dyn ToolHost>>, data: &Value) {
+    let Some(request_id) = data.get("requestId").and_then(Value::as_str).map(str::to_owned) else { return };
+    let name = data.get("toolName").and_then(Value::as_str).unwrap_or_default().to_owned();
+    let args = data.get("arguments").cloned().unwrap_or_else(|| json!({}));
+    let (shared, host) = (shared.clone(), host.clone());
+    tokio::spawn(async move {
+        let result = match host {
+            Some(host) => host.call(shared.session_id.clone(), name, args).await,
+            None => crate::backend::ToolResult::err("this worker does not provide that tool"),
+        };
+        let reply = json!({
+            "sessionId": shared.native_id,
+            "requestId": request_id,
+            "result": {
+                "textResultForLlm": result.text,
+                "resultType": if result.ok { "success" } else { "failure" },
+            },
+        });
+        if let Err(e) = shared.client.call("session.tools.handlePendingToolCall", reply).await {
+            shepherd_protocol::warn!("could not return tool result for {}: {e}", shared.session_id);
+        }
+    });
+}
+
+/// Map one Copilot session event onto backend-neutral events. Pure, so it is
+/// easy to test against captured traffic.
+pub fn map_event(name: &str, data: &Value, ephemeral: bool) -> Vec<BackendEvent> {
+    let text = |key: &str| data.get(key).and_then(Value::as_str).unwrap_or_default();
+    let persist = |kind: &'static str, data: Value| vec![BackendEvent::Persist { kind, data }];
+    let live = |kind: &'static str, data: Value| vec![BackendEvent::Live { kind, data }];
+    match name {
+        "assistant.message_delta" => live(kind::ASSISTANT_DELTA, json!({"id": text("messageId"), "text": text("deltaContent")})),
+        "assistant.message" => {
+            let mut out = Vec::new();
+            // Some models attach their reasoning to the message instead of
+            // sending separate reasoning events.
+            let reasoning = text("reasoningText");
+            if !reasoning.trim().is_empty() {
+                out.push(BackendEvent::Persist { kind: kind::REASONING, data: json!({"id": format!("r-{}", text("messageId")), "text": reasoning}) });
+            }
+            if !text("content").trim().is_empty() {
+                out.push(BackendEvent::Persist {
+                    kind: kind::ASSISTANT,
+                    data: json!({"id": text("messageId"), "text": text("content"), "model": data.get("model")}),
+                });
+            }
+            out
+        }
+        "assistant.reasoning_delta" => live(kind::REASONING_DELTA, json!({"id": text("reasoningId"), "text": text("deltaContent")})),
+        "assistant.reasoning" => {
+            if text("content").trim().is_empty() {
+                Vec::new()
+            } else {
+                persist(kind::REASONING, json!({"id": text("reasoningId"), "text": text("content")}))
+            }
+        }
+        "assistant.intent" => live(kind::INTENT, json!({"text": text("intent")})),
+        "tool.execution_start" => {
+            let args = data.get("arguments").cloned().unwrap_or(Value::Null);
+            let intent = args.get("description").or_else(|| args.get("intent")).and_then(Value::as_str);
+            persist(
+                kind::TOOL_START,
+                json!({
+                    "id": text("toolCallId"),
+                    "name": text("toolName"),
+                    "title": data.get("toolTitle"),
+                    "intent": intent,
+                    "args": args,
+                }),
+            )
+        }
+        "tool.shell_output" => live(kind::TOOL_DELTA, json!({"id": text("toolCallId"), "text": text("text")})),
+        "tool.execution_partial_result" => {
+            if text("partialOutput").is_empty() {
+                Vec::new()
+            } else {
+                live(kind::TOOL_DELTA, json!({"id": text("toolCallId"), "text": text("partialOutput")}))
+            }
+        }
+        "tool.execution_complete" => {
+            let result = data.get("result");
+            let output = result.and_then(|r| r.get("detailedContent").or_else(|| r.get("content"))).and_then(Value::as_str).unwrap_or_default();
+            let error = data.get("error").and_then(|e| e.get("message").or(Some(e))).and_then(Value::as_str);
+            persist(
+                kind::TOOL_END,
+                json!({
+                    "id": text("toolCallId"),
+                    "ok": data.get("success").and_then(Value::as_bool).unwrap_or(error.is_none()),
+                    "output": truncate(output, MAX_TOOL_OUTPUT),
+                    "error": error,
+                    "exit_code": data.get("shellExecution").and_then(|s| s.get("exitCode")),
+                }),
+            )
+        }
+        "permission.completed" => Vec::new(), // recorded by the session actor when it decides
+        "assistant.usage" => {
+            let n = |key: &str| data.get(key).and_then(Value::as_u64).unwrap_or(0);
+            persist(
+                kind::USAGE,
+                json!({
+                    "model": data.get("model"),
+                    "input": n("inputTokens"),
+                    "output": n("outputTokens"),
+                    "cache_read": n("cacheReadTokens"),
+                    "cache_write": n("cacheWriteTokens"),
+                    "reasoning": n("reasoningTokens"),
+                    "cost": data.get("cost"),
+                    "duration_ms": data.get("duration"),
+                }),
+            )
+        }
+        "session.usage_checkpoint" => persist(
+            kind::COST,
+            json!({
+                "credits_nano": data.get("totalNanoAiu"),
+                "premium_requests": data.get("totalPremiumRequests"),
+            }),
+        ),
+        "session.usage_info" => live(kind::CONTEXT, json!({"tokens": data.get("currentTokens"), "limit": data.get("tokenLimit")})),
+        "session.title_changed" => persist(kind::TITLE, json!({"title": text("title")})),
+        "session.auto_mode_resolved" => persist(kind::MODEL, json!({"model": text("chosenModel"), "reason": data.get("selectionReason")})),
+        "session.model_change" => persist(kind::MODEL, json!({"model": text("newModel"), "reason": data.get("reason")})),
+        "abort" => persist(kind::INFO, json!({"sub": "abort", "text": "Stopped"})),
+        "session.compaction_start" => persist(kind::INFO, json!({"sub": "compaction", "text": "Compacting the conversation…"})),
+        "session.compaction_complete" => persist(kind::INFO, json!({"sub": "compaction", "text": "Conversation compacted"})),
+        // A fork is how a side question is answered. The trace has the
+        // question and its answer; the copy itself is our own housekeeping.
+        "session.info" if text("infoType") == "fork" => Vec::new(),
+        "session.warning" | "session.info" => persist(kind::INFO, json!({"sub": name.trim_start_matches("session."), "text": text("message")})),
+        "subagent.started" | "subagent.completed" | "subagent.failed" => persist(
+            kind::INFO,
+            json!({
+                "sub": "subagent",
+                "text": format!("Sub-agent {} {}", non_empty(text("agentDisplayName").to_owned(), text("agentName")), name.trim_start_matches("subagent.")),
+            }),
+        ),
+        // Our own `user` event is recorded when the message is accepted.
+        "user.message" => Vec::new(),
+        // Bookkeeping and duplicates of what is mapped above.
+        "session.start"
+        | "session.shutdown"
+        | "session.skills_loaded"
+        | "session.custom_agents_updated"
+        | "system.message"
+        | "instruction.update"
+        | "commands.changed"
+        | "assistant.turn_end"
+        | "assistant.message_start"
+        | "assistant.idle"
+        | "assistant.streaming_delta"
+        | "assistant.tool_call_delta"
+        | "pending_messages.modified"
+        | "external_tool.completed"
+        | "session.background_tasks_changed"
+        | "session.managed_settings_resolved"
+        | "session.tools_updated"
+        | "session.mcp_server_status_changed"
+        | "session.mcp_servers_loaded"
+        | "session.mcp_server_tools_loaded"
+        | "session.resume"
+        | "session.tool_baseline"
+        // The durable copy of `assistant.usage`, which is mapped above.
+        | "session.usage_record" => Vec::new(),
+        // Per-call transport telemetry; large and redundant with `usage`.
+        _ if name.starts_with("model.") => Vec::new(),
+        // Unknown streaming noise is dropped, everything else is kept raw
+        // (by type only when it is big: traces are stored for good).
+        _ if ephemeral => Vec::new(),
+        _ => {
+            let size = data.to_string().len();
+            if size > MAX_RAW_EVENT {
+                persist(kind::RAW, json!({"type": name, "bytes": size}))
+            } else {
+                persist(kind::RAW, json!({"type": name, "data": data}))
+            }
+        }
+    }
+}
+
+// ---- conversations kept by the CLI (see `crate::external`) ------------------------
+
+/// Where the CLI keeps its state (`COPILOT_HOME`, else `~/.copilot`).
+fn copilot_home() -> std::path::PathBuf {
+    match std::env::var_os("COPILOT_HOME").filter(|d| !d.is_empty()) {
+        Some(dir) => dir.into(),
+        None => std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".copilot"),
+    }
+}
+
+/// Session ids become directory names: accept only what the CLI makes.
+fn is_session_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+}
+
+/// The event log of a conversation: `<home>/session-state/<id>/events.jsonl`.
+pub(crate) fn events_file(native_id: &str) -> Option<std::path::PathBuf> {
+    is_session_id(native_id).then(|| copilot_home().join("session-state").join(native_id).join("events.jsonl"))
+}
+
+/// The few fields of a conversation's `workspace.yaml` that matter here.
+#[derive(Clone, Default)]
+pub struct Workspace {
+    cwd: String,
+    /// The program that created it: Shepherd's own conversations (and the
+    /// copies it makes for side questions) are not imported.
+    ours: bool,
+    name: String,
+    created_at: i64,
+}
+
+/// What is known of each conversation directory, so a directory is read once.
+pub type DirCache = HashMap<String, Option<Workspace>>;
+
+/// `key: value` lines of a flat YAML file (all `workspace.yaml` holds).
+fn workspace(dir: &std::path::Path) -> Option<Workspace> {
+    let file = std::fs::File::open(dir.join("workspace.yaml")).ok()?;
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut std::io::Read::take(file, 64 * 1024), &mut text).ok()?;
+    let mut found = Workspace::default();
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once(':') else { continue };
+        let value = value.trim().trim_matches(|c| c == '"' || c == '\'');
+        match key {
+            "cwd" => found.cwd = value.to_owned(),
+            "client_name" => found.ours = value == CLIENT_NAME,
+            "name" => found.name = value.to_owned(),
+            "created_at" => found.created_at = crate::external::parse_time(value).unwrap_or(0),
+            _ => {}
+        }
+    }
+    Some(found)
+}
+
+/// Conversations of folders at or below `roots`: `(id, event log)`.
+pub(crate) fn conversations(roots: &[std::path::PathBuf], cache: &mut DirCache) -> Vec<(String, std::path::PathBuf)> {
+    let base = copilot_home().join("session-state");
+    let Ok(entries) = std::fs::read_dir(&base) else { return Vec::new() };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let id = entry.file_name().to_string_lossy().into_owned();
+        if !is_session_id(&id) {
+            continue;
+        }
+        let known = cache.entry(id.clone()).or_insert_with(|| workspace(&entry.path()));
+        let Some(known) = known.as_ref().filter(|w| !w.ours) else { continue };
+        if roots.iter().any(|root| std::path::Path::new(&known.cwd).starts_with(root)) {
+            let events = entry.path().join("events.jsonl");
+            if events.is_file() {
+                found.push((id, events));
+            }
+        }
+    }
+    found
+}
+
+/// Where a conversation runs, what it is about and when it began. `None`
+/// when nothing was said in it yet.
+pub(crate) fn describe(native_id: &str, events: &std::path::Path) -> Option<shepherd_protocol::FoundConversation> {
+    let space = workspace(events.parent()?)?;
+    let first = crate::external::head(events)
+        .into_iter()
+        .find(|e| e.get("type").and_then(Value::as_str) == Some("user.message"))?
+        .pointer("/data/content")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .filter(|t| !t.trim().is_empty())?;
+    Some(shepherd_protocol::FoundConversation {
+        backend: "copilot".into(),
+        native_id: native_id.to_owned(),
+        title: if space.name.trim().is_empty() { first } else { space.name },
+        cwd: space.cwd,
+        created_at: space.created_at,
+        updated_at: 0,
+    })
+}
+
+/// Processes that have the conversation open: the CLI leaves an
+/// `inuse.<pid>.lock` in its directory. A lock older than the process with
+/// that pid was left by an earlier process.
+pub(crate) fn holders(native_id: &str) -> Vec<u32> {
+    let Some(dir) = events_file(native_id).and_then(|p| p.parent().map(std::path::Path::to_path_buf)) else { return Vec::new() };
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let pid: u32 = name.strip_prefix("inuse.")?.strip_suffix(".lock")?.parse().ok()?;
+            let (_, locked) = crate::external::stamp(&entry.path())?;
+            let started = crate::external::started_ms(pid)?;
+            (crate::external::running(pid) && started <= locked + 2000).then_some(pid)
+        })
+        .collect()
+}
+
+/// Imports an event log: the same events the CLI streams, one per line.
+#[derive(Default)]
+pub struct Importer {
+    last_reasoning: String,
+    last_ts: i64,
+}
+
+impl Importer {
+    pub(crate) fn entry(&mut self, entry: &Value, out: &mut Vec<crate::external::Imported>) {
+        use crate::external::Imported;
+        if entry.get("ephemeral").and_then(Value::as_bool) == Some(true) {
+            return;
+        }
+        let ts = entry.get("timestamp").and_then(Value::as_str).and_then(crate::external::parse_time).unwrap_or(self.last_ts);
+        self.last_ts = ts;
+        let name = entry.get("type").and_then(Value::as_str).unwrap_or_default();
+        let data = entry.get("data").cloned().unwrap_or(Value::Null);
+        let text = |key: &str| data.get(key).and_then(Value::as_str).unwrap_or_default().to_owned();
+        match name {
+            "user.message" if !text("content").trim().is_empty() => {
+                out.push(Imported { ts, kind: kind::USER, data: json!({"text": text("content"), "source": "terminal", "mode": Delivery::Enqueue}) })
+            }
+            "session.error" => out.push(Imported { ts, kind: kind::ERROR, data: json!({"message": text("message"), "code": data.get("errorType")}) }),
+            "session.usage_record" => {
+                if let Some(usage) = data.get("usage") {
+                    out.extend(map_event("assistant.usage", usage, false).into_iter().filter_map(|e| match e {
+                        BackendEvent::Persist { kind, data } => Some(Imported { ts, kind, data }),
+                        _ => None,
+                    }));
+                }
+            }
+            // What the live session handles itself: decisions, turns and the
+            // host's tools, none of which are Shepherd's to take here.
+            "user.message" | "permission.requested" | "external_tool.requested" | "assistant.turn_start" | "session.idle" => {}
+            _ => {
+                for event in map_event(name, &data, false) {
+                    let BackendEvent::Persist { kind, data } = event else { continue };
+                    if kind == kind::REASONING {
+                        let said = data.get("text").and_then(Value::as_str).unwrap_or_default().trim().to_owned();
+                        if said == self.last_reasoning {
+                            continue;
+                        }
+                        self.last_reasoning = said;
+                    }
+                    out.push(Imported { ts, kind, data });
+                }
+            }
+        }
+    }
+}
+
+/// Terminal colour and cursor sequences mean nothing in the trace.
+fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            out.push(c);
+        } else if chars.peek() == Some(&'[') {
+            chars.next();
+            // Parameters, then one final byte in `@`..=`~`.
+            while chars.next().is_some_and(|c| !('@'..='~').contains(&c)) {}
+        }
+    }
+    out
+}
+
+fn truncate(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_owned();
+    }
+    // Keep the head and the tail: errors usually sit at the end.
+    let head_end = floor_char_boundary(text, max * 2 / 3);
+    let tail_start = ceil_char_boundary(text, text.len() - max / 3);
+    format!("{}\n… [{} bytes omitted] …\n{}", &text[..head_end], tail_start - head_end, &text[tail_start..])
+}
+
+fn floor_char_boundary(text: &str, mut index: usize) -> usize {
+    while !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+fn ceil_char_boundary(text: &str, mut index: usize) -> usize {
+    while !text.is_char_boundary(index) {
+        index += 1;
+    }
+    index
+}
+
+fn parse_models(list: &Value) -> Vec<ModelInfo> {
+    let Some(models) = list.get("models").and_then(Value::as_array) else { return Vec::new() };
+    models
+        .iter()
+        .filter_map(|m| {
+            let id = m.get("id")?.as_str()?.to_owned();
+            let efforts = m
+                .get("supportedReasoningEfforts")
+                .and_then(Value::as_array)
+                .map(|list| list.iter().filter_map(|e| e.as_str().map(str::to_owned)).collect())
+                .unwrap_or_default();
+            let context = m.pointer("/capabilities/limits/max_context_window_tokens").and_then(Value::as_u64);
+            let cost = m.pointer("/billing/multiplier").and_then(Value::as_f64).map(|x| format!("{x}x"));
+            Some(ModelInfo { name: m.get("name").and_then(Value::as_str).unwrap_or(&id).to_owned(), id, efforts, context, cost })
+        })
+        .collect()
+}
+
+/// Locate the Copilot CLI: `COPILOT_CLI_PATH`, then `PATH`, then the usual
+/// per-user install locations (services often run with a minimal `PATH`).
+fn find_program() -> String {
+    if let Ok(path) = std::env::var("COPILOT_CLI_PATH")
+        && !path.is_empty()
+    {
+        return path;
+    }
+    let home = std::env::var("HOME").unwrap_or_default();
+    let mut dirs: Vec<std::path::PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+    for extra in [".local/bin", ".npm-global/bin", "bin", ".bun/bin"] {
+        dirs.push(std::path::Path::new(&home).join(extra));
+    }
+    dirs.push("/usr/local/bin".into());
+    dirs.push("/opt/homebrew/bin".into());
+    dirs.into_iter()
+        .map(|dir| dir.join("copilot"))
+        .find(|candidate| candidate.is_file())
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "copilot".into())
+}
+
+pub(crate) fn uuid_v4() -> String {
+    let mut b = shepherd_protocol::enc::random::<16>();
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let h = shepherd_protocol::enc::hex(&b);
+    format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn one(name: &str, data: Value) -> (bool, &'static str, Value) {
+        let mut events = map_event(name, &data, false);
+        assert_eq!(events.len(), 1, "{name} should map to one event");
+        match events.remove(0) {
+            BackendEvent::Persist { kind, data } => (true, kind, data),
+            BackendEvent::Live { kind, data } => (false, kind, data),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn maps_the_events_of_a_real_turn() {
+        // Shapes below are taken from traffic captured against Copilot CLI 1.0.103.
+        let (stored, k, d) = one("assistant.message_delta", json!({"messageId": "m1", "deltaContent": "The"}));
+        assert_eq!((stored, k, d), (false, kind::ASSISTANT_DELTA, json!({"id": "m1", "text": "The"})));
+
+        let (stored, k, d) = one(
+            "tool.execution_start",
+            json!({"toolCallId": "c1", "toolName": "bash", "toolTitle": "Running command",
+                   "arguments": {"command": "cat answer.txt", "description": "Verify answer.txt content"}}),
+        );
+        assert!(stored);
+        assert_eq!(k, kind::TOOL_START);
+        assert_eq!(d["intent"], "Verify answer.txt content");
+        assert_eq!(d["args"]["command"], "cat answer.txt");
+
+        let (_, k, d) = one(
+            "tool.execution_complete",
+            json!({"toolCallId": "c1", "success": true, "shellExecution": {"exitCode": 0},
+                   "result": {"content": "42", "detailedContent": "42\n<exit 0>"}}),
+        );
+        assert_eq!(k, kind::TOOL_END);
+        assert_eq!((d["ok"].clone(), d["output"].clone(), d["exit_code"].clone()), (json!(true), json!("42\n<exit 0>"), json!(0)));
+
+        let (_, k, d) =
+            one("assistant.usage", json!({"model": "m", "inputTokens": 13037, "outputTokens": 15, "cacheReadTokens": 5, "cost": 1.0, "duration": 1519}));
+        assert_eq!(k, kind::USAGE);
+        assert_eq!((d["input"].clone(), d["output"].clone(), d["cache_read"].clone()), (json!(13037), json!(15), json!(5)));
+
+        let (stored, k, d) = one("session.usage_info", json!({"tokenLimit": 922000, "currentTokens": 14363}));
+        assert_eq!((stored, k, d), (false, kind::CONTEXT, json!({"tokens": 14363, "limit": 922000})));
+
+        let (_, k, d) = one("session.usage_checkpoint", json!({"totalNanoAiu": 186590000u64, "totalPremiumRequests": 1}));
+        assert_eq!((k, d["credits_nano"].clone()), (kind::COST, json!(186590000u64)));
+    }
+
+    #[test]
+    fn tool_only_messages_and_noise_are_dropped_but_unknown_events_are_kept() {
+        assert!(map_event("assistant.message", &json!({"messageId": "m", "content": "", "toolRequests": [{}]}), false).is_empty());
+        assert!(map_event("model.messages_snapshot", &json!({"big": true}), false).is_empty());
+        assert!(map_event("something.new_delta", &json!({}), true).is_empty());
+        // The copy made for a side question is not news; other notices are.
+        assert!(map_event("session.info", &json!({"infoType": "fork", "message": "Forked this session into x."}), false).is_empty());
+        assert_eq!(map_event("session.info", &json!({"infoType": "model", "message": "m"}), false).len(), 1);
+        let (stored, k, d) = one("session.plan_changed", json!({"operation": "update"}));
+        assert_eq!((stored, k), (true, kind::RAW));
+        assert_eq!(d, json!({"type": "session.plan_changed", "data": {"operation": "update"}}));
+        // Start-up bookkeeping of newer CLIs (the system prompt alone is kilobytes).
+        for noise in ["session.start", "system.message", "instruction.update", "commands.changed", "session.skills_loaded"] {
+            assert!(map_event(noise, &json!({"content": "x"}), false).is_empty(), "{noise}");
+        }
+        let (_, k, d) = one("something.big", json!({"blob": "x".repeat(MAX_RAW_EVENT)}));
+        assert_eq!((k, d["type"].clone(), d.get("data")), (kind::RAW, json!("something.big"), None));
+    }
+
+    #[test]
+    fn ansi_sequences_are_removed() {
+        assert_eq!(strip_ansi("\u{1b}[1mSession\u{1b}[0m Usage\n\u{1b}[38;5;42mok"), "Session Usage\nok");
+    }
+
+    #[test]
+    fn long_output_keeps_head_and_tail() {
+        let text = format!("{}é{}", "a".repeat(40_000), "z".repeat(40_000));
+        let cut = truncate(&text, 30_000);
+        assert!(cut.len() < 31_000);
+        assert!(cut.starts_with("aaaa") && cut.ends_with("zzzz") && cut.contains("bytes omitted"));
+    }
+
+    #[test]
+    fn orchestrator_sessions_get_only_their_own_tools() {
+        let tools = vec![ToolDef { name: "list_sessions".into(), description: "d".into(), parameters: json!({"type": "object"}), read_only: true }];
+        let spec = SessionSpec { kind: SessionKind::Orchestrator, ..Default::default() };
+        let params = session_params("id", &spec, "/tmp", &tools, Some("be brief"));
+        assert_eq!(params["systemMessage"]["content"], "be brief");
+        assert_eq!(params["availableTools"], json!(["list_sessions"]));
+        assert_eq!(params["systemMessage"]["mode"], "replace");
+        assert_eq!(params["tools"][0]["skipPermission"], true);
+
+        let spec = SessionSpec { model: Some("auto".into()), ..Default::default() };
+        let params = session_params("id", &spec, "/tmp", &[], None);
+        assert!(params.get("availableTools").is_none() && params.get("tools").is_none());
+        assert_eq!(params["model"], "auto");
+        // A coding agent keeps its own prompt and learns what a spoken message is.
+        assert_eq!(params["systemMessage"], json!({"mode": "append", "content": shepherd_protocol::voice::RULE}));
+    }
+
+    #[test]
+    fn a_side_question_may_read_but_not_change() {
+        let tools = vec![ToolDef { name: "get_session".into(), description: String::new(), parameters: json!({}), read_only: true }];
+        assert!(aside_allows(&tools, &json!({"kind": "read", "path": "src/main.rs"})));
+        assert!(aside_allows(&tools, &json!({"kind": "custom-tool", "toolName": "get_session"})));
+        for refused in [
+            json!({"kind": "shell", "fullCommandText": "rm -rf /"}),
+            json!({"kind": "write", "fileName": "a"}),
+            json!({"kind": "url", "url": "https://example.com"}),
+            json!({"kind": "mcp", "toolName": "x"}),
+            json!({"kind": "custom-tool", "toolName": "start_session"}),
+            json!({}),
+        ] {
+            assert!(!aside_allows(&tools, &refused), "{refused}");
+        }
+    }
+
+    #[test]
+    fn an_event_log_is_imported_as_the_trace_it_would_have_made() {
+        // Lines as the Copilot CLI 1.0.117 writes them to events.jsonl.
+        let at = |s: u32| format!("2026-11-27T10:00:{s:02}.000Z");
+        let lines = vec![
+            json!({"type": "session.start", "timestamp": at(0), "data": {"context": {"cwd": "/work/app"}}}),
+            json!({"type": "user.message", "timestamp": at(1), "data": {"content": "add a test", "transformedContent": "<current_datetime>…</current_datetime> add a test"}}),
+            json!({"type": "assistant.turn_start", "timestamp": at(2), "data": {}}),
+            json!({"type": "assistant.message", "timestamp": at(3), "data": {"messageId": "m1", "content": "", "reasoningText": "Look first."}}),
+            json!({"type": "assistant.reasoning", "timestamp": at(3), "data": {"reasoningId": "r1", "content": "Look first."}}),
+            json!({"type": "tool.execution_start", "timestamp": at(4), "data": {"toolCallId": "t1", "toolName": "bash", "arguments": {"command": "ls"}}}),
+            json!({"type": "permission.requested", "timestamp": at(4), "data": {"requestId": "p1"}}),
+            json!({"type": "tool.execution_complete", "timestamp": at(5), "data": {"toolCallId": "t1", "success": true, "result": {"content": "a.rs"}}}),
+            json!({"type": "assistant.message", "timestamp": at(6), "data": {"messageId": "m2", "content": "Added.", "model": "gpt-6"}}),
+            json!({"type": "session.usage_record", "timestamp": at(6), "data": {"usage": {"model": "gpt-6", "inputTokens": 10, "outputTokens": 2}}}),
+            json!({"type": "assistant.message_delta", "ephemeral": true, "timestamp": at(6), "data": {"messageId": "m2", "deltaContent": "Ad"}}),
+            json!({"type": "assistant.turn_end", "timestamp": at(7), "data": {}}),
+            json!({"type": "session.error", "timestamp": at(8), "data": {"message": "rate limited", "errorType": "rate_limit"}}),
+        ];
+        let mut importer = Importer::default();
+        let mut out = Vec::new();
+        for line in &lines {
+            importer.entry(line, &mut out);
+        }
+        let kinds: Vec<&str> = out.iter().map(|e| e.kind).collect();
+        assert_eq!(kinds, [kind::USER, kind::REASONING, kind::TOOL_START, kind::TOOL_END, kind::ASSISTANT, kind::USAGE, kind::ERROR]);
+        assert_eq!((out[0].data["text"].clone(), out[0].data["source"].clone()), (json!("add a test"), json!("terminal")));
+        assert_eq!(out[5].data["input"], 10);
+        assert_eq!(out[6].ts, crate::external::parse_time(&at(8)).unwrap());
+        // Live, the durable usage receipt repeats `assistant.usage`.
+        assert!(map_event("session.usage_record", &lines[9]["data"], false).is_empty());
+    }
+
+    #[test]
+    fn a_workspace_file_says_where_a_conversation_runs() {
+        let dir = std::env::temp_dir().join(format!("shepherd-copilot-{}", shepherd_protocol::enc::random_b32(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("workspace.yaml"),
+            "id: 0b760a22-5b4f-40b0-809e-7ea15fef5edf\ncwd: /work/app\nclient_name: github/cli\nname: Add a test\ncreated_at: 2026-11-27T10:00:00.000Z\n",
+        )
+        .unwrap();
+        let events = dir.join("events.jsonl");
+        std::fs::write(&events, format!("{}\n", json!({"type": "user.message", "data": {"content": "add a test"}}))).unwrap();
+        let found = describe("0b760a22-5b4f-40b0-809e-7ea15fef5edf", &events).unwrap();
+        assert_eq!((found.cwd.as_str(), found.title.as_str()), ("/work/app", "Add a test"));
+        assert_eq!(found.created_at, crate::external::parse_time("2026-11-27T10:00:00Z").unwrap());
+        let space = workspace(&dir).unwrap();
+        assert!(!space.ours);
+        std::fs::write(dir.join("workspace.yaml"), "cwd: /work/app\nclient_name: coding-shepherd\n").unwrap();
+        assert!(workspace(&dir).unwrap().ours, "Shepherd's own conversations are not imported");
+        assert!(events_file("../../etc").is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn uuid_shape() {
+        let id = uuid_v4();
+        assert_eq!(id.len(), 36);
+        assert_eq!(&id[14..15], "4");
+    }
+}

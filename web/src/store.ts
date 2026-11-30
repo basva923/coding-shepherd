@@ -1,0 +1,626 @@
+// Client state: one small external store, kept in sync by a live stream.
+//
+// The server pushes session summaries, project and worker changes to everyone, and
+// trace events only for sessions this tab has asked to watch. The stream is
+// a server-sent event stream, so it shares the page's own connection. After
+// a reconnect (or when the server says we fell behind) the store reloads the
+// summaries and fetches whatever each watched trace missed, by sequence
+// number — so the view always converges without a page reload.
+//
+// The stream is an optimisation, never a requirement: every action applies
+// the server's answer right away, and while the stream is down the store
+// polls, so the app keeps working (just less lively).
+
+import { useSyncExternalStore } from 'react';
+import { ApiError, api, errorMessage, setUnauthorizedHandler } from './api';
+import { clearReview, pruneReviews } from './review';
+import type { Bootstrap, Defaults, Project, Session, TraceEvent, VoiceStatus, Worker } from './types';
+
+export interface Trace {
+  events: TraceEvent[];
+  /** True once the first event (seq 1) is loaded. */
+  complete: boolean;
+  loading: boolean;
+  /** Text still streaming in, keyed by message / reasoning / tool-call / side-question id. */
+  streaming: { assistant: Record<string, string>; reasoning: Record<string, string>; tool: Record<string, string>; aside: Record<string, string> };
+  /** What the agent says it is doing right now. */
+  intent: string;
+}
+
+export interface Notice {
+  id: number;
+  level: 'error' | 'warn' | 'info';
+  message: string;
+  /** A button on the notice, such as "Undo". */
+  action?: { label: string; run: () => void };
+}
+
+export interface State {
+  auth: 'loading' | 'setup' | 'signed-out' | 'signed-in';
+  serverOrigin: string;
+  user: { id: string; name: string } | null;
+  version: string;
+  publicUrl: string;
+  localWorker: string;
+  workers: Record<string, Worker>;
+  projects: Record<string, Project>;
+  sessions: Record<string, Session>;
+  traces: Record<string, Trace>;
+  voice: VoiceStatus;
+  /** The owner's default model and reasoning effort for new conversations. */
+  defaults: Defaults;
+  /** `live`: updates are pushed. `polling`: the stream is down, the store asks. */
+  connection: 'connecting' | 'live' | 'polling';
+  notices: Notice[];
+}
+
+const PAGE = 400;
+
+let state: State = {
+  auth: 'loading',
+  serverOrigin: '',
+  user: null,
+  version: '',
+  publicUrl: '',
+  localWorker: 'local',
+  workers: {},
+  projects: {},
+  sessions: {},
+  traces: {},
+  voice: { available: false, state: 'off' },
+  defaults: { shepherd_agent: '', session_agent: '', shepherd_model: '', shepherd_effort: '', session_model: '', session_effort: '' },
+  connection: 'connecting',
+  notices: [],
+};
+
+const listeners = new Set<() => void>();
+let scheduled = false;
+
+/** Replace the state; listeners run once per frame however many updates arrive. */
+function set(patch: Partial<State>) {
+  state = { ...state, ...patch };
+  if (!scheduled) {
+    scheduled = true;
+    queueMicrotask(() => {
+      scheduled = false;
+      listeners.forEach((listener) => listener());
+    });
+  }
+}
+
+function subscribe(listener: () => void) {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
+export function useStore<T>(selector: (state: State) => T): T {
+  return useSyncExternalStore(subscribe, () => selector(state));
+}
+
+export const getState = () => state;
+
+// ---- notices ---------------------------------------------------------------------
+
+let noticeId = 0;
+export function notify(level: Notice['level'], message: string, action?: Notice['action']) {
+  // The same message twice in a row is one message.
+  if (!action && state.notices.at(-1)?.message === message) return;
+  const notice = { id: ++noticeId, level, message, action };
+  set({ notices: [...state.notices.slice(-2), notice] });
+  setTimeout(() => dismiss(notice.id), level === 'error' ? 9000 : 5000);
+}
+export function dismiss(id: number) {
+  set({ notices: state.notices.filter((n) => n.id !== id) });
+}
+/** Run an action and surface its failure as a notice. */
+export async function attempt<T>(action: () => Promise<T>): Promise<T | undefined> {
+  try {
+    return await action();
+  } catch (error) {
+    notify('error', errorMessage(error));
+    return undefined;
+  }
+}
+
+// ---- sessions --------------------------------------------------------------------
+
+/** Apply a session the server just returned, without waiting for the stream. */
+export function upsertSession(session: Session) {
+  const known = state.sessions[session.id];
+  // Never let an older answer overwrite newer pushed state.
+  if (known && known.last_seq > session.last_seq) return;
+  set({ sessions: { ...state.sessions, [session.id]: session } });
+}
+
+function removeSession(id: string) {
+  const { [id]: _gone, ...sessions } = state.sessions;
+  const { [id]: _trace, ...traces } = state.traces;
+  set({ sessions, traces });
+  clearReview(id);
+}
+
+export async function createSession(body: object): Promise<Session> {
+  const session = await api.post<Session>('/api/sessions', body);
+  upsertSession(session);
+  return session;
+}
+
+export async function patchSession(id: string, body: object) {
+  upsertSession(await api.patch<Session>(`/api/sessions/${id}`, body));
+}
+
+/** Archive (or restore) sessions; busy ones are skipped by the server.
+ *  `done` archives every finished coding session. Offers to undo. */
+export async function archiveSessions(target: { ids: string[] } | { done: true }, archived = true) {
+  const { ids } = await api.post<{ ids: string[] }>('/api/sessions/archive', { ...target, archived });
+  const now = Date.now();
+  for (const id of ids) {
+    const session = state.sessions[id];
+    if (session) upsertSession({ ...session, archived_at: archived ? now : null });
+  }
+  if (!archived) return ids;
+  if (ids.length === 0) {
+    notify('info', 'Nothing to archive: busy sessions stay where they are.');
+  } else {
+    const what = ids.length === 1 ? `“${state.sessions[ids[0]!]?.title ?? 'Session'}” archived` : `${ids.length} sessions archived`;
+    notify('info', what, { label: 'Undo', run: () => void attempt(() => archiveSessions({ ids }, false)) });
+  }
+  return ids;
+}
+
+export async function deleteSession(id: string) {
+  await api.delete(`/api/sessions/${id}`);
+  removeSession(id);
+}
+
+// ---- projects --------------------------------------------------------------------
+
+function upsertProject(project: Project) {
+  set({ projects: { ...state.projects, [project.id]: project } });
+}
+
+function dropProject(id: string) {
+  const { [id]: _gone, ...projects } = state.projects;
+  set({ projects });
+}
+
+/** Make a folder on a worker a project (the one that is there, when it is one already). */
+export async function createProject(body: { worker_id: string; dir: string; name?: string }): Promise<Project> {
+  const project = await api.post<Project>('/api/projects', body);
+  upsertProject(project);
+  return project;
+}
+
+export async function renameProject(id: string, name: string) {
+  upsertProject(await api.patch<Project>(`/api/projects/${id}`, { name }));
+}
+
+export async function removeProject(id: string) {
+  await api.delete(`/api/projects/${id}`);
+  dropProject(id);
+}
+
+// ---- traces ----------------------------------------------------------------------
+
+const emptyTrace = (): Trace => ({ events: [], complete: false, loading: false, streaming: { assistant: {}, reasoning: {}, tool: {}, aside: {} }, intent: '' });
+
+function updateTrace(sessionId: string, change: (trace: Trace) => Trace) {
+  const current = state.traces[sessionId] ?? emptyTrace();
+  set({ traces: { ...state.traces, [sessionId]: change(current) } });
+}
+
+/**
+ * Merge events into a trace. Batches can arrive in any order (a live event
+ * may beat the page that fills the gap before it), so the result is always
+ * sorted and free of duplicates.
+ */
+export function mergeEvents(trace: Trace, incoming: TraceEvent[]): Trace {
+  if (incoming.length === 0) return trace;
+  const last = trace.events[trace.events.length - 1]?.seq ?? 0;
+  let events: TraceEvent[];
+  let added: TraceEvent[];
+  const appendOnly = incoming[0]!.seq > last && incoming.every((e, i) => i === 0 || e.seq > incoming[i - 1]!.seq);
+  if (appendOnly) {
+    // The common case: the next events in order.
+    added = incoming;
+    events = [...trace.events, ...incoming];
+  } else {
+    const known = new Set(trace.events.map((e) => e.seq));
+    added = incoming.filter((e) => !known.has(e.seq) && known.add(e.seq));
+    if (added.length === 0) return trace;
+    events = [...trace.events, ...added].sort((a, b) => a.seq - b.seq);
+  }
+  const streaming = {
+    assistant: { ...trace.streaming.assistant },
+    reasoning: { ...trace.streaming.reasoning },
+    tool: { ...trace.streaming.tool },
+    aside: { ...trace.streaming.aside },
+  };
+  let intent = trace.intent;
+  for (const event of added) {
+    if (event.seq <= last) continue; // history being filled in, not news
+    // The complete item replaces its streamed preview.
+    if (event.kind === 'assistant') delete streaming.assistant[event.data.id];
+    if (event.kind === 'reasoning') delete streaming.reasoning[event.data.id];
+    if (event.kind === 'tool_end') delete streaming.tool[event.data.id];
+    if (event.kind === 'aside_done') delete streaming.aside[event.data.id];
+    // A side question is answered next to the turn, so the end of a turn leaves it alone.
+    if (event.kind === 'state' && event.data.state !== 'running' && event.data.state !== 'waiting') {
+      streaming.assistant = {};
+      streaming.reasoning = {};
+      streaming.tool = {};
+      intent = '';
+    }
+  }
+  return { ...trace, events, streaming, intent, complete: trace.complete || events[0]?.seq === 1 };
+}
+
+function applyLive(trace: Trace, kind: string, data: Record<string, any>): Trace {
+  const append = (bucket: 'assistant' | 'reasoning' | 'tool' | 'aside') => {
+    const current = trace.streaming[bucket][data.id] ?? '';
+    // Cap runaway tool output in memory; the full output arrives with tool_end.
+    const next = (current + (data.text ?? '')).slice(-20000);
+    return { ...trace, streaming: { ...trace.streaming, [bucket]: { ...trace.streaming[bucket], [data.id]: next } } };
+  };
+  switch (kind) {
+    case 'assistant_delta':
+      return append('assistant');
+    case 'reasoning_delta':
+      return append('reasoning');
+    case 'tool_delta':
+      return append('tool');
+    case 'aside_delta':
+      return append('aside');
+    case 'intent':
+      return { ...trace, intent: data.text ?? '' };
+    default:
+      return trace;
+  }
+}
+
+/** The sequence number after which a trace misses events, or `null` when it
+ *  is whole: a batch that was pushed before this tab watched the session, or
+ *  that never arrived. (Older pages that were not asked for yet are no gap.) */
+export function gapAfter(trace: Trace): number | null {
+  const events = trace.events;
+  if (events.length === 0) return null;
+  // Loaded from the start, and yet the first event is not the first.
+  if (trace.complete && events[0]!.seq > 1) return 0;
+  for (let i = 1; i < events.length; i++) if (events[i]!.seq > events[i - 1]!.seq + 1) return events[i - 1]!.seq;
+  return null;
+}
+
+/** Fetch the events after `seq`: what a trace turned out to miss. */
+async function loadAfter(sessionId: string, seq: number) {
+  try {
+    const page = await api.get<{ events: TraceEvent[]; session: Session }>(`/api/sessions/${sessionId}/events?after=${seq}&limit=2000`);
+    updateTrace(sessionId, (t) => mergeEvents(t, page.events));
+    if (page.session) upsertSession(page.session);
+  } catch {
+    /* the next push, poll or reconnect finds it missing again */
+  }
+}
+
+async function loadLatest(sessionId: string, quiet = false) {
+  if (!quiet) updateTrace(sessionId, (t) => ({ ...t, loading: true }));
+  try {
+    const last = state.traces[sessionId]?.events.at(-1)?.seq;
+    // Catch up from where we are, or start with the newest page.
+    const query = last ? `after=${last}&limit=2000` : `limit=${PAGE}`;
+    const page = await api.get<{ events: TraceEvent[]; session: Session }>(`/api/sessions/${sessionId}/events?${query}`);
+    updateTrace(sessionId, (t) => ({ ...mergeEvents(t, page.events), loading: false, complete: t.complete || (!last && (page.events.length === 0 || page.events[0]?.seq === 1)) }));
+    // An answer computed before the latest push must not undo it.
+    if (page.session) upsertSession(page.session);
+    // Events pushed while this was on its way may have left a hole behind them.
+    const gap = gapAfter(state.traces[sessionId] ?? emptyTrace());
+    if (gap !== null) void loadAfter(sessionId, gap);
+  } catch (error) {
+    updateTrace(sessionId, (t) => ({ ...t, loading: false }));
+    // A session deleted elsewhere is not an error worth a message.
+    if (error instanceof ApiError && error.status === 404) removeSession(sessionId);
+    else if (!quiet) notify('error', errorMessage(error));
+  }
+}
+
+/** Load the page of events before the oldest one we have. */
+export async function loadOlder(sessionId: string) {
+  const trace = state.traces[sessionId];
+  if (!trace || trace.loading || trace.complete || trace.events.length === 0) return;
+  updateTrace(sessionId, (t) => ({ ...t, loading: true }));
+  try {
+    const page = await api.get<{ events: TraceEvent[] }>(`/api/sessions/${sessionId}/events?before=${trace.events[0]!.seq}&limit=${PAGE}`);
+    updateTrace(sessionId, (t) => ({ ...mergeEvents(t, page.events), loading: false, complete: page.events.length === 0 || page.events[0]?.seq === 1 }));
+  } catch (error) {
+    updateTrace(sessionId, (t) => ({ ...t, loading: false }));
+    notify('error', errorMessage(error));
+  }
+}
+
+// ---- desktop notifications ---------------------------------------------------------
+
+export const notificationsEnabled = () => 'Notification' in window && Notification.permission === 'granted' && localStorage.getItem('shepherd.notify') === '1';
+
+/** Ask for permission (must be called from a click) and remember the choice. */
+export async function setNotifications(enabled: boolean): Promise<boolean> {
+  if (!enabled || !('Notification' in window)) {
+    localStorage.removeItem('shepherd.notify');
+    return false;
+  }
+  const permission = Notification.permission === 'granted' ? 'granted' : await Notification.requestPermission();
+  if (permission !== 'granted') return false;
+  localStorage.setItem('shepherd.notify', '1');
+  return true;
+}
+
+/** Tell the user, when they are looking elsewhere, that a session settled. */
+function announce(before: Session | undefined, after: Session) {
+  if (!before || before.state === after.state || !document.hidden || !notificationsEnabled()) return;
+  const text: Partial<Record<Session['state'], string>> = {
+    waiting: after.state_reason === 'question' ? 'has a question for you' : 'needs your approval',
+    error: 'stopped with an error',
+    idle: 'finished',
+  };
+  const what = text[after.state];
+  // "Finished" is only news if it was working before.
+  if (!what || (after.state === 'idle' && before.state !== 'running')) return;
+  const notification = new Notification(after.title, { body: `${what[0]!.toUpperCase()}${what.slice(1)}. ${after.preview}`.trim(), tag: after.id, icon: '/favicon.svg' });
+  notification.onclick = () => {
+    window.focus();
+    location.hash = `/s/${after.id}`;
+    notification.close();
+  };
+}
+
+// ---- live stream -----------------------------------------------------------------
+
+/** The server sends something (at least a ping) every 15 s. */
+const SILENCE_LIMIT = 40_000;
+const POLL_EVERY = 4_000;
+
+let source: EventSource | null = null;
+/** Id of the open stream, needed to tell the server what to watch. */
+let streamId = '';
+let lastHeard = 0;
+let reconnectDelay = 500;
+let reconnectTimer: number | undefined;
+let pollTimer: number | undefined;
+/** Session id → number of components watching it. */
+const watched = new Map<string, number>();
+
+function sendWatch(sessionId: string, on: boolean) {
+  if (!streamId) return; // sent for every watched session once the stream is up
+  api.post(`/api/live/${streamId}/watch`, { session_id: sessionId, on }).catch((error) => {
+    // The server no longer knows this stream: start a new one.
+    if (error instanceof ApiError && error.status === 404) reconnect();
+  });
+}
+
+/** Watch a session's trace for as long as the returned function is not called. */
+export function watch(sessionId: string): () => void {
+  const count = watched.get(sessionId) ?? 0;
+  watched.set(sessionId, count + 1);
+  if (count === 0) {
+    sendWatch(sessionId, true);
+    void loadLatest(sessionId);
+  }
+  return () => {
+    const remaining = (watched.get(sessionId) ?? 1) - 1;
+    if (remaining > 0) {
+      watched.set(sessionId, remaining);
+      return;
+    }
+    watched.delete(sessionId);
+    sendWatch(sessionId, false);
+  };
+}
+
+function onMessage(raw: string) {
+  let message: any;
+  try {
+    message = JSON.parse(raw);
+  } catch {
+    return;
+  }
+  switch (message.t) {
+    case 'hello':
+      streamId = message.stream;
+      reconnectDelay = 500;
+      stopPolling();
+      set({ connection: 'live' });
+      for (const id of watched.keys()) sendWatch(id, true);
+      // Anything that happened while we were away.
+      void resync();
+      break;
+    case 'session': {
+      announce(state.sessions[message.session.id], message.session);
+      set({ sessions: { ...state.sessions, [message.session.id]: message.session } });
+      // A summary follows the events it sums up. One that is ahead of a
+      // trace on screen means those events were not pushed here: fetch them.
+      const trace = watched.has(message.session.id) ? state.traces[message.session.id] : undefined;
+      const last = trace?.events.at(-1)?.seq ?? 0;
+      if (trace && !trace.loading && message.session.last_seq > last && (last > 0 || trace.complete)) void loadAfter(message.session.id, last);
+      break;
+    }
+    case 'session_removed':
+      removeSession(message.id);
+      break;
+    case 'events': {
+      const trace = state.traces[message.session_id];
+      const last = trace?.events.at(-1)?.seq ?? 0;
+      updateTrace(message.session_id, (t) => mergeEvents(t, message.events));
+      // A gap means we missed a batch: fetch what lies between. (While the
+      // first page is still loading, its arrival checks for holes.)
+      if (trace && message.events[0]?.seq > last + 1 && (last > 0 || trace.complete)) void loadAfter(message.session_id, last);
+      break;
+    }
+    case 'live':
+      updateTrace(message.session_id, (t) => applyLive(t, message.kind, message.data));
+      break;
+    case 'worker':
+      set({ workers: { ...state.workers, [message.worker.id]: message.worker } });
+      break;
+    case 'project':
+      upsertProject(message.project);
+      break;
+    case 'project_removed':
+      dropProject(message.id);
+      break;
+    case 'worker_removed': {
+      const { [message.id as string]: _gone, ...workers } = state.workers;
+      set({ workers });
+      break;
+    }
+    case 'notice':
+      if (message.level === 'voice') void refreshVoice();
+      else notify(message.level === 'info' || message.level === 'warn' ? message.level : 'error', message.message);
+      break;
+    case 'resync':
+      void resync();
+      break;
+  }
+}
+
+function closeStream() {
+  source?.close();
+  source = null;
+  streamId = '';
+}
+
+function connect() {
+  if (source || state.auth !== 'signed-in') return;
+  clearTimeout(reconnectTimer);
+  const stream = new EventSource('/api/live');
+  source = stream;
+  lastHeard = Date.now();
+  stream.onmessage = (event) => {
+    lastHeard = Date.now();
+    onMessage(event.data);
+  };
+  stream.onerror = () => {
+    if (source !== stream) return;
+    // Reconnecting is ours to pace, not the browser's.
+    closeStream();
+    lost();
+  };
+}
+
+/** The stream went away: keep the app working by polling, and try again. */
+function lost() {
+  if (state.auth !== 'signed-in') return;
+  set({ connection: 'polling' });
+  startPolling();
+  clearTimeout(reconnectTimer);
+  reconnectTimer = window.setTimeout(connect, reconnectDelay);
+  reconnectDelay = Math.min(reconnectDelay * 2, 10_000);
+}
+
+function reconnect() {
+  closeStream();
+  reconnectDelay = 500;
+  connect();
+}
+
+function startPolling() {
+  if (pollTimer !== undefined) return;
+  pollTimer = window.setInterval(() => {
+    if (document.visibilityState === 'visible') void resync(true);
+  }, POLL_EVERY);
+}
+
+function stopPolling() {
+  clearInterval(pollTimer);
+  pollTimer = undefined;
+}
+
+// A stream can die without an error (a sleeping laptop, a silent proxy).
+setInterval(() => {
+  if (source && Date.now() - lastHeard > SILENCE_LIMIT) {
+    closeStream();
+    lost();
+  }
+}, 10_000);
+
+async function resync(quiet = false) {
+  try {
+    const boot = await api.get<Bootstrap>('/api/bootstrap');
+    applyBootstrap(boot);
+    await Promise.all([...watched.keys()].map((id) => loadLatest(id, quiet)));
+  } catch {
+    /* the next poll or reconnect retries */
+  }
+}
+
+function applyBootstrap(boot: Bootstrap) {
+  set({
+    auth: 'signed-in',
+    user: boot.user,
+    version: boot.version,
+    publicUrl: boot.public_url,
+    localWorker: boot.local_worker,
+    workers: Object.fromEntries(boot.workers.map((w) => [w.id, w])),
+    projects: Object.fromEntries((boot.projects ?? []).map((p) => [p.id, p])),
+    sessions: Object.fromEntries(boot.sessions.map((s) => [s.id, s])),
+    voice: boot.voice,
+    defaults: boot.defaults ?? state.defaults,
+  });
+  // The list is complete, so a review of anything else has lost its session.
+  pruneReviews((id) => id in state.sessions);
+}
+
+/** Apply defaults the server just stored, without waiting for the next reload. */
+export function setDefaults(defaults: Defaults) {
+  set({ defaults: { shepherd_agent: defaults.shepherd_agent, session_agent: defaults.session_agent, shepherd_model: defaults.shepherd_model, shepherd_effort: defaults.shepherd_effort, session_model: defaults.session_model, session_effort: defaults.session_effort } });
+}
+
+export async function refreshVoice() {
+  try {
+    set({ voice: await api.get<VoiceStatus>('/api/voice/status') });
+  } catch {
+    /* not critical */
+  }
+}
+
+// ---- sign-in lifecycle -------------------------------------------------------------
+
+/** Find out who we are and, if signed in, load everything and go live. */
+export async function start() {
+  try {
+    const auth = await api.get<{ setup_needed: boolean; authenticated: boolean; origin: string }>('/api/auth/state');
+    set({ serverOrigin: auth.origin });
+    if (!auth.authenticated) {
+      set({ auth: auth.setup_needed ? 'setup' : 'signed-out' });
+      return;
+    }
+    applyBootstrap(await api.get<Bootstrap>('/api/bootstrap'));
+    connect();
+  } catch (error) {
+    notify('error', errorMessage(error));
+    window.setTimeout(start, 3000);
+  }
+}
+
+export async function signOut() {
+  await api.post('/api/auth/logout').catch(() => {});
+  closeStream();
+  stopPolling();
+  set({ auth: 'signed-out', sessions: {}, traces: {}, workers: {}, projects: {}, user: null });
+}
+
+setUnauthorizedHandler(() => {
+  if (state.auth === 'signed-in') {
+    closeStream();
+    stopPolling();
+    clearTimeout(reconnectTimer);
+    set({ auth: 'signed-out' });
+  }
+});
+
+// Back from the background or from offline: reconnect promptly.
+const wake = () => {
+  if (document.visibilityState === 'visible' && state.auth === 'signed-in' && !source) {
+    reconnectDelay = 500;
+    connect();
+  }
+};
+document.addEventListener('visibilitychange', wake);
+window.addEventListener('online', wake);

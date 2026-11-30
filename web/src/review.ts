@@ -1,0 +1,164 @@
+// A code review in the making: comments on lines of a session's files,
+// collected while reading the diff or the files, and sent to the agent as
+// one message.
+//
+// The comments are kept per session in this browser until the review is
+// sent: a review can take a while, be written across the Changes and Files
+// views — in more than one tab — and must not be lost with the tab. What
+// belongs to a session that no longer exists is thrown away.
+
+import { useSyncExternalStore } from 'react';
+
+export interface ReviewComment {
+  id: string;
+  path: string;
+  /** 1-based; with `endLine` a range. */
+  line: number;
+  endLine?: number;
+  /** `old` for a line the change removed, which only exists before it. */
+  side: 'new' | 'old';
+  /** The text of the line(s) commented on. */
+  quote: string;
+  text: string;
+}
+
+const PREFIX = 'shepherd.review.';
+const key = (sessionId: string) => PREFIX + sessionId;
+const cache = new Map<string, ReviewComment[]>();
+const listeners = new Set<() => void>();
+const EMPTY: ReviewComment[] = [];
+const changed = () => listeners.forEach((listener) => listener());
+
+/** What was stored, trusted no further than its shape. */
+function parse(stored: string | null): ReviewComment[] {
+  try {
+    const list: unknown = JSON.parse(stored ?? '[]');
+    if (!Array.isArray(list)) return [];
+    return list.filter(
+      (c): c is ReviewComment =>
+        !!c && typeof c.id === 'string' && typeof c.path === 'string' && Number.isInteger(c.line) && (c.side === 'new' || c.side === 'old') && typeof c.quote === 'string' && typeof c.text === 'string',
+    );
+  } catch {
+    return [];
+  }
+}
+
+function read(sessionId: string): ReviewComment[] {
+  let list = cache.get(sessionId);
+  if (!list) {
+    try {
+      list = parse(localStorage.getItem(key(sessionId)));
+    } catch {
+      list = [];
+    }
+    cache.set(sessionId, list.length ? list : EMPTY);
+  }
+  return cache.get(sessionId)!;
+}
+
+function write(sessionId: string, list: ReviewComment[]) {
+  cache.set(sessionId, list.length ? list : EMPTY);
+  try {
+    if (list.length) localStorage.setItem(key(sessionId), JSON.stringify(list));
+    else localStorage.removeItem(key(sessionId));
+  } catch {
+    /* storage full or unavailable: the review still lives in memory */
+  }
+  changed();
+}
+
+// Another tab of this browser changed a review: show what it wrote.
+window.addEventListener('storage', (event) => {
+  if (event.key !== null && !event.key.startsWith(PREFIX)) return;
+  if (event.key === null) cache.clear();
+  else cache.delete(event.key.slice(PREFIX.length));
+  changed();
+});
+
+/** Drop the reviews of sessions that are gone; `exists` knows every session there is. */
+export function pruneReviews(exists: (sessionId: string) => boolean) {
+  try {
+    const stale: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const name = localStorage.key(i);
+      if (name?.startsWith(PREFIX) && !exists(name.slice(PREFIX.length))) stale.push(name);
+    }
+    for (const name of stale) {
+      localStorage.removeItem(name);
+      cache.delete(name.slice(PREFIX.length));
+    }
+    if (stale.length) changed();
+  } catch {
+    /* storage unavailable */
+  }
+}
+
+export function useReview(sessionId: string): ReviewComment[] {
+  return useSyncExternalStore(
+    (listener) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    () => read(sessionId),
+  );
+}
+
+/** Add a comment, or change the one with the same id. An empty text removes it. */
+export function saveComment(sessionId: string, comment: Omit<ReviewComment, 'id'> & { id?: string }) {
+  const list = read(sessionId);
+  const text = comment.text.trim();
+  const id = comment.id ?? `c${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+  const without = list.filter((c) => c.id !== id);
+  if (!text) return write(sessionId, without);
+  const next = [...without, { ...comment, id, text }];
+  // In reading order: by file, then by line.
+  next.sort((a, b) => a.path.localeCompare(b.path) || a.line - b.line || a.id.localeCompare(b.id));
+  write(sessionId, next);
+}
+
+export function removeComment(sessionId: string, id: string) {
+  write(
+    sessionId,
+    read(sessionId).filter((c) => c.id !== id),
+  );
+}
+
+export function clearReview(sessionId: string) {
+  write(sessionId, []);
+}
+
+/** `src/app.py:12`, `src/app.py:12-18`. */
+export function reference(comment: Pick<ReviewComment, 'path' | 'line' | 'endLine'>): string {
+  return `${comment.path}:${comment.line}${comment.endLine && comment.endLine !== comment.line ? `-${comment.endLine}` : ''}`;
+}
+
+const OLD_NOTE = ' (before the change)';
+/** The first line of every review message; the trace recognises reviews by it. */
+export const REVIEW_HEADING = 'Code review';
+
+/**
+ * The review as one message for the agent: every comment with the file and
+ * line it is about and the line itself, so it can be found without guessing.
+ */
+export function reviewMessage(comments: ReviewComment[], summary: string): string {
+  const parts = [`${REVIEW_HEADING} — ${comments.length} comment${comments.length === 1 ? '' : 's'}`];
+  if (summary.trim()) parts.push(summary.trim());
+  for (const comment of comments) {
+    // The line itself, so the place can be found even after the file moved on.
+    const quote = comment.quote
+      .split('\n')
+      .slice(0, 6)
+      .filter((line) => line.trim())
+      .map((line) => `> ${line}`);
+    parts.push([`${reference(comment)}${comment.side === 'old' ? OLD_NOTE : ''}`, ...quote, comment.text].join('\n'));
+  }
+  return parts.join('\n\n');
+}
+
+/** A line of a review message that names a file and line, if it is one. */
+export function parseReference(line: string): { path: string; line: number; old: boolean } | null {
+  const old = line.endsWith(OLD_NOTE);
+  const found = /^(.+?):(\d+)(?:-\d+)?$/.exec(old ? line.slice(0, -OLD_NOTE.length) : line);
+  if (!found || /\s$/.test(found[1]!)) return null;
+  return { path: found[1]!, line: Number(found[2]), old };
+}

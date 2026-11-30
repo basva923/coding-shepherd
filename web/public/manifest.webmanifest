@@ -1,0 +1,10 @@
+{
+  "name": "Coding Shepherd",
+  "short_name": "Shepherd",
+  "description": "Orchestrate, follow and steer AI coding sessions on your own machines",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#101216",
+  "theme_color": "#101216",
+  "icons": [{ "src": "/favicon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }]
+}

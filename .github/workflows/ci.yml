@@ -1,0 +1,295 @@
+name: CI
+
+# Every push and pull request runs the full test suite and builds the static
+# release binaries. A pushed tag `v*` additionally publishes those binaries as
+# a GitHub release, but only once every job has passed.
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  CARGO_TERM_COLOR: always
+  NODE_VERSION: "22"
+
+jobs:
+  lint:
+    name: Format, lint, typecheck
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: rustfmt
+        run: cargo fmt --all --check
+      - name: clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: TypeScript
+        run: |
+          (cd web && npm ci --no-audit --no-fund && npm run typecheck)
+          (cd e2e && npm ci --no-audit --no-fund && npm run typecheck)
+      - name: shellcheck
+        run: shellcheck -s sh install.sh scripts/*.sh
+
+  test:
+    name: Unit and end-to-end tests
+    runs-on: ubuntu-24.04
+    env:
+      VOICE_MODELS: ${{ github.workspace }}/.voice-models
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Web UI
+        working-directory: web
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+      - name: Unit and integration tests
+        run: cargo test --workspace --locked
+      - name: Build
+        run: cargo build --workspace --locked
+      - name: Browser for the end-to-end tests
+        working-directory: e2e
+        run: |
+          npm ci --no-audit --no-fund
+          npx playwright install --with-deps chromium
+      # The voice job downloads and caches the speech models; with them the
+      # browser tests also cover dictation and read-aloud.
+      - name: Speech models (from the cache, if present)
+        uses: actions/cache/restore@v6
+        with:
+          path: .voice-models
+          key: voice-models-${{ hashFiles('crates/voice/src/download.rs') }}
+      - name: End-to-end tests (API and browser, mock agent)
+        run: |
+          if [ -d "$VOICE_MODELS/parakeet-tdt-ctc-110m" ]; then export SHEPHERD_VOICE_MODELS="$VOICE_MODELS"; fi
+          scripts/e2e.sh target/debug
+
+  voice:
+    name: Voice model tests
+    runs-on: ubuntu-24.04
+    env:
+      SHEPHERD_VOICE_MODELS: ${{ github.workspace }}/.voice-models
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Cache speech models
+        uses: actions/cache@v6
+        with:
+          path: .voice-models
+          key: voice-models-${{ hashFiles('crates/voice/src/download.rs') }}
+      - name: Speech-to-text and text-to-speech against the real models
+        run: cargo test -p shepherd-voice --locked -- --nocapture
+
+  build:
+    name: Static build (${{ matrix.arch }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.arch }}-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: static-${{ matrix.arch }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Cross toolchain
+        if: matrix.arch == 'aarch64'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q gcc-aarch64-linux-gnu g++-aarch64-linux-gnu qemu-user-static
+      - name: Build
+        run: scripts/build.sh --target ${{ matrix.arch }}-unknown-linux-gnu
+      - name: Binaries are static and start
+        run: |
+          run=""
+          [ "${{ matrix.arch }}" = aarch64 ] && run=qemu-aarch64-static
+          for bin in dist/shepherd dist/shepherd-worker; do
+            file "$bin"
+            file "$bin" | grep -Eq 'statically linked|static-pie linked'
+            $run "$bin" version
+          done
+      - name: Package
+        run: scripts/package.sh ${{ matrix.arch }}
+      # Handed to the next jobs as an artifact that expires after a day. (Not
+      # through the Actions cache: pull-request runs may only read it.)
+      - name: Hand over the release files
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ matrix.arch }}
+          path: release/
+          retention-days: 1
+          if-no-files-found: error
+
+  install:
+    name: Release binaries and install script
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Release files (x86_64)
+        uses: actions/download-artifact@v8
+        with:
+          name: release-x86_64
+          path: release/
+      - name: Release files (aarch64)
+        uses: actions/download-artifact@v8
+        with:
+          name: release-aarch64
+          path: release/
+      - name: Installer, release description and checksums
+        run: scripts/package.sh --finish
+      - name: API smoke test on the release binaries
+        run: |
+          tar -xzf release/coding-shepherd-linux-x86_64.tar.gz -C "$RUNNER_TEMP"
+          scripts/e2e.sh --api-only "$RUNNER_TEMP/coding-shepherd-linux-x86_64"
+      - name: Binaries-only install and uninstall
+        run: |
+          sh install.sh --from release --no-service --prefix "$RUNNER_TEMP/plain"
+          "$RUNNER_TEMP/plain/bin/shepherd" version
+          "$RUNNER_TEMP/plain/bin/shepherd-worker" version
+          test -x "$RUNNER_TEMP/plain/lib/coding-shepherd/shepherd-worker-linux-aarch64"
+          # `shepherd update` reinstalls the same way it was installed.
+          "$RUNNER_TEMP/plain/bin/shepherd" update --from release
+          test ! -e ~/.config/systemd/user/coding-shepherd.service
+          sh install.sh --from release --no-service --prefix "$RUNNER_TEMP/plain" --uninstall
+          test ! -e "$RUNNER_TEMP/plain/bin/shepherd"
+      - name: Personal install (systemd user service, the default)
+        run: |
+          # The runner account has no login session: start its user manager.
+          sudo loginctl enable-linger "$USER"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          for _ in $(seq 1 50); do systemctl --user show-environment >/dev/null 2>&1 && break; sleep 0.2; done
+          sh install.sh --from release | tee install.log
+          grep -Eq '[A-Z0-9]{4}(-[A-Z0-9]{4}){3}' install.log
+          systemctl --user is-active --quiet coding-shepherd
+          curl -fsS http://127.0.0.1:7700/api/auth/state | grep -q '"setup_needed":true'
+          curl -fsS http://127.0.0.1:7700/dl/worker/linux-aarch64 -o /dev/null
+          # The CLI reads the settings the installer wrote.
+          ~/.local/bin/shepherd enroll | grep -q 'curl -fsSL http://localhost:7700/join.sh | sh -s -- --code '
+          ~/.local/bin/shepherd token | grep -Eq '[A-Z0-9]{4}(-[A-Z0-9]{4}){3}'
+          # Upgrading keeps the settings (also ones added by hand) and the data.
+          echo 'SHEPHERD_UPDATE_URL=off' >> ~/.config/coding-shepherd/shepherd.env
+          sh install.sh --from release --listen 127.0.0.1:7711 > /dev/null
+          grep -q '^SHEPHERD_LISTEN=127.0.0.1:7711' ~/.config/coding-shepherd/shepherd.env
+          grep -q '^SHEPHERD_UPDATE_URL=off' ~/.config/coding-shepherd/shepherd.env
+          test "$(stat -c %a ~/.config/coding-shepherd/shepherd.env)" = 600
+          curl -fsS http://127.0.0.1:7711/api/auth/state > /dev/null
+          # `shepherd update` goes through the installer and keeps all of that.
+          ~/.local/bin/shepherd update --from release > /dev/null
+          grep -q '^SHEPHERD_LISTEN=127.0.0.1:7711' ~/.config/coding-shepherd/shepherd.env
+          curl -fsS --retry 5 --retry-connrefused http://127.0.0.1:7711/api/auth/state > /dev/null
+          sh install.sh --uninstall
+          ! systemctl --user is-active --quiet coding-shepherd
+          test -d ~/.local/share/coding-shepherd
+      - name: Taking over a Code Orchestrator install
+        run: |
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          rm -rf ~/.config/coding-shepherd ~/.local/share/coding-shepherd
+          # What the installer of the former name left behind.
+          mkdir -p ~/.config/code-orchestrator ~/.local/share/code-orchestrator ~/.config/systemd/user
+          printf 'ORCH_LISTEN=127.0.0.1:7722\nORCH_PUBLIC_URL=\nORCH_DATA_DIR=%s/.local/share/code-orchestrator\n' "$HOME" > ~/.config/code-orchestrator/orch.env
+          : > ~/.local/share/code-orchestrator/orchestrator.db
+          printf '[Service]\nExecStart=/bin/true\n' > ~/.config/systemd/user/code-orchestrator.service
+          sh install.sh --from release > /dev/null
+          test ! -e ~/.config/systemd/user/code-orchestrator.service
+          test ! -e ~/.config/code-orchestrator
+          test ! -e ~/.local/share/code-orchestrator
+          grep -q '^SHEPHERD_LISTEN=127.0.0.1:7722' ~/.config/coding-shepherd/shepherd.env
+          grep -q "^SHEPHERD_DATA_DIR=$HOME/.local/share/coding-shepherd\$" ~/.config/coding-shepherd/shepherd.env
+          test -f ~/.local/share/coding-shepherd/shepherd.db
+          test ! -e ~/.local/share/coding-shepherd/orchestrator.db
+          curl -fsS --retry 5 --retry-connrefused http://127.0.0.1:7722/api/auth/state > /dev/null
+          sh install.sh --uninstall
+      - name: System-wide install (--system)
+        run: |
+          sudo sh install.sh --from release --system | tee install.log
+          grep -Eq '[A-Z0-9]{4}(-[A-Z0-9]{4}){3}' install.log
+          curl -fsS http://127.0.0.1:7700/api/auth/state
+          sudo -u shepherd /usr/local/bin/shepherd enroll --data-dir /var/lib/coding-shepherd | grep -q 'curl -fsSL http://localhost:7700/join.sh | sh -s -- --code '
+          sudo -u shepherd /usr/local/bin/shepherd join-key --data-dir /var/lib/coding-shepherd | grep -q 'shk_'
+          sudo sh install.sh --system --uninstall
+          ! systemctl is-active --quiet coding-shepherd
+
+  release:
+    name: Publish release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [lint, test, voice, build, install]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Release files (x86_64)
+        uses: actions/download-artifact@v8
+        with:
+          name: release-x86_64
+          path: release/
+      - name: Release files (aarch64)
+        uses: actions/download-artifact@v8
+        with:
+          name: release-aarch64
+          path: release/
+      - name: Tag matches the crate version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          test "v$version" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME does not match version $version in Cargo.toml"; exit 1; }
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Assets
+        run: scripts/package.sh --finish
+      - name: Release notes
+        run: |
+          node scripts/release-notes.mjs "${GITHUB_REF_NAME#v}" > notes.md
+          {
+            echo
+            echo "## Install"
+            echo
+            echo '```sh'
+            echo "curl -fsSL https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/install.sh | sh -s -- --version $GITHUB_REF_NAME"
+            echo '```'
+            echo
+            echo 'All binaries are statically linked and run on any Linux distribution (x86_64 or aarch64).'
+            echo 'Verify downloads with `sha256sum -c SHA256SUMS`.'
+          } >> notes.md
+          cat notes.md
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" release/* --title "Coding Shepherd $GITHUB_REF_NAME" --notes-file notes.md --verify-tag

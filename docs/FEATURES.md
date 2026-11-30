@@ -1,0 +1,271 @@
+# Features
+
+What Coding Shepherd does today. Keep this list current: a change that adds,
+removes or alters a feature updates it in the same commit, and every feature
+here has an end-to-end test (named in brackets; `smoke` is
+`scripts/smoke.mjs`, the others are files in `e2e/tests/`).
+
+## Shepherd, the orchestrator
+
+- One conversation with an agent that manages your coding sessions; opened
+  with one click, created on first use [shepherd].
+- Tools: list projects, list workers and their models, find folders and add
+  one as a project, start a session in a project (optionally in its own git
+  worktree, with a chosen agent, model and reasoning effort), message or
+  steer a session, read how it ended or its
+  transcript, wait for it, stop it, read its diff, search all transcripts,
+  follow a session it did not start, archive sessions you are done with
+  [shepherd, smoke, archive].
+- Runs on GitHub Copilot or Claude Code, chosen in Settings [claude].
+- It passes on what you asked for — what and why, not how — and adds
+  nothing of its own to a session's instructions [shepherd].
+- Told automatically when a session it owns finishes, asks something, needs
+  an approval or fails, with how the turn ended; reports back
+  [shepherd, smoke].
+- Built to run for days across many projects: tools answer briefly and give
+  detail on request, and a conversation is compacted when its context grows
+  past a limit you set [smoke, settings].
+- **Skills**: instructions for particular kinds of work that Shepherd reads
+  only when a request calls for them. Each is described in one simple
+  sentence: what it is about and when to use it. A few ship with the app; each can be
+  read, changed, switched off and put back, and you can write your own
+  [skills, smoke].
+- Standing instructions that always apply; changes reach conversations that
+  are already open [settings, smoke].
+- It can decide a session's tool requests only when you allow that; by
+  default it passes them on to you [smoke].
+- While it answers a session update and you have not spoken since, it only
+  acts on the session the update is about: starting a session or adding a
+  project waits for you [unit tests in `orchestrator.rs`].
+- The sessions it manages are listed next to the conversation; each session
+  links back to it [shepherd].
+- Several conversations can exist side by side [shepherd].
+
+## Coding sessions
+
+- Agents: **GitHub Copilot CLI** and **Claude Code**, wherever a worker has
+  them installed and signed in; the default for new sessions is chosen in
+  Settings [claude, session]. With Claude Code: approvals, questions, side
+  questions, its slash commands, queued and steered messages, model and
+  reasoning changes, cost in dollars [claude].
+- Start one by saying what to do and in which project; the project used
+  last, or the one the lists show, is offered, and a new project can be
+  added from the dialog. The model and its reasoning effort are shown, set
+  to your defaults; agent, own git worktree, approvals and name are optional
+  [session, projects, settings].
+- Live trace: messages, reasoning, tool calls with output, approvals,
+  questions, errors, notes; long runs of tool calls fold; a full-trace mode
+  shows every stored event [session].
+- Reply, queue a message for after the turn, steer the running turn, stop
+  it [session, smoke].
+- Approve or deny tool requests; answer the agent's questions by button,
+  number key or text — options may be whole sentences [session, smoke].
+- **Side questions** (`/ask`): answered from a copy of the conversation, so
+  neither question nor answer becomes part of what the agent remembers;
+  possible while the agent works [session, smoke].
+- Change model, reasoning effort and permission mode at any time; rename;
+  archive and restore; delete [session, smoke].
+- **Archive what is done** in one step: from a session's row in the
+  navigation or its tile on the board, with `e` (then on to the next
+  session), or every finished session at once ("Archive all" in the
+  navigation, "Archive done" on the board); busy sessions are left alone and
+  the notice offers **Undo**. Or ask Shepherd [archive].
+- Usage per session: context window, tokens, model calls, cost (premium
+  requests, credits or dollars, as the agent reports) [session, claude].
+- Full-text search across all transcripts [layout, smoke].
+- Traces survive disconnects and restarts of worker or server without gaps
+  or duplicates [smoke].
+- **Use the agent's own CLI next to Shepherd.** A conversation continued in
+  a terminal (`claude --resume`, `copilot --resume`) shows up in its session
+  within seconds, marked "in the terminal", and the next message from
+  Shepherd continues from it. A conversation open in another process of the
+  agent is not continued from Shepherd until it is closed there, so it
+  never forks [terminal].
+
+## Message box
+
+- Multi-line: grows with its content; Enter sends and Shift+Enter breaks the
+  line, or the other way round (Settings) [session, settings].
+- The up arrow brings back earlier messages [session].
+- Slash commands from one menu, with keyboard selection and completion
+  [commands]:
+  - the app's: `/help`, `/ask`, `/new`, `/stop`, `/steer`, `/queue`,
+    `/model`, `/effort`, `/auto`, `/confirm`, `/rename`, `/chat`, `/files`,
+    `/changes`, `/trace`, `/voice`, `/archive`, `/delete`, `/shepherd`,
+    `/board`, `/projects`, `/workers`, `/skills`, `/shortcuts`, `/settings`;
+  - the agent's own, run on its worker — for GitHub Copilot `/compact`,
+    `/review`, `/usage`, `/context`, `/plan` and the rest of its list; for
+    Claude Code `/compact`, `/context`, its skills and the rest of its list
+    [commands, smoke, claude].
+- A draft is kept per session.
+
+## Keyboard
+
+- A command palette (Ctrl/⌘ K) finds sessions and actions from anywhere,
+  also from inside the message box [shortcuts].
+- Shortcuts for everything frequent: new session, next and previous
+  session, archive this session (`e`), go to Shepherd, board, projects,
+  workers, skills and settings, the views of a session, the message box, folding the side panels, stopping a turn,
+  queueing a message, approving and denying, picking an answer
+  [shortcuts, session].
+- Keys that decide something (approve, deny, pick an answer) only act on
+  the session that is open, on one request at a time, and never on the
+  board [shortcuts, session].
+- `?` lists them all [shortcuts].
+
+## Files
+
+- Browse the session's folder as a tree, one level at a time; `.git` is
+  hidden [files].
+- Edit text files with syntax colours for JavaScript/TypeScript, Python,
+  Rust, JSON, YAML, Markdown and CSV; Markdown has a rendered preview
+  [files].
+- Save with Ctrl+S; a file that changed on disk since it was opened is not
+  overwritten without asking [files, smoke].
+- Pictures (PNG, JPEG, GIF, WebP, AVIF, BMP, ICO, SVG) are shown [files].
+- Files over 1 MB and binary files are not opened, only offered for
+  download [files, smoke].
+- Upload (button or drag and drop), download, create and delete files
+  [files, smoke].
+- Large files stay fast: only the visible lines are drawn [files].
+- A `file:line` in a message is a link that opens the file at that line
+  [review].
+
+## Changes and reviews
+
+- Diff of uncommitted work, of everything since the session started, and of
+  the branch against its base, with a file list [changes, smoke].
+- Optional per-session git worktree, so several sessions can change one
+  repository at once [smoke].
+- **Review**: comment on lines of the diff (added, unchanged and removed
+  ones) and on lines or selections of a file; the comments are collected
+  and sent to the agent as one message that names the file and line of
+  each and links to it. A review in the making is kept in the browser: it
+  outlives the tab and is the same in every tab [review].
+
+## Board
+
+- All live sessions side by side, those needing attention first, each with
+  its project, its latest activity and a quick reply box [board].
+- Shows every project, or the one chosen in the navigation; "Archive done"
+  then archives that project's finished sessions [projects].
+
+## Projects
+
+- A project is a name, a folder and the worker the folder is on. Coding
+  sessions run in projects [projects, smoke].
+- Add one by picking a worker and walking to the folder; it is named after
+  the folder unless you name it. A folder is one project however it is
+  spelled; `/`, a home directory and a folder outside the ones a worker is
+  limited to are refused by the worker [projects, smoke].
+- The Projects page lists each project with its worker, its folder and what
+  its sessions are doing; start a session from there, or show the project's
+  sessions on the board [projects].
+- The navigation and the board show the sessions of every project — each
+  row then says which — or of one; the choice is kept in the browser
+  [projects].
+- Rename a project; remove one, which archives its sessions (they stay
+  readable) and deletes nothing on the machine. A project with a session
+  still at work stays [projects, smoke].
+- **Conversations already there come along.** A project brings in the
+  Claude Code and GitHub Copilot conversations held in its folder — when it
+  is added, and whenever one is started in a terminal later — with their
+  history, times and titles; ones not used for a week arrive archived
+  [terminal].
+- Sessions from before projects existed are sorted into projects made from
+  the folders they ran in [unit test in `db.rs`].
+
+## Workers
+
+- A machine has one worker: one identity and one service of the user the
+  agents work as, however many projects it holds [workers, smoke].
+- Add a machine with a one-line command that works once; the code is an
+  argument of the script, never part of an address [workers, smoke].
+  `--project` adds folders as projects right away [smoke, terminal].
+- Join keys: reusable, revocable secrets with which machines add themselves
+  at every start; a rebuilt dev container comes back as the same worker,
+  with its workspace as the same project. The key is read from the
+  environment or from a project's `.env` file [workers, smoke].
+- A machine's owner can limit its projects to folders (`--root`)
+  [smoke].
+- Sign GitHub Copilot in from the Workers page with a device code
+  [workers, smoke]. (The final authorisation at GitHub is not automated.)
+- See each worker's agents, versions, models and projects; refresh, rename
+  [workers].
+- **Uninstall a worker from the Workers page**: it stops and removes itself
+  from its machine (service, identity, session records, program; worktrees
+  stay). A worker that is offline is removed at once and uninstalls itself
+  when it next connects. Its projects go with it; its sessions are archived
+  and stay readable. `shepherd-worker uninstall` on the machine does the
+  same and tells the server [workers, smoke].
+- Workers reconnect by themselves and update themselves to their server's
+  build [smoke].
+
+## Network
+
+- Proxy support through `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY`: for the
+  worker's link to the server and its updates, for the server's own
+  downloads, and for the agents; the server's can be set in Settings
+  [smoke, settings].
+- A worker only talks plain `http://` to a server on its own machine,
+  unless told otherwise [smoke].
+
+## Live updates
+
+- Pushed over the page's own connection (an event stream) [live, smoke].
+- When they cannot be pushed the app keeps working by polling, says so, and
+  returns to live updates by itself [live].
+- A conversation on screen that missed something that was pushed fetches
+  exactly what it misses [live].
+
+## Voice
+
+- Dictate a message; have a reply read aloud [voice].
+- Spoken messages are marked for the agent, which then answers in plain
+  spoken text — no code or Markdown — until you type again [voice, claude].
+- Hands-free conversation: talk, the reply is spoken while it is written,
+  talking over it interrupts. It uses the page's own connection, like
+  everything else [voice].
+- Speech recognition and synthesis run on the server's CPU: NVIDIA Parakeet
+  110M (English, light; the default) or Parakeet 0.6B v3 (25 languages),
+  chosen under Settings → Voice; Supertonic 2 speaks [voice].
+
+## Updates
+
+- Settings shows the running version, whether a newer release exists and
+  its notes, and the changelog [settings].
+- `shepherd update`, or "Update now" for a personal install, installs a
+  release; `--from <dir>` installs release files from a directory [CI
+  install job].
+- An install of Code Orchestrator (the former name) is taken over with its
+  settings and data [CI install job].
+
+## Settings
+
+- Default agent (GitHub Copilot or Claude Code, always offered), model and
+  reasoning effort for coding sessions and for Shepherd. A conversation
+  keeps the agent it started with [settings, smoke, claude].
+- Shepherd's standing instructions, context limit, and whether it may
+  approve tool requests [settings, smoke].
+- Network proxy [settings, smoke].
+
+## Account and security
+
+- Passkey-only sign-in; a registration token adds a device; passkeys can be
+  added and removed, and removing one signs its device out. The passkey
+  this browser signed in with is marked [auth, settings, smoke].
+- Sign out every other browser at once [settings, smoke].
+- A sign-in that ends — here or from another browser — takes its open live
+  updates and voice conversation with it [auth, smoke].
+- Security log of sign-ins, rejected attempts, passkeys, enrollments, join
+  keys, workers removed and uninstalled, agent sign-ins, settings, skills
+  and updates [settings, smoke].
+- Desktop notifications when a session finishes, fails or needs you
+  [settings].
+
+## Appearance
+
+- Material design; light, dark or system theme [settings].
+- No header: navigation drawer and session panel, both collapsible, both
+  overlays on small screens [layout].
+- Dialogs open in the middle of the window [commands].

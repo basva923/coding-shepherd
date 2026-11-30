@@ -1,0 +1,892 @@
+//! The worker: runs coding-agent sessions on one machine and mirrors
+//! everything they do to the orchestrator. A machine has one worker; where
+//! its sessions run is decided by the server's projects, each a folder on
+//! this machine (see [`check_project_folder`]).
+//!
+//! The same [`Worker`] is used in two ways:
+//! - standalone (`shepherd-worker`), connected to the server over a WebSocket
+//!   ([`link`]), and
+//! - embedded in the server process, connected by in-memory channels. The
+//!   embedded worker additionally gets a [`ToolHost`] which is how the
+//!   orchestrator agent receives its session-management tools.
+
+pub mod backend;
+pub mod claude;
+pub mod config;
+pub mod copilot;
+pub mod external;
+pub mod fs;
+pub mod git;
+pub mod install;
+pub mod link;
+pub mod mock;
+pub mod net;
+pub mod rpc;
+pub mod session;
+pub mod tls;
+pub mod update;
+
+pub use backend::{BoxFuture, ToolDef, ToolHost, ToolResult};
+
+use copilot::CopilotHub;
+use serde_json::{Value, json};
+use session::{Cmd, Meta};
+use shepherd_protocol::{BackendInfo, Folder, FoundConversation, LoginPrompt, ModelInfo, Request, SessionSpec, ToServer, ToWorker, WorkerInfo, kind};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio::sync::{mpsc, oneshot};
+
+/// The environment variable a machine's join key is read from. It is taken
+/// out of the environment of everything the worker starts: the agents run
+/// other people's code, and the key would let that code add workers.
+pub const JOIN_KEY_VAR: &str = "SHEPHERD_JOIN_KEY";
+
+pub struct WorkerOptions {
+    /// Where session metadata, spools and worktrees are kept.
+    pub state_dir: PathBuf,
+    /// Extra tools for sessions (the orchestrator's tools); `None` on remote workers.
+    pub tool_host: Option<Arc<dyn ToolHost>>,
+    /// Offer the scripted `mock` agent.
+    pub enable_mock: bool,
+    /// Path of the Copilot CLI; discovered when `None`.
+    pub copilot_path: Option<String>,
+    /// If non-empty, projects (and so sessions) must be inside these folders.
+    pub allowed_roots: Vec<PathBuf>,
+}
+
+/// Folders of projects a server may name to one worker; more is not a list
+/// of projects any more.
+const MAX_PROJECTS: usize = 2000;
+
+/// Whether sessions may run in `dir`, a resolved path: it has to be inside
+/// the folders the machine's owner limited the worker to (`roots`, when
+/// there are any), and it has to be a project — not `/`, a home directory or
+/// anything above one. An agent that starts in a home directory has the
+/// user's keys and every other project in front of it.
+pub fn check_project_folder(dir: &Path, roots: &[PathBuf], home: &Path) -> Result<(), String> {
+    if !roots.is_empty() && !roots.iter().any(|root| dir.starts_with(root)) {
+        return Err(format!("{} is outside the folders this worker is limited to", dir.display()));
+    }
+    if dir.parent().is_none() || home.starts_with(dir) {
+        return Err(format!("{} is not a project folder: it holds a whole home directory. Choose the folder of one project.", dir.display()));
+    }
+    Ok(())
+}
+
+/// State shared between the dispatcher and the session actors.
+pub struct Shared {
+    pub(crate) state_dir: PathBuf,
+    pub(crate) home: String,
+    pub(crate) tool_host: Option<Arc<dyn ToolHost>>,
+    pub(crate) enable_mock: bool,
+    pub(crate) copilot: CopilotHub,
+    pub(crate) claude: claude::ClaudeHub,
+    /// The home directory with links resolved, for [`check_project_folder`].
+    home_dir: PathBuf,
+    allowed_roots: Vec<PathBuf>,
+    /// The folders of this worker's projects, as the server last named them
+    /// ([`ToWorker::Projects`]). Conversations held outside Shepherd are
+    /// looked for in these.
+    projects: Mutex<Vec<PathBuf>>,
+    out: mpsc::UnboundedSender<ToServer>,
+    connected: AtomicBool,
+    sessions: Mutex<HashMap<String, mpsc::UnboundedSender<Cmd>>>,
+    /// Highest seq the server reported per session at the last handshake.
+    known_seq: Mutex<HashMap<String, u64>>,
+    /// Sessions loaded from disk for the first time in this process get an
+    /// "interrupted" note if they were mid-turn.
+    seen: Mutex<std::collections::HashSet<String>>,
+    /// Sessions in the middle of a turn.
+    active: Mutex<std::collections::HashSet<String>>,
+    /// The scripted agent pretends to need a sign-in (for testing that flow).
+    mock_signed_out: AtomicBool,
+    /// The agents' own conversations this worker has sessions for, by their
+    /// id (see [`external`]).
+    natives: Mutex<HashMap<String, Known>>,
+    /// Conversations whose session was deleted here: never imported again.
+    forgotten: Mutex<HashSet<String>>,
+    /// Conversations reported to the server on this connection.
+    announced: Mutex<HashSet<String>>,
+    /// Transcripts imported at the same time.
+    pub(crate) imports: Arc<tokio::sync::Semaphore>,
+    watching: AtomicBool,
+}
+
+/// A conversation of an agent that a session of this worker continues.
+#[derive(Clone)]
+pub(crate) struct Known {
+    session_id: String,
+    backend: String,
+    cwd: String,
+    /// How much of its transcript was in the trace when this was recorded.
+    offset: u64,
+}
+
+impl Shared {
+    /// Queue a message for the server. Dropped while disconnected: stored
+    /// events are replayed from the spool on reconnect, and live events are
+    /// only meaningful in the moment.
+    pub(crate) fn send(&self, message: ToServer) {
+        if self.connected.load(Ordering::SeqCst) {
+            let _ = self.out.send(message);
+        }
+    }
+
+    pub(crate) fn forget(&self, session_id: &str) {
+        self.sessions.lock().unwrap().remove(session_id);
+    }
+
+    /// Whether sessions may run in `dir` (a resolved path).
+    pub(crate) fn check_project(&self, dir: &Path) -> Result<(), String> {
+        check_project_folder(dir, &self.allowed_roots, &self.home_dir)
+    }
+
+    /// Whether the folder picker may show `dir`: anything, unless the worker
+    /// is limited to folders.
+    fn check_visible(&self, dir: &Path) -> Result<(), String> {
+        if self.allowed_roots.is_empty() || self.allowed_roots.iter().any(|root| dir.starts_with(root)) {
+            Ok(())
+        } else {
+            Err(format!("{} is outside the folders this worker is limited to", dir.display()))
+        }
+    }
+
+    pub(crate) fn mark_active(&self, session_id: &str, active: bool) {
+        let mut set = self.active.lock().unwrap();
+        if active {
+            set.insert(session_id.to_owned());
+        } else {
+            set.remove(session_id);
+        }
+    }
+
+    fn session_dir(&self, session_id: &str) -> PathBuf {
+        self.state_dir.join("sessions").join(session_id)
+    }
+
+    /// Where uploads are assembled before they are moved into place.
+    fn staging_dir(&self) -> PathBuf {
+        self.state_dir.join("uploads")
+    }
+
+    fn forgotten_file(&self) -> PathBuf {
+        self.state_dir.join("forgotten")
+    }
+
+    /// A session continues this conversation of its agent.
+    pub(crate) fn remember_native(&self, native_id: &str, session_id: &str, backend: &str, cwd: &str, offset: u64) {
+        let known = Known { session_id: session_id.to_owned(), backend: backend.to_owned(), cwd: cwd.to_owned(), offset };
+        self.natives.lock().unwrap().insert(native_id.to_owned(), known);
+    }
+
+    /// The session of this conversation was deleted.
+    pub(crate) fn forget_native(&self, native_id: &str) {
+        self.natives.lock().unwrap().remove(native_id);
+        if self.forgotten.lock().unwrap().insert(native_id.to_owned()) {
+            use std::io::Write;
+            let file = std::fs::OpenOptions::new().create(true).append(true).open(self.forgotten_file());
+            if let Err(e) = file.and_then(|mut f| writeln!(f, "{native_id}")) {
+                shepherd_protocol::warn!("could not record a deleted conversation: {e}");
+            }
+        }
+    }
+
+    /// Read what the state directory says about the agents' conversations.
+    fn load_natives(&self) {
+        let mut natives = HashMap::new();
+        if let Ok(entries) = std::fs::read_dir(self.state_dir.join("sessions")) {
+            for entry in entries.flatten() {
+                let session_id = entry.file_name().to_string_lossy().into_owned();
+                let Some(meta) = Meta::load(&entry.path()) else { continue };
+                let Some(native_id) = meta.native_id.or(meta.spec.resume) else { continue };
+                natives.insert(native_id, Known { session_id, backend: meta.spec.backend, cwd: meta.cwd, offset: meta.transcript_offset });
+            }
+        }
+        *self.natives.lock().unwrap() = natives;
+        let forgotten = std::fs::read_to_string(self.forgotten_file()).unwrap_or_default();
+        *self.forgotten.lock().unwrap() = forgotten.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect();
+    }
+}
+
+/// What the watcher remembers between looks.
+#[derive(Default)]
+struct Watch {
+    /// Size and time of each transcript of a session, by conversation.
+    stamps: HashMap<String, (u64, i64)>,
+    /// Conversations with nothing to import yet, as they were then.
+    empty: HashMap<String, (u64, i64)>,
+    copilot_dirs: copilot::DirCache,
+}
+
+impl Watch {
+    /// Look at the agents' conversations once: the sessions whose
+    /// transcript changed, and conversations this worker has no session for.
+    fn look(&mut self, shared: &Shared) -> (Vec<String>, Vec<FoundConversation>) {
+        let natives = shared.natives.lock().unwrap().clone();
+        let projects = shared.projects.lock().unwrap().clone();
+        let discover = !projects.is_empty() && shared.connected.load(Ordering::SeqCst);
+        let candidates = if discover { external::candidates(&projects, &mut self.copilot_dirs) } else { Vec::new() };
+        let mut paths: HashMap<&str, &Path> = candidates.iter().map(|(_, id, path)| (id.as_str(), path.as_path())).collect();
+
+        let mut changed = Vec::new();
+        for (native_id, known) in &natives {
+            let path = paths.remove(native_id.as_str()).map(Path::to_path_buf).or_else(|| external::transcript(&known.backend, native_id, &known.cwd, false));
+            let Some(now) = path.as_deref().and_then(external::stamp) else { continue };
+            let differs = match self.stamps.insert(native_id.clone(), now) {
+                Some(before) => before != now,
+                None => now.0 != known.offset,
+            };
+            if differs {
+                changed.push(known.session_id.clone());
+            }
+        }
+
+        let mut found = Vec::new();
+        if discover {
+            let forgotten = shared.forgotten.lock().unwrap().clone();
+            let mut announced = shared.announced.lock().unwrap();
+            let mut fresh: Vec<(&str, &String, &PathBuf, (u64, i64))> = candidates
+                .iter()
+                .filter(|(_, id, _)| !natives.contains_key(id) && !forgotten.contains(id) && !announced.contains(id))
+                .filter_map(|(backend, id, path)| Some((*backend, id, path, external::stamp(path)?)))
+                .filter(|(_, id, _, now)| self.empty.get(*id) != Some(now))
+                .collect();
+            // The newest first, and a bounded number per look: a project
+            // with years of conversations arrives over a few minutes.
+            fresh.sort_by_key(|(.., now)| std::cmp::Reverse(now.1));
+            for (backend, native_id, path, now) in fresh {
+                if found.len() >= external::FOUND_PER_TICK {
+                    break;
+                }
+                match external::describe(backend, native_id, path, &projects) {
+                    Some(conversation) => {
+                        self.empty.remove(native_id);
+                        announced.insert(native_id.clone());
+                        found.push(conversation);
+                    }
+                    None => {
+                        self.empty.insert(native_id.clone(), now);
+                    }
+                }
+            }
+        }
+        found.sort_by_key(|c| std::cmp::Reverse(c.updated_at));
+        (changed, found)
+    }
+}
+
+pub struct Worker {
+    shared: Arc<Shared>,
+}
+
+impl Worker {
+    /// Create a worker. Messages for the server arrive on the returned receiver.
+    pub fn new(options: WorkerOptions) -> (Arc<Worker>, mpsc::UnboundedReceiver<ToServer>) {
+        let (out, rx) = mpsc::unbounded_channel();
+        // Spools hold session transcripts: keep them private to this user.
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::create_dir_all(&options.state_dir);
+            let _ = std::fs::set_permissions(&options.state_dir, std::fs::Permissions::from_mode(0o700));
+        }
+        // A root that cannot be resolved right now (a mount that is not there
+        // yet) stays in the list as it was given: it then matches nothing,
+        // which is safe. Dropping it could leave the list empty, and an
+        // empty list means "anywhere".
+        let allowed_roots = options
+            .allowed_roots
+            .iter()
+            .map(|root| {
+                std::fs::canonicalize(root).unwrap_or_else(|e| {
+                    shepherd_protocol::warn!("the folder {} is not available ({e}); no project can be in it", root.display());
+                    root.clone()
+                })
+            })
+            .collect();
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
+        let shared = Arc::new(Shared {
+            state_dir: options.state_dir,
+            home_dir: std::fs::canonicalize(&home).unwrap_or_else(|_| PathBuf::from(&home)),
+            home,
+            tool_host: options.tool_host,
+            enable_mock: options.enable_mock,
+            copilot: CopilotHub::new(options.copilot_path),
+            claude: claude::ClaudeHub::new(),
+            allowed_roots,
+            projects: Mutex::new(Vec::new()),
+            out,
+            connected: AtomicBool::new(false),
+            sessions: Mutex::new(HashMap::new()),
+            known_seq: Mutex::new(HashMap::new()),
+            seen: Mutex::new(Default::default()),
+            active: Mutex::new(Default::default()),
+            mock_signed_out: AtomicBool::new(std::env::var("SHEPHERD_MOCK_SIGNED_OUT").is_ok_and(|v| v == "1")),
+            natives: Mutex::new(HashMap::new()),
+            forgotten: Mutex::new(HashSet::new()),
+            announced: Mutex::new(HashSet::new()),
+            imports: Arc::new(tokio::sync::Semaphore::new(2)),
+            watching: AtomicBool::new(false),
+        });
+        // Uploads that were cut off by a restart are of no use to anyone.
+        let _ = std::fs::remove_dir_all(shared.staging_dir());
+        shared.load_natives();
+        (Arc::new(Worker { shared }), rx)
+    }
+
+    /// True while any session is in the middle of a turn.
+    pub fn busy(&self) -> bool {
+        !self.shared.active.lock().unwrap().is_empty()
+    }
+
+    /// The proxy settings changed (see `shepherd_protocol::proxy`): let the
+    /// agent process pick them up as soon as no session is using it.
+    pub async fn proxy_changed(&self) {
+        self.shared.copilot.restart_if_unused().await;
+    }
+
+    /// Tell the owner something that is not about one session.
+    pub fn notice(&self, level: &str, message: impl Into<String>) {
+        self.shared.send(ToServer::Notice { level: level.to_owned(), message: message.into() });
+    }
+
+    /// Describe this machine and the agents it can run.
+    pub async fn info(&self) -> WorkerInfo {
+        let mut backends = vec![self.shared.copilot.describe().await];
+        // Claude Code is offered where it is installed.
+        if self.shared.claude.installed() {
+            backends.push(self.shared.claude.describe().await);
+        }
+        if self.shared.enable_mock {
+            let signed_out = self.shared.mock_signed_out.load(Ordering::SeqCst);
+            backends.push(BackendInfo {
+                name: "mock".into(),
+                ready: !signed_out,
+                can_login: signed_out,
+                version: Some("scripted".into()),
+                detail: Some(if signed_out { "not signed in" } else { "built-in test agent, spends no credits" }.into()),
+                models: ["mock-1", "mock-2"]
+                    .iter()
+                    .map(|id| ModelInfo {
+                        id: id.to_string(),
+                        name: id.to_string(),
+                        efforts: vec!["low".into(), "high".into()],
+                        context: Some(128_000),
+                        cost: Some("free".into()),
+                    })
+                    .collect(),
+            });
+        }
+        WorkerInfo {
+            hostname: hostname(),
+            os: std::env::consts::OS.into(),
+            arch: std::env::consts::ARCH.into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            user: std::env::var("USER").or_else(|_| std::env::var("LOGNAME")).unwrap_or_default(),
+            home: self.shared.home.clone(),
+            roots: self.shared.allowed_roots.iter().map(|root| root.to_string_lossy().into_owned()).collect(),
+            backends,
+        }
+    }
+
+    /// Call when the link to the server is up. `resume` is what the server
+    /// already holds; everything newer is replayed from the spools.
+    pub fn connected(self: &Arc<Self>, resume: HashMap<String, u64>) {
+        *self.shared.known_seq.lock().unwrap() = resume.clone();
+        self.shared.connected.store(true, Ordering::SeqCst);
+        // Conversations the server did not take on the last connection are
+        // offered again.
+        self.shared.announced.lock().unwrap().clear();
+        if !self.shared.watching.swap(true, Ordering::SeqCst) {
+            tokio::spawn(watch(Arc::downgrade(self)));
+        }
+        for (session_id, seq) in resume {
+            // Only wake sessions that have something to say.
+            let live = self.shared.sessions.lock().unwrap().get(&session_id).cloned();
+            let mailbox = live.or_else(|| {
+                let dir = self.shared.session_dir(&session_id);
+                let spool_pending = std::fs::metadata(dir.join("spool.jsonl")).map(|m| m.len() > 0).unwrap_or(false);
+                let first_time = !self.shared.seen.lock().unwrap().contains(&session_id);
+                let was_active = first_time && Meta::load(&dir).and_then(|m| m.state).is_some_and(|s| s.is_active());
+                (spool_pending || was_active).then(|| self.mailbox(&session_id)).flatten()
+            });
+            if let Some(mailbox) = mailbox {
+                let _ = mailbox.send(Cmd::Resync(seq));
+            }
+        }
+    }
+
+    /// Call when the link drops.
+    pub fn disconnected(&self) {
+        self.shared.connected.store(false, Ordering::SeqCst);
+    }
+
+    /// The mailbox of a session, loading it from disk if necessary.
+    fn mailbox(&self, session_id: &str) -> Option<mpsc::UnboundedSender<Cmd>> {
+        let mut sessions = self.shared.sessions.lock().unwrap();
+        if let Some(mailbox) = sessions.get(session_id) {
+            return Some(mailbox.clone());
+        }
+        // Ids become directory names; never follow one that could leave the state directory.
+        if !is_safe_id(session_id) {
+            return None;
+        }
+        let dir = self.shared.session_dir(session_id);
+        let meta = Meta::load(&dir)?;
+        let known = self.shared.known_seq.lock().unwrap().get(session_id).copied().unwrap_or(0);
+        let first_time = self.shared.seen.lock().unwrap().insert(session_id.to_owned());
+        let mailbox = session::spawn(self.shared.clone(), session_id.to_owned(), dir, meta, known, first_time);
+        sessions.insert(session_id.to_owned(), mailbox.clone());
+        Some(mailbox)
+    }
+
+    fn create(&self, session_id: &str, spec: SessionSpec, has_prompt: bool) -> Result<mpsc::UnboundedSender<Cmd>, String> {
+        if !is_safe_id(session_id) {
+            return Err("invalid session id".into());
+        }
+        let dir = self.shared.session_dir(session_id);
+        if dir.join("meta.json").exists() {
+            return Err("a session with this id already exists on the worker".into());
+        }
+        std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        // A conversation started elsewhere is continued, not begun.
+        if let Some(native_id) = spec.resume.clone() {
+            if external::Importer::new(&spec.backend).is_none() {
+                return Err(format!("conversations of the \"{}\" agent cannot be continued", spec.backend));
+            }
+            if self.shared.natives.lock().unwrap().contains_key(&native_id) {
+                return Err("this conversation already has a session on the worker".into());
+            }
+            self.shared.remember_native(&native_id, session_id, &spec.backend, &spec.cwd, 0);
+        }
+        let meta = Meta { native_id: spec.resume.clone(), spec, ..Default::default() };
+        self.shared.seen.lock().unwrap().insert(session_id.to_owned());
+        let mailbox = session::spawn(self.shared.clone(), session_id.to_owned(), dir, meta, 0, false);
+        self.shared.sessions.lock().unwrap().insert(session_id.to_owned(), mailbox.clone());
+        let _ = mailbox.send(Cmd::Init { idle: !has_prompt });
+        Ok(mailbox)
+    }
+
+    /// Tell the server about a command that could not reach a session.
+    fn report(&self, session_id: &str, message: impl Into<String>) {
+        self.shared.send(ToServer::Live { session_id: session_id.to_owned(), kind: kind::ERROR.into(), data: json!({"message": message.into()}) });
+    }
+
+    fn to_session(&self, session_id: &str, command: Cmd) {
+        match self.mailbox(session_id) {
+            Some(mailbox) => {
+                let _ = mailbox.send(command);
+            }
+            None => self.report(session_id, "this session is not known on the worker (was its state directory removed?)"),
+        }
+    }
+
+    /// Handle one message from the server.
+    pub async fn handle(self: &Arc<Self>, message: ToWorker) {
+        match message {
+            ToWorker::Start { session_id, spec, prompt, source } => {
+                let prompt = prompt.filter(|p| !p.trim().is_empty());
+                match self.create(&session_id, spec, prompt.is_some()) {
+                    Ok(mailbox) => {
+                        if let Some(text) = prompt {
+                            let _ = mailbox.send(Cmd::Send { text, mode: Default::default(), source });
+                        }
+                    }
+                    Err(message) => self.report(&session_id, message),
+                }
+            }
+            ToWorker::Send { session_id, text, mode, source } => self.to_session(&session_id, Cmd::Send { text, mode, source }),
+            ToWorker::Command { session_id, name, input, source } => self.to_session(&session_id, Cmd::Command { name, input, source }),
+            ToWorker::Aside { session_id, id, question } => self.to_session(&session_id, Cmd::Aside { id, question }),
+            ToWorker::Refresh { session_id } => {
+                // A session that is not loaded attaches afresh anyway.
+                let mailbox = self.shared.sessions.lock().unwrap().get(&session_id).cloned();
+                if let Some(mailbox) = mailbox {
+                    let _ = mailbox.send(Cmd::Refresh);
+                }
+            }
+            ToWorker::Abort { session_id } => self.to_session(&session_id, Cmd::Abort),
+            ToWorker::Configure { session_id, model, effort, permission_mode } => {
+                self.to_session(&session_id, Cmd::Configure { model, effort, permission_mode })
+            }
+            ToWorker::Permission { session_id, request_id, allow, by } => self.to_session(&session_id, Cmd::Permission { request_id, allow, by }),
+            ToWorker::Answer { session_id, request_id, answer } => self.to_session(&session_id, Cmd::Answer { request_id, answer }),
+            ToWorker::Close { session_id, delete } => {
+                // Closing something that is already gone is a success.
+                if let Some(mailbox) = self.mailbox(&session_id) {
+                    let _ = mailbox.send(Cmd::Close { delete });
+                }
+            }
+            ToWorker::Ack { session_id, seq } => {
+                let mailbox = self.shared.sessions.lock().unwrap().get(&session_id).cloned();
+                if let Some(mailbox) = mailbox {
+                    let _ = mailbox.send(Cmd::Ack(seq));
+                }
+            }
+            ToWorker::Request { id, req } => {
+                let worker = self.clone();
+                tokio::spawn(async move {
+                    let (ok, error) = match worker.request(req).await {
+                        Ok(value) => (Some(value), None),
+                        Err(message) => (None, Some(message)),
+                    };
+                    worker.shared.send(ToServer::Reply { id, ok, error });
+                });
+            }
+            ToWorker::Projects { dirs } => {
+                // Named by the server, and held to what a session is held
+                // to: a folder that could not be a project here is not
+                // searched for conversations either.
+                let dirs = dirs
+                    .into_iter()
+                    .filter(|dir| dir.starts_with('/') && dir.len() <= 4096)
+                    .take(MAX_PROJECTS)
+                    .map(PathBuf::from)
+                    .filter(|dir| self.shared.check_project(dir).is_ok())
+                    .collect();
+                *self.shared.projects.lock().unwrap() = dirs;
+            }
+            ToWorker::Ping => self.shared.send(ToServer::Pong),
+            // Handshake messages and the order to uninstall are for the link:
+            // it knows the server is who it says, and what to remove.
+            ToWorker::Challenge { .. } | ToWorker::Ready { .. } | ToWorker::Rejected { .. } | ToWorker::Uninstall => {}
+        }
+    }
+
+    /// The directory a session works in, as the root for file access.
+    async fn session_root(&self, session_id: &str) -> Result<fs::Root, String> {
+        let mailbox = self.mailbox(session_id).ok_or("this session is not known on the worker")?;
+        let (reply, result) = oneshot::channel();
+        mailbox.send(Cmd::Cwd { reply }).map_err(|_| "the session has ended")?;
+        let cwd = result.await.map_err(|_| "the session has ended")??;
+        fs::Root::open(&cwd).await
+    }
+
+    /// Start signing a backend in; a fresh description follows when done.
+    async fn login(self: &Arc<Self>, backend: &str) -> Result<LoginPrompt, String> {
+        let worker = self.clone();
+        let finished = move |outcome: Result<String, String>| {
+            tokio::spawn(async move {
+                match outcome {
+                    Ok(account) => worker.notice("info", format!("Signed in as {account}.")),
+                    Err(reason) => worker.notice("error", format!("The sign-in did not complete: {reason}")),
+                }
+                let info = worker.info().await;
+                worker.shared.send(ToServer::Info { info });
+            });
+        };
+        match backend {
+            "copilot" => self.shared.copilot.login(finished).await,
+            "mock" if self.shared.enable_mock => {
+                let shared = self.shared.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                    shared.mock_signed_out.store(false, Ordering::SeqCst);
+                    finished(Ok("mock-user".into()));
+                });
+                Ok(LoginPrompt { user_code: "MOCK-CODE".into(), verification_uri: "https://example.com/device".into(), expires_in: 900 })
+            }
+            other => Err(format!("the \"{other}\" agent cannot be signed in from here")),
+        }
+    }
+
+    async fn request(self: &Arc<Self>, request: Request) -> Result<Value, String> {
+        fn value<T: serde::Serialize>(result: T) -> Result<Value, String> {
+            serde_json::to_value(result).map_err(|e| e.to_string())
+        }
+        match request {
+            Request::Commands { session_id } => {
+                let mailbox = self.mailbox(&session_id).ok_or("this session is not known on the worker")?;
+                let (reply, result) = oneshot::channel();
+                mailbox.send(Cmd::Commands { reply }).map_err(|_| "the session has ended")?;
+                value(result.await.map_err(|_| "the session has ended")??)
+            }
+            Request::Login { backend } => value(self.login(&backend).await?),
+            Request::LoginCancel { backend } => {
+                if backend == "copilot" {
+                    self.shared.copilot.cancel_login().await;
+                }
+                Ok(Value::Null)
+            }
+            Request::FsList { session_id, path } => value(self.session_root(&session_id).await?.list(&path).await?),
+            Request::FsRead { session_id, path, offset, len } => value(self.session_root(&session_id).await?.read(&path, offset, len).await?),
+            Request::FsWrite { session_id, path, upload_id, offset, data, done, expect_mtime } => {
+                let root = self.session_root(&session_id).await?;
+                value(root.write(&self.shared.staging_dir(), &path, &upload_id, offset, &data, done, expect_mtime).await?)
+            }
+            Request::FsDelete { session_id, path } => {
+                self.session_root(&session_id).await?.delete(&path).await?;
+                Ok(Value::Null)
+            }
+            Request::Diff { session_id, mode } => {
+                let mailbox = self.mailbox(&session_id).ok_or("this session is not known on the worker")?;
+                let (reply, result) = oneshot::channel();
+                mailbox.send(Cmd::Diff { mode, reply }).map_err(|_| "the session has ended")?;
+                let diff = result.await.map_err(|_| "the session has ended")?;
+                serde_json::to_value(diff).map_err(|e| e.to_string())
+            }
+            Request::ListDir { path } => {
+                // A worker limited to folders opens its picker in the first.
+                let start = match self.shared.allowed_roots.first() {
+                    Some(root) if path.trim().is_empty() => root.to_string_lossy().into_owned(),
+                    _ => path,
+                };
+                let mut listing = git::list_dir(&start, &self.shared.home).await?;
+                // And shows nothing outside them.
+                self.shared.check_visible(Path::new(&listing.path))?;
+                if listing.parent.as_deref().is_some_and(|parent| self.shared.check_visible(Path::new(parent)).is_err()) {
+                    listing.parent = None;
+                }
+                serde_json::to_value(listing).map_err(|e| e.to_string())
+            }
+            Request::CheckFolder { path } => {
+                let given = git::expand_home(path.trim(), &self.shared.home);
+                let dir = tokio::fs::canonicalize(&given).await.map_err(|e| format!("{}: {e}", given.display()))?;
+                if !tokio::fs::metadata(&dir).await.is_ok_and(|meta| meta.is_dir()) {
+                    return Err(format!("{} is not a folder", dir.display()));
+                }
+                self.shared.check_project(&dir)?;
+                let is_git = tokio::fs::try_exists(dir.join(".git")).await.unwrap_or(false);
+                value(Folder { path: dir.to_string_lossy().into_owned(), is_git })
+            }
+            Request::Refresh => {
+                let info = self.info().await;
+                self.shared.send(ToServer::Info { info: info.clone() });
+                serde_json::to_value(info).map_err(|e| e.to_string())
+            }
+        }
+    }
+}
+
+/// Look at the agents' conversations every [`external::TICK`] for as long as
+/// the worker exists: sync the sessions whose transcript changed, and
+/// report the conversations it has no session for.
+async fn watch(worker: std::sync::Weak<Worker>) {
+    let mut state = Watch::default();
+    loop {
+        tokio::time::sleep(external::TICK).await;
+        let Some(worker) = worker.upgrade() else { return };
+        let shared = worker.shared.clone();
+        let Ok((back, (changed, found))) = tokio::task::spawn_blocking(move || {
+            let result = state.look(&shared);
+            (state, result)
+        })
+        .await
+        else {
+            return;
+        };
+        state = back;
+        for session_id in changed {
+            if let Some(mailbox) = worker.mailbox(&session_id) {
+                let _ = mailbox.send(Cmd::Sync);
+            }
+        }
+        for batch in found.chunks(external::FOUND_BATCH) {
+            worker.shared.send(ToServer::Found { conversations: batch.to_vec() });
+        }
+    }
+}
+
+/// Session ids become directory names; accept only what we generate.
+fn is_safe_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn hostname() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .or_else(|_| std::fs::read_to_string("/etc/hostname"))
+        .map(|s| s.trim().to_owned())
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("HOSTNAME").ok())
+        .unwrap_or_else(|| "unknown-host".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shepherd_protocol::{Delivery, Event, SessionState};
+
+    fn test_worker(dir: &Path) -> (Arc<Worker>, mpsc::UnboundedReceiver<ToServer>) {
+        Worker::new(WorkerOptions {
+            state_dir: dir.to_owned(),
+            tool_host: None,
+            enable_mock: true,
+            copilot_path: Some("/nonexistent/copilot".into()),
+            allowed_roots: vec![],
+        })
+    }
+
+    fn spec(cwd: &Path) -> SessionSpec {
+        SessionSpec { backend: "mock".into(), cwd: cwd.to_string_lossy().into_owned(), ..Default::default() }
+    }
+
+    /// Collect stored events until the session reaches `until`.
+    async fn drain(rx: &mut mpsc::UnboundedReceiver<ToServer>, until: SessionState) -> Vec<Event> {
+        let mut all = Vec::new();
+        loop {
+            let message = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv()).await.expect("timed out").expect("closed");
+            if let ToServer::Events { events, .. } = message {
+                for event in events {
+                    let done = event.kind == kind::STATE && event.data["state"] == until.as_str();
+                    all.push(event);
+                    if done {
+                        return all;
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_project_is_a_folder_never_a_whole_machine() {
+        let home = Path::new("/home/ann");
+        for broad in ["/", "/home", "/home/ann"] {
+            assert!(check_project_folder(Path::new(broad), &[], home).unwrap_err().contains("not a project folder"), "{broad}");
+        }
+        for project in ["/home/ann/code/shop", "/srv/app", "/home/bob", "/home/ann2"] {
+            assert!(check_project_folder(Path::new(project), &[], home).is_ok(), "{project}");
+        }
+        // The machine's owner may limit the worker to folders.
+        let roots = [PathBuf::from("/home/ann/code"), PathBuf::from("/srv/app")];
+        assert!(check_project_folder(Path::new("/home/ann/code/shop"), &roots, home).is_ok());
+        assert!(check_project_folder(Path::new("/srv/app"), &roots, home).is_ok());
+        assert!(check_project_folder(Path::new("/home/ann/codex"), &roots, home).unwrap_err().contains("limited to"));
+        assert!(check_project_folder(Path::new("/srv"), &roots, home).is_err());
+    }
+
+    #[tokio::test]
+    async fn only_folders_that_can_be_projects_are_searched_for_conversations() {
+        let dir = std::env::temp_dir().join(format!("shepherd-worker-test-{}", shepherd_protocol::enc::random_b32(8)));
+        let (worker, _rx) = test_worker(&dir);
+        let home = worker.shared.home.clone();
+        let named = vec!["/srv/shop".to_owned(), "/".to_owned(), home, "relative/path".to_owned(), "/srv/blog".to_owned()];
+        worker.handle(ToWorker::Projects { dirs: named }).await;
+        assert_eq!(*worker.shared.projects.lock().unwrap(), [PathBuf::from("/srv/shop"), PathBuf::from("/srv/blog")]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_folder_is_checked_before_it_becomes_a_project() {
+        let dir = std::env::temp_dir().join(format!("shepherd-worker-test-{}", shepherd_protocol::enc::random_b32(8)));
+        std::fs::create_dir_all(dir.join("shop/.git")).unwrap();
+        std::fs::write(dir.join("notes.txt"), "x").unwrap();
+        let (worker, _rx) = test_worker(&dir);
+        let check = |path: PathBuf| worker.request(Request::CheckFolder { path: path.to_string_lossy().into_owned() });
+        let folder: Folder = serde_json::from_value(check(dir.join("shop/../shop")).await.unwrap()).unwrap();
+        assert_eq!((folder.path, folder.is_git), (std::fs::canonicalize(dir.join("shop")).unwrap().to_string_lossy().into_owned(), true));
+        assert!(check(dir.join("notes.txt")).await.unwrap_err().contains("not a folder"));
+        assert!(check(dir.join("missing")).await.is_err());
+        assert!(check(PathBuf::from("/")).await.unwrap_err().contains("not a project folder"));
+        assert!(check(PathBuf::from("~")).await.unwrap_err().contains("not a project folder"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn id_validation() {
+        assert!(is_safe_id("ses_01abc"));
+        assert!(!is_safe_id("../etc"));
+        assert!(!is_safe_id(""));
+    }
+
+    #[tokio::test]
+    async fn a_turn_produces_an_ordered_trace_and_survives_reconnect() {
+        let dir = std::env::temp_dir().join(format!("shepherd-worker-test-{}", shepherd_protocol::enc::random_b32(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (worker, mut rx) = test_worker(&dir);
+        worker.connected(HashMap::new());
+
+        worker.handle(ToWorker::Start { session_id: "ses_a".into(), spec: spec(&dir), prompt: Some("hello there".into()), source: "user".into() }).await;
+        let events = drain(&mut rx, SessionState::Idle).await;
+        let seqs: Vec<u64> = events.iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, (1..=events.len() as u64).collect::<Vec<_>>(), "gapless, ordered");
+        let kinds: Vec<&str> = events.iter().map(|e| e.kind.as_str()).collect();
+        assert_eq!(kinds[0], kind::USER);
+        for expected in [kind::REASONING, kind::TOOL_START, kind::TOOL_END, kind::ASSISTANT, kind::USAGE] {
+            assert!(kinds.contains(&expected), "missing {expected} in {kinds:?}");
+        }
+        assert_eq!(events[0].data["source"], "user");
+
+        // The server only stored the first three events, then the link dropped.
+        worker.handle(ToWorker::Ack { session_id: "ses_a".into(), seq: 3 }).await;
+        worker.disconnected();
+        worker.handle(ToWorker::Send { session_id: "ses_a".into(), text: "again".into(), mode: Delivery::Enqueue, source: "user".into() }).await;
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        assert!(rx.try_recv().is_err(), "nothing is sent while disconnected");
+
+        // Reconnect: everything after seq 3 arrives, including the offline turn.
+        worker.connected(HashMap::from([("ses_a".to_string(), 3)]));
+        let mut replayed = Vec::new();
+        while let Ok(Some(message)) = tokio::time::timeout(std::time::Duration::from_millis(500), rx.recv()).await {
+            if let ToServer::Events { events, .. } = message {
+                replayed.extend(events);
+            }
+        }
+        assert_eq!(replayed.first().map(|e| e.seq), Some(4));
+        let seqs: Vec<u64> = replayed.iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, (4..4 + replayed.len() as u64).collect::<Vec<_>>());
+        assert!(replayed.iter().any(|e| e.kind == kind::USER && e.data["text"] == "again"));
+        assert!(replayed.len() as u64 + 3 > events.len() as u64, "offline turn was replayed");
+
+        // Unknown sessions and bad backends are reported, not ignored.
+        worker.handle(ToWorker::Abort { session_id: "ses_missing".into() }).await;
+        assert!(matches!(rx.recv().await, Some(ToServer::Live { kind, .. }) if kind == "error"));
+        let mut bad = spec(&dir);
+        bad.backend = "nope".into();
+        worker.handle(ToWorker::Start { session_id: "ses_b".into(), spec: bad, prompt: Some("x".into()), source: "user".into() }).await;
+        let events = drain(&mut rx, SessionState::Error).await;
+        assert!(events.iter().any(|e| e.kind == kind::ERROR));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_side_question_is_answered_without_becoming_a_turn() {
+        let dir = std::env::temp_dir().join(format!("shepherd-worker-test-{}", shepherd_protocol::enc::random_b32(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (worker, mut rx) = test_worker(&dir);
+        worker.connected(HashMap::new());
+        worker.handle(ToWorker::Start { session_id: "ses_s".into(), spec: spec(&dir), prompt: Some("hello".into()), source: "user".into() }).await;
+        drain(&mut rx, SessionState::Idle).await;
+
+        worker.handle(ToWorker::Aside { session_id: "ses_s".into(), id: "as_1".into(), question: "why that way?".into() }).await;
+        let mut stored = Vec::new();
+        let mut streamed = String::new();
+        while !stored.iter().any(|e: &Event| e.kind == kind::ASIDE_DONE) {
+            match tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv()).await.expect("timed out").expect("closed") {
+                ToServer::Events { events, .. } => stored.extend(events),
+                ToServer::Live { kind: live, data, .. } if live == kind::ASIDE_DELTA => streamed.push_str(data["text"].as_str().unwrap()),
+                _ => {}
+            }
+        }
+        let kinds: Vec<&str> = stored.iter().map(|e| e.kind.as_str()).collect();
+        assert_eq!(kinds, [kind::ASIDE, kind::ASIDE_DONE], "no user message, no state change, no turn");
+        assert_eq!(stored[0].data, json!({"id": "as_1", "question": "why that way?"}));
+        assert_eq!(stored[1].data["text"], "Side answer to “why that way?”, after 1 turn(s) of the conversation.");
+        assert_eq!(streamed, stored[1].data["text"].as_str().unwrap(), "the answer is streamed while it is written");
+        // The agent is attached anew when its instructions change, and keeps working.
+        worker.handle(ToWorker::Refresh { session_id: "ses_s".into() }).await;
+        worker.handle(ToWorker::Send { session_id: "ses_s".into(), text: "and now?".into(), mode: Delivery::Enqueue, source: "user".into() }).await;
+        let events = drain(&mut rx, SessionState::Idle).await;
+        assert!(!events.iter().any(|e| e.kind == kind::ASIDE), "{events:?}");
+        assert!(events.iter().any(|e| e.kind == kind::ASSISTANT && e.data["text"] == "Done. You said: and now?"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn questions_block_and_a_plain_reply_answers_them() {
+        let dir = std::env::temp_dir().join(format!("shepherd-worker-test-{}", shepherd_protocol::enc::random_b32(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (worker, mut rx) = test_worker(&dir);
+        worker.connected(HashMap::new());
+        worker.handle(ToWorker::Start { session_id: "ses_q".into(), spec: spec(&dir), prompt: Some("ask me a question".into()), source: "user".into() }).await;
+        let events = drain(&mut rx, SessionState::Waiting).await;
+        assert!(events.iter().any(|e| e.kind == kind::QUESTION));
+        worker.handle(ToWorker::Send { session_id: "ses_q".into(), text: "Proper refactor".into(), mode: Delivery::Enqueue, source: "user".into() }).await;
+        let events = drain(&mut rx, SessionState::Idle).await;
+        assert!(events.iter().any(|e| e.kind == kind::QUESTION_DONE && e.data["answer"] == "Proper refactor"));
+        assert!(events.iter().any(|e| e.kind == kind::ASSISTANT && e.data["text"].as_str().unwrap().contains("Going with: Proper refactor")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

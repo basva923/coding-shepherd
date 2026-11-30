@@ -1,0 +1,36 @@
+name: Bug report
+description: Something does not work as expected
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What did you do, what did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: How to reproduce
+      placeholder: |
+        1. Start the server with ...
+        2. ...
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Output of `shepherd version` and `shepherd-worker version`
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: Platform
+      placeholder: Ubuntu 24.04 x86_64, Chrome 140
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Relevant server or worker output (remove anything private). Run with SHEPHERD_LOG=debug for more detail.
+      render: text

@@ -1,0 +1,246 @@
+// Shapes shared with the server (see crates/protocol and crates/server/src/store.rs).
+
+export type SessionKind = 'coding' | 'orchestrator';
+export type SessionState = 'starting' | 'running' | 'waiting' | 'idle' | 'error' | 'closed';
+export type PermissionMode = 'auto' | 'ask';
+export type Delivery = 'enqueue' | 'steer';
+export type DiffMode = 'worktree' | 'session' | 'branch';
+
+export interface SessionSpec {
+  kind: SessionKind;
+  backend: string;
+  cwd: string;
+  model?: string;
+  effort?: string;
+  permission_mode: PermissionMode;
+  worktree?: { branch?: string; base?: string };
+  title?: string;
+}
+
+/** A folder on a worker that coding sessions run in. */
+export interface Project {
+  id: string;
+  name: string;
+  worker_id: string;
+  /** The folder on the worker, absolute. */
+  dir: string;
+  created_at: number;
+}
+
+export interface Session {
+  id: string;
+  worker_id: string;
+  /** The project a coding session works in; the id stays when the project is removed. */
+  project_id: string | null;
+  kind: SessionKind;
+  parent_id: string | null;
+  title: string;
+  spec: SessionSpec;
+  state: SessionState;
+  state_reason: string | null;
+  model: string | null;
+  preview: string;
+  last_seq: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  reasoning_tokens: number;
+  model_calls: number;
+  cost: number;
+  credits_nano: number;
+  /** What the session cost in US dollars, for agents that say (Claude Code). */
+  cost_usd: number;
+  context_tokens: number;
+  context_limit: number;
+  created_at: number;
+  updated_at: number;
+  archived_at: number | null;
+}
+
+export interface TraceEvent {
+  seq: number;
+  ts: number;
+  kind: string;
+  // Event payloads are backend-defined JSON; narrowed where they are used.
+  data: Record<string, any>;
+}
+
+export interface ModelInfo {
+  id: string;
+  name: string;
+  efforts?: string[];
+  context?: number;
+  cost?: string;
+}
+
+export interface BackendInfo {
+  name: string;
+  ready: boolean;
+  /** Can be signed in from the UI. */
+  can_login?: boolean;
+  version?: string;
+  detail?: string;
+  models: ModelInfo[];
+}
+
+export interface Worker {
+  id: string;
+  name: string;
+  kind: 'embedded' | 'remote';
+  online: boolean;
+  info: {
+    hostname: string;
+    os: string;
+    arch: string;
+    version: string;
+    user: string;
+    home: string;
+    /** The folders its projects must be in, when the machine's owner limited it. */
+    roots?: string[];
+    backends: BackendInfo[];
+  };
+  created_at: number;
+  last_seen_at: number | null;
+  joined_with_key?: boolean;
+}
+
+export interface VoiceStatus {
+  available: boolean;
+  state: 'off' | 'loading' | 'ready' | 'failed';
+  progress?: string;
+  error?: string;
+  voices?: string[];
+  /** The speech recognition model in use (or chosen), and the ones offered. */
+  stt?: string;
+  stt_models?: { id: string; name: string; download_mb: number }[];
+}
+
+export interface DiffFile {
+  path: string;
+  status: string;
+  added: number;
+  removed: number;
+}
+
+export interface DiffResult {
+  is_git: boolean;
+  root: string;
+  branch: string;
+  head: string;
+  base: string;
+  patch: string;
+  truncated: boolean;
+  files: DiffFile[];
+}
+
+export interface DirListing {
+  path: string;
+  parent?: string;
+  is_git: boolean;
+  dirs: { name: string; is_git: boolean }[];
+}
+
+export interface SearchHit {
+  session_id: string;
+  seq: number;
+  kind: string;
+  snippet: string;
+  ts: number;
+}
+
+/** A slash command of a session's agent. */
+export interface AgentCommand {
+  name: string;
+  description: string;
+  hint?: string;
+  while_busy: boolean;
+}
+
+export interface FsEntry {
+  name: string;
+  dir: boolean;
+  size: number;
+  mtime: number;
+}
+
+export interface FsListing {
+  path: string;
+  entries: FsEntry[];
+  truncated: boolean;
+}
+
+export interface JoinKey {
+  id: string;
+  name: string;
+  created_at: number;
+  last_used_at: number | null;
+  uses: number;
+}
+
+export interface LoginPrompt {
+  user_code: string;
+  verification_uri: string;
+  expires_in: number;
+}
+
+export interface UpdateStatus {
+  current: string;
+  enabled: boolean;
+  latest: string | null;
+  available: { version: string; notes: string } | null;
+  checked_at: number | null;
+  error: string | null;
+  installing: boolean;
+  can_install: boolean;
+  command: string;
+  changelog: string;
+}
+
+/** The model and reasoning effort new conversations start with ('' = the agent's own default). */
+export interface Defaults {
+  /** The agent new Shepherd conversations and coding sessions run on; '' = the first that is ready. */
+  shepherd_agent: string;
+  session_agent: string;
+  shepherd_model: string;
+  shepherd_effort: string;
+  session_model: string;
+  session_effort: string;
+}
+
+export interface ProxySettings {
+  https?: string;
+  http?: string;
+  no_proxy?: string;
+}
+
+/** The settings that live on the server (see crates/server/src/settings.rs). */
+export interface ServerSettings extends Defaults {
+  shepherd_instructions: string;
+  shepherd_context_limit: number;
+  shepherd_may_approve: boolean;
+  proxy: ProxySettings;
+}
+
+export interface Skill {
+  name: string;
+  description: string;
+  body: string;
+  enabled: boolean;
+  /** Ships with the server. */
+  builtin: boolean;
+  /** A shipped skill whose text was changed. */
+  modified: boolean;
+}
+
+export interface Bootstrap {
+  user: { id: string; name: string } | null;
+  workers: Worker[];
+  projects: Project[];
+  sessions: Session[];
+  voice: VoiceStatus;
+  version: string;
+  public_url: string;
+  local_worker: string;
+  defaults: Defaults;
+}

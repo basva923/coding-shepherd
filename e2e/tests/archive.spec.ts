@@ -1,0 +1,88 @@
+// Archiving finished sessions keeps the navigation, the board and
+// Shepherd's lists short: one click (or `e`) per session, one for all that
+// are done, undo from the notice, and Shepherd can do it when asked.
+import { expect, test, type Page } from '@playwright/test';
+import { api, composer, makeRepo, openSession, startSession, waitForState } from '../support';
+
+const nav = (page: Page) => page.getByRole('complementary', { name: 'Navigation' });
+const archivedAt = async (request: import('@playwright/test').APIRequestContext, id: string) =>
+  (await api(request, 'get', `/api/sessions/${id}/events?limit=1`)).session.archived_at;
+
+test.describe('archive', () => {
+  test.describe.configure({ mode: 'serial' });
+
+  test('a finished session is archived from the navigation, and the archive can be undone', async ({ page, request }) => {
+    const repo = makeRepo('archive-nav');
+    const done = await startSession(request, { cwd: repo, prompt: 'hello', title: 'Finished work' });
+    await waitForState(request, done.id, 'idle');
+
+    await page.goto('/');
+    const row = nav(page).locator('.nav-row').filter({ hasText: 'Finished work' });
+    await row.hover();
+    await row.getByRole('button', { name: 'Archive “Finished work”' }).click();
+    await expect(page.locator('.snackbar')).toContainText('“Finished work” archived');
+    await expect(nav(page).getByRole('link', { name: /Finished work/ })).toHaveCount(0);
+    expect(await archivedAt(request, done.id)).toBeTruthy();
+
+    await page.locator('.snackbar').getByRole('button', { name: 'Undo' }).click();
+    await expect(nav(page).getByRole('link', { name: /Finished work/ })).toBeVisible();
+    expect(await archivedAt(request, done.id)).toBeNull();
+    await api(request, 'delete', `/api/sessions/${done.id}`);
+  });
+
+  test('every finished session goes at once; busy ones stay', async ({ page, request }) => {
+    const repo = makeRepo('archive-all');
+    const first = await startSession(request, { cwd: repo, prompt: 'one', title: 'Done one' });
+    const second = await startSession(request, { cwd: repo, prompt: 'two', title: 'Done two' });
+    const asking = await startSession(request, { cwd: repo, prompt: 'ask me a question', title: 'Still asking' });
+    await waitForState(request, first.id, 'idle');
+    await waitForState(request, second.id, 'idle');
+    await waitForState(request, asking.id, 'waiting');
+
+    await page.goto('/#/board');
+    await page.getByRole('button', { name: /^Archive done/ }).click();
+    await expect(page.locator('.snackbar')).toContainText('sessions archived');
+    await expect(page.getByRole('article', { name: 'Done one' })).toHaveCount(0);
+    await expect(page.getByRole('article', { name: 'Done two' })).toHaveCount(0);
+    // A session that waits for an answer is not done.
+    await expect(page.getByRole('article', { name: 'Still asking' })).toBeVisible();
+    await expect(page.getByRole('article', { name: 'Still asking' }).getByRole('button', { name: /^Archive/ })).toHaveCount(0);
+    expect(await archivedAt(request, asking.id)).toBeNull();
+
+    // The navigation offers the same for its "Done" group.
+    await page.locator('.snackbar').getByRole('button', { name: 'Undo' }).click();
+    await expect(nav(page).locator('.nav-label').filter({ hasText: 'Done' })).toBeVisible();
+    await nav(page).getByRole('button', { name: 'Archive all' }).click();
+    await expect(nav(page).getByRole('link', { name: /Done one/ })).toHaveCount(0);
+    await expect(nav(page).getByRole('link', { name: /Still asking/ })).toBeVisible();
+    for (const id of [first.id, second.id, asking.id]) await api(request, 'delete', `/api/sessions/${id}`);
+  });
+
+  test('`e` archives the open session and moves on', async ({ page, request }) => {
+    const repo = makeRepo('archive-key');
+    const older = await startSession(request, { cwd: repo, prompt: 'older', title: 'Key older' });
+    await waitForState(request, older.id, 'idle');
+    const newer = await startSession(request, { cwd: repo, prompt: 'newer', title: 'Key newer' });
+    await waitForState(request, newer.id, 'idle');
+
+    await openSession(page, newer.id);
+    await composer(page).blur();
+    await page.keyboard.press('e');
+    await expect(page).not.toHaveURL(new RegExp(newer.id));
+    expect(await archivedAt(request, newer.id)).toBeTruthy();
+    await expect(page.getByRole('dialog')).toHaveCount(0);
+    for (const id of [older.id, newer.id]) await api(request, 'delete', `/api/sessions/${id}`);
+  });
+
+  test('Shepherd archives what you are done with', async ({ request }) => {
+    const repo = makeRepo('archive-shepherd');
+    const done = await startSession(request, { cwd: repo, prompt: 'hello', title: 'Shepherd tidies this' });
+    await waitForState(request, done.id, 'idle');
+    const shepherd = await startSession(request, { kind: 'orchestrator', prompt: 'archive Shepherd tidies this', title: 'Tidy' });
+    await waitForState(request, shepherd.id, 'idle');
+    await expect.poll(() => archivedAt(request, done.id)).toBeTruthy();
+    const trace = await api(request, 'get', `/api/sessions/${shepherd.id}/events?limit=50`);
+    expect(JSON.stringify(trace.events)).toContain('Archived 1 session.');
+    for (const id of [done.id, shepherd.id]) await api(request, 'delete', `/api/sessions/${id}`);
+  });
+});

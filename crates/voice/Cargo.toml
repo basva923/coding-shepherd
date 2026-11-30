@@ -1,0 +1,12 @@
+[package]
+name = "shepherd-voice"
+description = "Small, fast on-device speech-to-text and text-to-speech for the orchestrator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+# ONNX Runtime bindings. `download-binaries` fetches a prebuilt static runtime
+# at build time (over rustls, so no OpenSSL); no ndarray, no tracing.
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-rustls", "api-22"] }

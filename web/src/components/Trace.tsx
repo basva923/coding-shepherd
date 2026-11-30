@@ -1,0 +1,535 @@
+// Renders a session's trace: messages, reasoning, tool calls, approvals,
+// questions and errors. Consecutive tool calls are folded into one compact
+// group so long agent runs stay readable; every row expands to full detail.
+
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { api } from '../api';
+import { clock, filePath, isActive, navigate, sessionPath } from '../lib';
+import { FileLinks, Markdown } from '../markdown';
+import { parseReference, REVIEW_HEADING } from '../review';
+import { attempt, type Trace as TraceData } from '../store';
+import type { Session, TraceEvent } from '../types';
+import { Button, Icon, IconButton, Spinner, type IconName } from '../ui';
+import { speak } from '../voice';
+
+/**
+ * The keys of a card that waits for a decision: `onKey` sees what is pressed
+ * while nothing is being typed and no dialog is open, and says whether the
+ * key was its own. Such a key goes no further: the cards listen before the
+ * app's shortcuts (so "2" picks the second answer instead of opening the
+ * files), and of several waiting cards only the oldest acts.
+ */
+function useKeys(enabled: boolean, onKey: (event: KeyboardEvent) => boolean) {
+  const handler = useRef(onKey);
+  handler.current = onKey;
+  useEffect(() => {
+    if (!enabled) return;
+    const listener = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement;
+      if (event.defaultPrevented || event.repeat || event.ctrlKey || event.metaKey || event.altKey) return;
+      if (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName) || document.querySelector('.scrim')) return;
+      if (handler.current(event)) event.preventDefault();
+    };
+    window.addEventListener('keydown', listener, true);
+    return () => window.removeEventListener('keydown', listener, true);
+  }, [enabled]);
+}
+
+interface ToolCall {
+  id: string;
+  name: string;
+  title?: string;
+  intent?: string;
+  args: any;
+  ts: number;
+  end?: { ok: boolean; output: string; error?: string; exit_code?: number | null; ts: number };
+}
+
+type Item =
+  | { type: 'user'; key: string; event: TraceEvent }
+  | { type: 'assistant'; key: string; text: string; ts?: number; streaming?: boolean }
+  | { type: 'reasoning'; key: string; text: string; streaming?: boolean }
+  | { type: 'tools'; key: string; calls: ToolCall[] }
+  | { type: 'permission'; key: string; event: TraceEvent; decision?: { allow: boolean; by: string } }
+  | { type: 'question'; key: string; event: TraceEvent; answer?: string }
+  | { type: 'aside'; key: string; question: string; answer?: string; error?: string; streaming?: string }
+  | { type: 'error'; key: string; event: TraceEvent }
+  | { type: 'note'; key: string; text: string }
+  | { type: 'output'; key: string; command: string; text: string }
+  | { type: 'raw'; key: string; event: TraceEvent };
+
+/** Kinds that only matter when inspecting the full trace. */
+const BOOKKEEPING = new Set(['usage', 'cost', 'state', 'title', 'model', 'raw', 'permission_done', 'question_done', 'aside_done']);
+
+function buildItems(trace: TraceData, full: boolean): Item[] {
+  const items: Item[] = [];
+  const calls = new Map<string, ToolCall>();
+  const decisions = new Map<string, { allow: boolean; by: string }>();
+  const answers = new Map<string, string>();
+  const asides = new Map<string, { text?: string; error?: string }>();
+  for (const event of trace.events) {
+    if (event.kind === 'permission_done') decisions.set(event.data.id, { allow: event.data.allow, by: event.data.by });
+    if (event.kind === 'question_done') answers.set(event.data.id, event.data.answer);
+    if (event.kind === 'aside_done') asides.set(event.data.id, { text: event.data.text ?? undefined, error: event.data.error ?? undefined });
+  }
+  for (const event of trace.events) {
+    const key = `e${event.seq}`;
+    const d = event.data;
+    switch (event.kind) {
+      case 'tool_start': {
+        const call: ToolCall = { id: d.id, name: d.name, title: d.title ?? undefined, intent: d.intent ?? undefined, args: d.args, ts: event.ts };
+        calls.set(call.id, call);
+        const last = items[items.length - 1];
+        if (last?.type === 'tools') last.calls.push(call);
+        else items.push({ type: 'tools', key, calls: [call] });
+        break;
+      }
+      case 'tool_end': {
+        const call = calls.get(d.id);
+        if (call) call.end = { ok: d.ok, output: d.output ?? '', error: d.error ?? undefined, exit_code: d.exit_code, ts: event.ts };
+        break;
+      }
+      case 'user':
+        items.push({ type: 'user', key, event });
+        break;
+      case 'assistant':
+        items.push({ type: 'assistant', key, text: d.text, ts: event.ts });
+        break;
+      case 'reasoning':
+        items.push({ type: 'reasoning', key, text: d.text });
+        break;
+      case 'permission':
+        items.push({ type: 'permission', key, event, decision: decisions.get(d.id) });
+        break;
+      case 'question':
+        items.push({ type: 'question', key, event, answer: answers.get(d.id) });
+        break;
+      case 'aside': {
+        const done = asides.get(d.id);
+        items.push({ type: 'aside', key, question: d.question, answer: done?.text, error: done?.error, streaming: done ? undefined : (trace.streaming.aside[d.id] ?? '') });
+        break;
+      }
+      case 'error':
+        items.push({ type: 'error', key, event });
+        break;
+      case 'info':
+        // What a slash command printed.
+        if (d.sub === 'command') items.push({ type: 'output', key, command: d.command, text: d.text });
+        // Backend chatter ("Disabled tools: …") is only for the full trace.
+        else if (full || d.sub !== 'info') items.push({ type: 'note', key, text: d.text });
+        break;
+      default:
+        break;
+    }
+    if (full && BOOKKEEPING.has(event.kind)) items.push({ type: 'raw', key: `${key}r`, event });
+  }
+  for (const [id, text] of Object.entries(trace.streaming.reasoning)) items.push({ type: 'reasoning', key: `sr${id}`, text, streaming: true });
+  for (const [id, text] of Object.entries(trace.streaming.assistant)) if (text) items.push({ type: 'assistant', key: `sa${id}`, text, streaming: true });
+  return items;
+}
+
+// ---- tool calls ---------------------------------------------------------------------
+
+const FRIENDLY: Record<string, string> = {
+  list_projects: 'Looked at the projects',
+  create_project: 'Added a project',
+  list_workers: 'Checked the workers',
+  list_sessions: 'Listed sessions',
+  list_directory: 'Browsed a directory',
+  start_session: 'Started a session',
+  send_to_session: 'Messaged a session',
+  get_session: 'Read a session',
+  wait_for_sessions: 'Waited for sessions',
+  stop_session: 'Stopped a session',
+  decide_permission: 'Decided a permission',
+  get_diff: 'Read a diff',
+  search_sessions: 'Searched sessions',
+  follow_session: 'Followed a session',
+  use_skill: 'Used a skill',
+  report_intent: 'Stated its intent',
+};
+
+function toolIcon(name: string): IconName {
+  // Shepherd's own tools, whatever verb they start with.
+  if (/_(sessions?|projects?|workers)$/.test(name)) return 'grid';
+  if (/bash|shell|powershell|exec|command/i.test(name)) return 'terminal';
+  if (/edit|create|write|view|read|file|str_replace|glob|grep/i.test(name)) return 'file';
+  if (/session|worker|directory|diff/i.test(name)) return 'grid';
+  if (/search|fetch|web/i.test(name)) return 'search';
+  return 'bolt';
+}
+
+/** The one line that says what a call is about. */
+function toolSummary(call: ToolCall): { label: string; detail: string } {
+  const args = call.args && typeof call.args === 'object' ? call.args : {};
+  const detail = String(args.command ?? args.path ?? args.file_path ?? args.pattern ?? args.query ?? args.url ?? args.message ?? args.prompt ?? args.cwd ?? args.name ?? args.worker ?? '')
+    .split('\n')[0]!
+    .slice(0, 200);
+  const label = call.intent && call.intent !== detail ? call.intent : (FRIENDLY[call.name] ?? call.title ?? call.name);
+  return { label, detail };
+}
+
+function ToolRow({ call, live, active }: { call: ToolCall; live?: string; active: boolean }) {
+  const [open, setOpen] = useState(false);
+  const { label, detail } = toolSummary(call);
+  // A call without a result is only still running while its turn is: a
+  // stopped or failed turn leaves its last call unfinished for good.
+  const running = !call.end && active;
+  const interrupted = !call.end && !active;
+  const failed = call.end && !call.end.ok;
+  const output = call.end ? call.end.error || call.end.output : live;
+  const duration = call.end ? call.end.ts - call.ts : 0;
+  // Orchestrator tool calls point at sessions; offer to jump there.
+  const target = /^(start_session|send_to_session|get_session|stop_session|get_diff|follow_session)$/.test(call.name)
+    ? (String(call.args?.session_id ?? '').match(/ses_[a-z0-9]{20}/)?.[0] ?? call.end?.output.match(/ses_[a-z0-9]{20}/)?.[0])
+    : undefined;
+  return (
+    <div className={`tool ${failed ? 'tool-failed' : ''} ${open ? 'tool-open' : ''}`}>
+      <button type="button" className="tool-head" onClick={() => setOpen(!open)} aria-expanded={open}>
+        <span className="tool-icon">
+          <Icon name={toolIcon(call.name)} size={16} />
+        </span>
+        <span className="tool-label">{label}</span>
+        {detail && <code className="tool-detail">{detail}</code>}
+        <span className="tool-status">
+          {running ? <Spinner /> : interrupted ? <span className="tool-time">interrupted</span> : failed ? <Icon name="x" size={16} /> : <Icon name="check" size={16} />}
+          {duration >= 1000 && <span className="tool-time">{(duration / 1000).toFixed(duration < 10000 ? 1 : 0)}s</span>}
+        </span>
+      </button>
+      {open && (
+        <div className="tool-body">
+          <div className="tool-meta">
+            <span>{call.name}</span>
+            {call.end?.exit_code != null && <span>exit {call.end.exit_code}</span>}
+            <span>{clock(call.ts)}</span>
+            {target && (
+              <button type="button" className="link" onClick={() => navigate(sessionPath(target))}>
+                Open session
+              </button>
+            )}
+          </div>
+          {call.args && Object.keys(call.args).length > 0 && (
+            <pre className="tool-args">{typeof call.args.command === 'string' && Object.keys(call.args).length <= 2 ? call.args.command : JSON.stringify(call.args, null, 2)}</pre>
+          )}
+          {output ? <pre className="tool-output">{output}</pre> : !running && <div className="muted small">No output</div>}
+        </div>
+      )}
+      {!open && running && live && <pre className="tool-live">{live.slice(-400)}</pre>}
+    </div>
+  );
+}
+
+function ToolGroup({ calls, streaming, active }: { calls: ToolCall[]; streaming: Record<string, string>; active: boolean }) {
+  // Long finished runs collapse to a summary; whatever is running stays visible.
+  const COLLAPSE_AT = 6;
+  const [expanded, setExpanded] = useState(false);
+  const failures = calls.filter((c) => c.end && !c.end.ok).length;
+  const collapsed = !expanded && calls.length > COLLAPSE_AT;
+  const visible = collapsed ? calls.slice(-3) : calls;
+  return (
+    <div className="tools">
+      {collapsed && (
+        <button type="button" className="tools-more" onClick={() => setExpanded(true)}>
+          <Icon name="chevron" size={14} />
+          {calls.length - visible.length} earlier steps{failures > 0 ? ` · ${failures} failed` : ''}
+        </button>
+      )}
+      {visible.map((call) => (
+        <ToolRow key={call.id || call.ts} call={call} live={streaming[call.id]} active={active} />
+      ))}
+    </div>
+  );
+}
+
+// ---- other items ---------------------------------------------------------------------
+
+function Reasoning({ text, streaming }: { text: string; streaming?: boolean }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className={`reasoning ${open ? 'reasoning-open' : ''}`}>
+      <button type="button" onClick={() => setOpen(!open)} aria-expanded={open}>
+        <Icon name="brain" size={16} />
+        <span>{streaming ? 'Thinking…' : 'Reasoning'}</span>
+        {!open && <span className="reasoning-peek">{text.replace(/\s+/g, ' ').slice(streaming ? -90 : 0, streaming ? undefined : 90)}</span>}
+      </button>
+      {open && <div className="reasoning-body">{text}</div>}
+    </div>
+  );
+}
+
+const SOURCE_LABEL: Record<string, string> = { voice: 'spoken', orchestrator: 'from Shepherd', system: 'automatic update', terminal: 'in the terminal' };
+
+/**
+ * The text of a code review, with each `file:line` it names linked to that
+ * line. Everything else is shown as it was written.
+ */
+function ReviewText({ text, sessionId }: { text: string; sessionId: string }) {
+  return (
+    <>
+      {text.split('\n').map((line, index) => {
+        const ref = parseReference(line);
+        const body = ref ? (
+          <a className="file-ref" href={`#${ref.old ? sessionPath(sessionId, 'changes') : filePath(sessionId, ref.path, ref.line)}`}>
+            {line}
+          </a>
+        ) : line.startsWith('> ') ? (
+          <span className="review-quote">{line.slice(2)}</span>
+        ) : (
+          line
+        );
+        return (
+          <span key={index}>
+            {index > 0 && '\n'}
+            {body}
+          </span>
+        );
+      })}
+    </>
+  );
+}
+
+function UserMessage({ event, sessionId }: { event: TraceEvent; sessionId: string }) {
+  const { text, source, mode, command } = event.data;
+  const [open, setOpen] = useState(false);
+  if (source === 'system' && command) {
+    // The server's own housekeeping, such as compacting a long conversation.
+    return <div className="note">{text === '/compact' ? 'The conversation was compacted to keep its context small' : `Automatic: ${text}`}</div>;
+  }
+  if (source === 'system') {
+    // Automatic session updates: one line, expandable.
+    const lines = String(text).split('\n').filter((l: string) => l.startsWith('- '));
+    return (
+      <div className="note note-update">
+        <button type="button" onClick={() => setOpen(!open)} aria-expanded={open}>
+          <Icon name="bolt" size={14} /> Session update{lines.length > 1 ? `s (${lines.length})` : ''}
+        </button>
+        {open && <pre>{lines.join('\n') || text}</pre>}
+      </div>
+    );
+  }
+  const review = String(text).startsWith(REVIEW_HEADING);
+  return (
+    <div className={`msg msg-user ${source === 'orchestrator' ? 'msg-orchestrator' : ''} ${command ? 'msg-command' : ''} ${review ? 'msg-review' : ''}`}>
+      <div className="bubble">
+        {review ? <ReviewText text={text} sessionId={sessionId} /> : text}
+        <div className="msg-meta">
+          {source === 'voice' && <Icon name="mic" size={12} />}
+          {source === 'terminal' && <Icon name="terminal" size={12} />}
+          {SOURCE_LABEL[source] && <span>{SOURCE_LABEL[source]}</span>}
+          {mode === 'steer' && <span>· steered</span>}
+          <span>{clock(event.ts)}</span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function AssistantMessage({ text, ts, streaming, canSpeak }: { text: string; ts?: number; streaming?: boolean; canSpeak: boolean }) {
+  return (
+    <div className={`msg msg-assistant ${streaming ? 'msg-streaming' : ''}`}>
+      <Markdown text={text} />
+      {!streaming && (
+        <div className="msg-meta msg-actions">
+          {ts && <span>{clock(ts)}</span>}
+          {canSpeak && (
+            <IconButton icon="speaker" label="Read aloud" size={16} onClick={() => void attempt(() => speak(text))} />
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function Permission({ session, event, decision, keys }: { session: Session; event: TraceEvent; decision?: { allow: boolean; by: string }; keys: boolean }) {
+  const pending = !decision && session.state === 'waiting';
+  const decide = (allow: boolean) => attempt(() => api.post(`/api/sessions/${session.id}/permission`, { request_id: event.data.id, allow }));
+  // Shift, so that a stray key press never approves anything.
+  useKeys(keys && pending, (key) => {
+    if (!key.shiftKey || (key.key !== 'A' && key.key !== 'D')) return false;
+    void decide(key.key === 'A');
+    return true;
+  });
+  return (
+    <div className={`tcard ${pending ? 'tcard-pending' : ''}`}>
+      <div className="tcard-title">
+        <Icon name="shield" size={18} />
+        <span>{event.data.title || 'Permission requested'}</span>
+        {decision && (
+          <span className={`chip ${decision.allow ? 'chip-ok' : 'chip-bad'}`}>
+            {decision.allow ? 'approved' : 'denied'}
+            {decision.by === 'orchestrator' ? ' by Shepherd' : ''}
+          </span>
+        )}
+        {!decision && !pending && <span className="chip">expired</span>}
+      </div>
+      {event.data.detail && <pre>{event.data.detail}</pre>}
+      {pending && (
+        <div className="tcard-actions">
+          <Button variant="filled" onClick={() => decide(true)} title={keys ? 'Approve (Shift+A)' : undefined}>
+            Approve
+          </Button>
+          <Button variant="outlined" onClick={() => decide(false)} title={keys ? 'Deny (Shift+D)' : undefined}>
+            Deny
+          </Button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function Question({ session, event, answer, keys }: { session: Session; event: TraceEvent; answer?: string; keys: boolean }) {
+  const pending = answer === undefined && session.state === 'waiting';
+  const choices: string[] = Array.isArray(event.data.choices) ? event.data.choices.filter((c: unknown) => typeof c === 'string') : [];
+  const reply = (text: string) => attempt(() => api.post(`/api/sessions/${session.id}/answer`, { request_id: event.data.id, answer: text }));
+  // The number keys pick an option.
+  useKeys(keys && pending && choices.length > 0, (key) => {
+    const choice = /^[1-9]$/.test(key.key) && !key.shiftKey ? choices[Number(key.key) - 1] : undefined;
+    if (choice === undefined) return false;
+    void reply(choice);
+    return true;
+  });
+  return (
+    <div className={`tcard ${pending ? 'tcard-pending' : ''}`}>
+      <div className="tcard-title">
+        <Icon name="sparkle" size={18} />
+        <span>The agent asks</span>
+      </div>
+      <div className="tcard-text">{event.data.question}</div>
+      {answer !== undefined ? (
+        <div className="tcard-answer">{answer}</div>
+      ) : (
+        pending && (
+          <>
+            {choices.length > 0 && (
+              // Options can be whole sentences: one per row, wrapping.
+              <div className="choices" role="group" aria-label="Answers">
+                {choices.map((choice, index) => (
+                  <button type="button" className="choice" key={index} onClick={() => reply(choice)}>
+                    {keys && index < 9 && <kbd>{index + 1}</kbd>}
+                    <span>{choice}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+            {event.data.freeform !== false && <span className="muted small">{choices.length ? 'or type an answer below' : 'Type your answer below'}</span>}
+          </>
+        )
+      )}
+    </div>
+  );
+}
+
+/** A side question and its answer: shown in the trace, absent from the agent's context. */
+function Aside({ question, answer, error, streaming }: { question: string; answer?: string; error?: string; streaming?: string }) {
+  const waiting = answer === undefined && error === undefined;
+  return (
+    <div className="tcard tcard-aside">
+      <div className="tcard-title">
+        <Icon name="help" size={18} />
+        <span>Side question</span>
+        <span className="chip" title="The agent does not remember this question or its answer">
+          not in the agent's context
+        </span>
+      </div>
+      <div className="tcard-text aside-question">{question}</div>
+      {error !== undefined ? (
+        <div className="aside-error">{error}</div>
+      ) : waiting && !streaming ? (
+        <div className="working">
+          <Spinner /> <span>Answering…</span>
+        </div>
+      ) : (
+        <div className={waiting ? 'msg-streaming' : ''}>
+          <Markdown text={answer ?? streaming ?? ''} />
+        </div>
+      )}
+    </div>
+  );
+}
+
+function RawRow({ event }: { event: TraceEvent }) {
+  const [open, setOpen] = useState(false);
+  const label = event.kind === 'raw' ? event.data.type : event.kind;
+  const brief =
+    event.kind === 'usage'
+      ? `${event.data.model ?? ''} · ${event.data.input} in / ${event.data.output} out${event.data.cache_read ? ` · ${event.data.cache_read} cached` : ''}`
+      : event.kind === 'state'
+        ? `${event.data.state}${event.data.reason ? ` — ${event.data.reason}` : ''}`
+        : event.kind === 'model'
+          ? event.data.model
+          : event.kind === 'title'
+            ? event.data.title
+            : '';
+  return (
+    <div className="rawrow">
+      <button type="button" onClick={() => setOpen(!open)}>
+        <span className="rawrow-seq">#{event.seq}</span>
+        <span className="rawrow-kind">{label}</span>
+        <span className="rawrow-brief">{brief}</span>
+        <span className="rawrow-time">{clock(event.ts)}</span>
+      </button>
+      {open && <pre>{JSON.stringify(event.data, null, 2)}</pre>}
+    </div>
+  );
+}
+
+interface TraceViewProps {
+  session: Session;
+  trace: TraceData;
+  full: boolean;
+  canSpeak: boolean;
+  /** Whether the keyboard decides requests and picks answers here: only where one session is on screen. */
+  keys?: boolean;
+}
+
+export const TraceView = memo(function TraceView({ session, trace, full, canSpeak, keys = false }: TraceViewProps) {
+  const items = useMemo(() => buildItems(trace, full), [trace, full]);
+  return (
+    // In a coding session, a `file:line` the agent mentions opens that line.
+    <FileLinks.Provider value={session.kind === 'coding' ? session.id : null}>
+      {items.map((item) => {
+        switch (item.type) {
+          case 'user':
+            return <UserMessage key={item.key} event={item.event} sessionId={session.id} />;
+          case 'assistant':
+            return <AssistantMessage key={item.key} text={item.text} ts={item.ts} streaming={item.streaming} canSpeak={canSpeak} />;
+          case 'reasoning':
+            return <Reasoning key={item.key} text={item.text} streaming={item.streaming} />;
+          case 'tools':
+            return <ToolGroup key={item.key} calls={item.calls} streaming={trace.streaming.tool} active={isActive(session.state)} />;
+          case 'permission':
+            return <Permission key={item.key} session={session} event={item.event} decision={item.decision} keys={keys} />;
+          case 'question':
+            return <Question key={item.key} session={session} event={item.event} answer={item.answer} keys={keys} />;
+          case 'aside':
+            return <Aside key={item.key} question={item.question} answer={item.answer} error={item.error} streaming={item.streaming} />;
+          case 'error':
+            return (
+              <div key={item.key} className="tcard tcard-error" role="alert">
+                <div className="tcard-title">
+                  <Icon name="alert" size={18} />
+                  <span>Error</span>
+                </div>
+                <div className="tcard-text">{item.event.data.message}</div>
+              </div>
+            );
+          case 'note':
+            return (
+              <div key={item.key} className="note">
+                {item.text}
+              </div>
+            );
+          case 'output':
+            return (
+              <div key={item.key} className="command-output">
+                <b>/{item.command}</b>
+                <pre>{item.text}</pre>
+              </div>
+            );
+          case 'raw':
+            return <RawRow key={item.key} event={item.event} />;
+        }
+      })}
+    </FileLinks.Provider>
+  );
+});

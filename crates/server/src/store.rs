@@ -1,0 +1,589 @@
+//! All SQL lives here, so the rest of the server deals in plain structs.
+
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::Serialize;
+use serde_json::Value;
+use shepherd_protocol::{Event, SessionKind, SessionSpec, WorkerInfo, kind};
+
+type Sql<T> = rusqlite::Result<T>;
+
+// ---------------------------------------------------------------------------
+// meta
+// ---------------------------------------------------------------------------
+
+pub fn meta_get(conn: &Connection, key: &str) -> Sql<Option<Vec<u8>>> {
+    conn.query_row("SELECT value FROM meta WHERE key = ?1", [key], |row| row.get(0)).optional()
+}
+
+pub fn meta_set(conn: &Connection, key: &str, value: &[u8]) -> Sql<()> {
+    conn.execute("INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value", params![key, value]).map(drop)
+}
+
+pub fn meta_delete(conn: &Connection, key: &str) -> Sql<()> {
+    conn.execute("DELETE FROM meta WHERE key = ?1", [key]).map(drop)
+}
+
+/// How many entries the security log keeps.
+pub const AUDIT_KEEP: u32 = 10_000;
+
+/// Record a security-relevant action. What is recorded can come from
+/// outside (a host name, a worker id), so every field is plain text of
+/// bounded length, and the log prunes itself.
+pub fn audit(conn: &Connection, actor: &str, action: &str, detail: &str) -> Sql<()> {
+    let plain = |text: &str, max: usize| -> String { text.chars().filter(|c| !c.is_control()).take(max).collect() };
+    conn.prepare_cached("INSERT INTO audit (ts, actor, action, detail) VALUES (?1, ?2, ?3, ?4)")?.execute(params![
+        shepherd_protocol::now_ms(),
+        plain(actor, 80),
+        plain(action, 60),
+        plain(detail, 300)
+    ])?;
+    if conn.last_insert_rowid() % 500 == 0 {
+        audit_prune(conn, AUDIT_KEEP)?;
+    }
+    Ok(())
+}
+
+/// Keep the audit log bounded: drop everything but the newest `keep` rows.
+pub fn audit_prune(conn: &Connection, keep: u32) -> Sql<()> {
+    conn.execute("DELETE FROM audit WHERE id <= (SELECT max(id) FROM audit) - ?1", [keep]).map(drop)
+}
+
+#[derive(Debug, Serialize)]
+pub struct AuditRow {
+    pub id: i64,
+    pub ts: i64,
+    pub actor: String,
+    pub action: String,
+    pub detail: String,
+}
+
+pub fn audit_recent(conn: &Connection, limit: u32) -> Sql<Vec<AuditRow>> {
+    conn.prepare_cached("SELECT id, ts, actor, action, detail FROM audit ORDER BY id DESC LIMIT ?1")?
+        .query_map([limit], |row| Ok(AuditRow { id: row.get(0)?, ts: row.get(1)?, actor: row.get(2)?, action: row.get(3)?, detail: row.get(4)? }))?
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// users, passkeys, logins
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize)]
+pub struct User {
+    pub id: String,
+    pub name: String,
+}
+
+pub fn owner(conn: &Connection) -> Sql<Option<User>> {
+    conn.query_row("SELECT id, name FROM users ORDER BY created_at LIMIT 1", [], |row| Ok(User { id: row.get(0)?, name: row.get(1)? })).optional()
+}
+
+pub fn user_insert(conn: &Connection, user: &User) -> Sql<()> {
+    conn.execute("INSERT INTO users (id, name, created_at) VALUES (?1, ?2, ?3)", params![user.id, user.name, shepherd_protocol::now_ms()]).map(drop)
+}
+
+#[derive(Debug, Clone)]
+pub struct Passkey {
+    pub credential_id: Vec<u8>,
+    pub user_id: String,
+    pub algorithm: i64,
+    pub public_key: Vec<u8>,
+    pub sign_count: u32,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PasskeyView {
+    /// base64url credential id.
+    pub id: String,
+    pub name: String,
+    pub created_at: i64,
+    pub last_used_at: Option<i64>,
+}
+
+pub fn passkey_insert(conn: &Connection, key: &Passkey, name: &str) -> Sql<()> {
+    conn.execute(
+        "INSERT INTO passkeys (credential_id, user_id, algorithm, public_key, sign_count, name, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![key.credential_id, key.user_id, key.algorithm, key.public_key, key.sign_count, name, shepherd_protocol::now_ms()],
+    )
+    .map(drop)
+}
+
+pub fn passkey_get(conn: &Connection, credential_id: &[u8]) -> Sql<Option<Passkey>> {
+    conn.query_row("SELECT credential_id, user_id, algorithm, public_key, sign_count FROM passkeys WHERE credential_id = ?1", [credential_id], |row| {
+        Ok(Passkey { credential_id: row.get(0)?, user_id: row.get(1)?, algorithm: row.get(2)?, public_key: row.get(3)?, sign_count: row.get(4)? })
+    })
+    .optional()
+}
+
+pub fn passkey_used(conn: &Connection, credential_id: &[u8], sign_count: u32) -> Sql<()> {
+    conn.execute(
+        "UPDATE passkeys SET sign_count = ?2, last_used_at = ?3 WHERE credential_id = ?1",
+        params![credential_id, sign_count, shepherd_protocol::now_ms()],
+    )
+    .map(drop)
+}
+
+pub fn passkey_list(conn: &Connection, user_id: &str) -> Sql<Vec<PasskeyView>> {
+    conn.prepare_cached("SELECT credential_id, name, created_at, last_used_at FROM passkeys WHERE user_id = ?1 ORDER BY created_at")?
+        .query_map([user_id], |row| {
+            Ok(PasskeyView {
+                id: shepherd_protocol::enc::b64(&row.get::<_, Vec<u8>>(0)?),
+                name: row.get(1)?,
+                created_at: row.get(2)?,
+                last_used_at: row.get(3)?,
+            })
+        })?
+        .collect()
+}
+
+pub fn passkey_ids(conn: &Connection, user_id: &str) -> Sql<Vec<Vec<u8>>> {
+    conn.prepare_cached("SELECT credential_id FROM passkeys WHERE user_id = ?1")?.query_map([user_id], |row| row.get(0))?.collect()
+}
+
+/// Delete a passkey unless it is the user's last one. Returns whether a row
+/// was removed.
+pub fn passkey_delete(conn: &Connection, user_id: &str, credential_id: &[u8]) -> Sql<bool> {
+    let removed = conn.execute(
+        "DELETE FROM passkeys WHERE credential_id = ?1 AND user_id = ?2 AND (SELECT count(*) FROM passkeys WHERE user_id = ?2) > 1",
+        params![credential_id, user_id],
+    )?;
+    Ok(removed > 0)
+}
+
+#[derive(Debug, Clone)]
+pub struct Login {
+    pub token_hash: [u8; 32],
+    pub user_id: String,
+    pub expires_at: i64,
+    /// The passkey that signed in; removing the passkey ends its logins.
+    pub credential_id: Option<Vec<u8>>,
+}
+
+pub fn login_insert(conn: &Connection, login: &Login, user_agent: &str) -> Sql<()> {
+    let now = shepherd_protocol::now_ms();
+    conn.execute(
+        "INSERT INTO logins (token_hash, user_id, created_at, expires_at, last_seen_at, user_agent, credential_id) VALUES (?1, ?2, ?3, ?4, ?3, ?5, ?6)",
+        params![login.token_hash, login.user_id, now, login.expires_at, user_agent, login.credential_id],
+    )
+    .map(drop)
+}
+
+pub fn login_all(conn: &Connection) -> Sql<Vec<Login>> {
+    conn.execute("DELETE FROM logins WHERE expires_at < ?1", [shepherd_protocol::now_ms()])?;
+    conn.prepare("SELECT token_hash, user_id, expires_at, credential_id FROM logins")?
+        .query_map([], |row| Ok(Login { token_hash: row.get(0)?, user_id: row.get(1)?, expires_at: row.get(2)?, credential_id: row.get(3)? }))?
+        .collect()
+}
+
+/// End every login made with one passkey.
+pub fn login_delete_by_credential(conn: &Connection, credential_id: &[u8]) -> Sql<()> {
+    conn.execute("DELETE FROM logins WHERE credential_id = ?1", [credential_id]).map(drop)
+}
+
+/// End every login but one ("sign out everywhere else").
+pub fn login_delete_others(conn: &Connection, keep: &[u8; 32]) -> Sql<usize> {
+    conn.execute("DELETE FROM logins WHERE token_hash <> ?1", [keep])
+}
+
+pub fn login_touch(conn: &Connection, token_hash: &[u8; 32], expires_at: i64) -> Sql<()> {
+    conn.execute("UPDATE logins SET last_seen_at = ?2, expires_at = ?3 WHERE token_hash = ?1", params![token_hash, shepherd_protocol::now_ms(), expires_at])
+        .map(drop)
+}
+
+pub fn login_delete(conn: &Connection, token_hash: &[u8; 32]) -> Sql<()> {
+    conn.execute("DELETE FROM logins WHERE token_hash = ?1", [token_hash]).map(drop)
+}
+
+// ---------------------------------------------------------------------------
+// workers
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct WorkerRow {
+    pub id: String,
+    pub name: String,
+    /// `remote` or `embedded`.
+    pub kind: String,
+    pub public_key: Vec<u8>,
+    pub info: WorkerInfo,
+    pub created_at: i64,
+    pub last_seen_at: Option<i64>,
+    /// The join key this worker registered with, if it used one.
+    pub join_key_id: Option<String>,
+}
+
+pub fn worker_all(conn: &Connection) -> Sql<Vec<WorkerRow>> {
+    conn.prepare("SELECT id, name, kind, public_key, info, created_at, last_seen_at, join_key_id FROM workers WHERE revoked_at IS NULL ORDER BY created_at")?
+        .query_map([], |row| {
+            Ok(WorkerRow {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                kind: row.get(2)?,
+                public_key: row.get(3)?,
+                info: serde_json::from_str(&row.get::<_, String>(4)?).unwrap_or_default(),
+                created_at: row.get(5)?,
+                last_seen_at: row.get(6)?,
+                join_key_id: row.get(7)?,
+            })
+        })?
+        .collect()
+}
+
+pub fn worker_upsert(conn: &Connection, worker: &WorkerRow) -> Sql<()> {
+    conn.execute(
+        "INSERT INTO workers (id, name, kind, public_key, info, created_at, last_seen_at, join_key_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(id) DO UPDATE SET name = excluded.name, info = excluded.info, last_seen_at = excluded.last_seen_at,
+            public_key = excluded.public_key, join_key_id = excluded.join_key_id",
+        params![
+            worker.id,
+            worker.name,
+            worker.kind,
+            worker.public_key,
+            serde_json::to_string(&worker.info).unwrap_or_default(),
+            worker.created_at,
+            worker.last_seen_at,
+            worker.join_key_id
+        ],
+    )
+    .map(drop)
+}
+
+/// Remove a worker and its projects. The row stays, marked: it is how a
+/// worker that was offline is recognised when it comes back, and told to
+/// uninstall itself (see [`worker_removed_key`]).
+pub fn worker_remove(conn: &Connection, id: &str) -> Sql<()> {
+    conn.execute("DELETE FROM projects WHERE worker_id = ?1", [id])?;
+    conn.execute("UPDATE workers SET revoked_at = ?2 WHERE id = ?1", params![id, shepherd_protocol::now_ms()]).map(drop)
+}
+
+/// The public key of a worker that was removed.
+pub fn worker_removed_key(conn: &Connection, id: &str) -> Sql<Option<Vec<u8>>> {
+    conn.query_row("SELECT public_key FROM workers WHERE id = ?1 AND revoked_at IS NOT NULL", [id], |row| row.get(0)).optional()
+}
+
+// ---------------------------------------------------------------------------
+// projects
+// ---------------------------------------------------------------------------
+
+/// A folder on a worker that coding sessions run in.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct ProjectRow {
+    pub id: String,
+    pub name: String,
+    pub worker_id: String,
+    /// The folder on the worker: absolute, as the worker resolved it.
+    pub dir: String,
+    pub created_at: i64,
+}
+
+pub fn project_all(conn: &Connection) -> Sql<Vec<ProjectRow>> {
+    conn.prepare("SELECT id, name, worker_id, dir, created_at FROM projects")?
+        .query_map([], |row| Ok(ProjectRow { id: row.get(0)?, name: row.get(1)?, worker_id: row.get(2)?, dir: row.get(3)?, created_at: row.get(4)? }))?
+        .collect()
+}
+
+/// Store a project; one that exists only takes the new name.
+pub fn project_upsert(conn: &Connection, project: &ProjectRow) -> Sql<()> {
+    conn.execute(
+        "INSERT INTO projects (id, name, worker_id, dir, created_at) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(id) DO UPDATE SET name = excluded.name",
+        params![project.id, project.name, project.worker_id, project.dir, project.created_at],
+    )
+    .map(drop)
+}
+
+pub fn project_delete(conn: &Connection, id: &str) -> Sql<()> {
+    conn.execute("DELETE FROM projects WHERE id = ?1", [id]).map(drop)
+}
+
+pub fn enrollment_insert(conn: &Connection, code_hash: &[u8; 32], name: &str, expires_at: i64) -> Sql<()> {
+    let now = shepherd_protocol::now_ms();
+    conn.execute("DELETE FROM enrollments WHERE expires_at < ?1 AND used_at IS NULL", [now])?;
+    conn.execute("INSERT INTO enrollments (code_hash, name, created_at, expires_at) VALUES (?1, ?2, ?3, ?4)", params![code_hash, name, now, expires_at])
+        .map(drop)
+}
+
+/// Atomically consume a code. Returns the name it was created with.
+pub fn enrollment_consume(conn: &Connection, code_hash: &[u8; 32], worker_id: &str) -> Sql<Option<String>> {
+    let now = shepherd_protocol::now_ms();
+    conn.query_row(
+        "UPDATE enrollments SET used_at = ?2, worker_id = ?3 WHERE code_hash = ?1 AND used_at IS NULL AND expires_at > ?2 RETURNING name",
+        params![code_hash, now, worker_id],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
+// ---------------------------------------------------------------------------
+// join keys
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Serialize)]
+pub struct JoinKey {
+    pub id: String,
+    pub name: String,
+    pub created_at: i64,
+    pub last_used_at: Option<i64>,
+    pub uses: u32,
+}
+
+pub fn join_key_insert(conn: &Connection, id: &str, key_hash: &[u8; 32], name: &str) -> Sql<()> {
+    conn.execute("INSERT INTO join_keys (id, key_hash, name, created_at) VALUES (?1, ?2, ?3, ?4)", params![id, key_hash, name, now()]).map(drop)
+}
+
+pub fn join_key_list(conn: &Connection) -> Sql<Vec<JoinKey>> {
+    conn.prepare_cached("SELECT id, name, created_at, last_used_at, uses FROM join_keys WHERE revoked_at IS NULL ORDER BY created_at")?
+        .query_map([], |row| Ok(JoinKey { id: row.get(0)?, name: row.get(1)?, created_at: row.get(2)?, last_used_at: row.get(3)?, uses: row.get(4)? }))?
+        .collect()
+}
+
+/// Count a use of a live key. Returns the key's id.
+pub fn join_key_use(conn: &Connection, key_hash: &[u8; 32]) -> Sql<Option<String>> {
+    conn.query_row(
+        "UPDATE join_keys SET uses = uses + 1, last_used_at = ?2 WHERE key_hash = ?1 AND revoked_at IS NULL RETURNING id",
+        params![key_hash, now()],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
+/// Returns whether a live key was revoked.
+pub fn join_key_revoke(conn: &Connection, id: &str) -> Sql<bool> {
+    Ok(conn.execute("UPDATE join_keys SET revoked_at = ?2 WHERE id = ?1 AND revoked_at IS NULL", params![id, now()])? > 0)
+}
+
+fn now() -> i64 {
+    shepherd_protocol::now_ms()
+}
+
+// ---------------------------------------------------------------------------
+// skills
+// ---------------------------------------------------------------------------
+
+/// A stored skill, or the stored changes to a shipped one (`None` = as shipped).
+#[derive(Debug, Clone)]
+pub struct SkillRow {
+    pub name: String,
+    pub description: Option<String>,
+    pub body: Option<String>,
+    pub enabled: bool,
+}
+
+pub fn skill_all(conn: &Connection) -> Sql<Vec<SkillRow>> {
+    conn.prepare("SELECT name, description, body, enabled FROM skills ORDER BY name")?
+        .query_map([], |row| Ok(SkillRow { name: row.get(0)?, description: row.get(1)?, body: row.get(2)?, enabled: row.get(3)? }))?
+        .collect()
+}
+
+pub fn skill_upsert(conn: &Connection, skill: &SkillRow) -> Sql<()> {
+    conn.execute(
+        "INSERT INTO skills (name, description, body, enabled, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(name) DO UPDATE SET description = excluded.description, body = excluded.body, enabled = excluded.enabled, updated_at = excluded.updated_at",
+        params![skill.name, skill.description, skill.body, skill.enabled, now()],
+    )
+    .map(drop)
+}
+
+pub fn skill_delete(conn: &Connection, name: &str) -> Sql<bool> {
+    Ok(conn.execute("DELETE FROM skills WHERE name = ?1", [name])? > 0)
+}
+
+// ---------------------------------------------------------------------------
+// sessions and events
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SessionRow {
+    pub id: String,
+    pub worker_id: String,
+    /// The project a coding session works in. `None` for Shepherd's own
+    /// conversations; a project that was removed since leaves its id behind.
+    pub project_id: Option<String>,
+    pub kind: SessionKind,
+    /// The orchestrator session that started or follows this one.
+    pub parent_id: Option<String>,
+    pub title: String,
+    pub title_locked: bool,
+    pub spec: SessionSpec,
+    pub state: String,
+    pub state_reason: Option<String>,
+    /// Model actually serving the session (may differ from `spec.model`).
+    pub model: Option<String>,
+    pub preview: String,
+    pub last_seq: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub reasoning_tokens: u64,
+    pub model_calls: u64,
+    /// Billed requests so far, when the backend reports them (premium requests for Copilot).
+    pub cost: f64,
+    /// Session total in nano AI credits, when the backend reports it.
+    pub credits_nano: u64,
+    /// Session total in US dollars, when the backend reports it.
+    pub cost_usd: f64,
+    pub context_tokens: u64,
+    pub context_limit: u64,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub archived_at: Option<i64>,
+}
+
+const SESSION_COLUMNS: &str = "id, worker_id, kind, parent_id, title, title_locked, spec, state, state_reason, model, preview, last_seq, \
+    input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, model_calls, cost, credits_nano, \
+    context_tokens, context_limit, created_at, updated_at, archived_at, cost_usd, project_id";
+
+fn session_from_row(row: &rusqlite::Row<'_>) -> Sql<SessionRow> {
+    let kind: String = row.get(2)?;
+    Ok(SessionRow {
+        id: row.get(0)?,
+        worker_id: row.get(1)?,
+        kind: if kind == "orchestrator" { SessionKind::Orchestrator } else { SessionKind::Coding },
+        parent_id: row.get(3)?,
+        title: row.get(4)?,
+        title_locked: row.get(5)?,
+        spec: serde_json::from_str(&row.get::<_, String>(6)?).unwrap_or_default(),
+        state: row.get(7)?,
+        state_reason: row.get(8)?,
+        model: row.get(9)?,
+        preview: row.get(10)?,
+        last_seq: row.get(11)?,
+        input_tokens: row.get(12)?,
+        output_tokens: row.get(13)?,
+        cache_read_tokens: row.get(14)?,
+        cache_write_tokens: row.get(15)?,
+        reasoning_tokens: row.get(16)?,
+        model_calls: row.get(17)?,
+        cost: row.get(18)?,
+        credits_nano: row.get(19)?,
+        context_tokens: row.get(20)?,
+        context_limit: row.get(21)?,
+        created_at: row.get(22)?,
+        updated_at: row.get(23)?,
+        archived_at: row.get(24)?,
+        cost_usd: row.get(25)?,
+        project_id: row.get(26)?,
+    })
+}
+
+pub fn session_all(conn: &Connection) -> Sql<Vec<SessionRow>> {
+    conn.prepare(&format!("SELECT {SESSION_COLUMNS} FROM sessions"))?.query_map([], session_from_row)?.collect()
+}
+
+pub fn session_upsert(conn: &Connection, s: &SessionRow) -> Sql<()> {
+    let kind = match s.kind {
+        SessionKind::Coding => "coding",
+        SessionKind::Orchestrator => "orchestrator",
+    };
+    conn.prepare_cached(&format!(
+        "INSERT INTO sessions ({SESSION_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)
+         ON CONFLICT(id) DO UPDATE SET
+            parent_id = excluded.parent_id, title = excluded.title, title_locked = excluded.title_locked, spec = excluded.spec,
+            state = excluded.state, state_reason = excluded.state_reason, model = excluded.model, preview = excluded.preview,
+            last_seq = excluded.last_seq, input_tokens = excluded.input_tokens, output_tokens = excluded.output_tokens,
+            cache_read_tokens = excluded.cache_read_tokens, cache_write_tokens = excluded.cache_write_tokens,
+            reasoning_tokens = excluded.reasoning_tokens, model_calls = excluded.model_calls, cost = excluded.cost,
+            credits_nano = excluded.credits_nano, context_tokens = excluded.context_tokens, context_limit = excluded.context_limit,
+            updated_at = excluded.updated_at, archived_at = excluded.archived_at, cost_usd = excluded.cost_usd"
+    ))?
+    .execute(params![
+        s.id, s.worker_id, kind, s.parent_id, s.title, s.title_locked, serde_json::to_string(&s.spec).unwrap_or_default(),
+        s.state, s.state_reason, s.model, s.preview, s.last_seq, s.input_tokens, s.output_tokens, s.cache_read_tokens,
+        s.cache_write_tokens, s.reasoning_tokens, s.model_calls, s.cost, s.credits_nano, s.context_tokens, s.context_limit,
+        s.created_at, s.updated_at, s.archived_at, s.cost_usd, s.project_id
+    ])
+    .map(drop)
+}
+
+pub fn session_delete(conn: &Connection, id: &str) -> Sql<()> {
+    conn.execute("DELETE FROM events_fts WHERE session_id = ?1", [id])?;
+    conn.execute("DELETE FROM events WHERE session_id = ?1", [id])?;
+    conn.execute("DELETE FROM sessions WHERE id = ?1", [id]).map(drop)
+}
+
+/// The searchable text of an event, if it has any.
+pub fn searchable_text(event: &Event) -> Option<String> {
+    let text = |key: &str| event.data.get(key).and_then(Value::as_str).filter(|s| !s.trim().is_empty());
+    match event.kind.as_str() {
+        kind::USER | kind::ASSISTANT | kind::REASONING => text("text").map(str::to_owned),
+        kind::ERROR => text("message").map(str::to_owned),
+        kind::QUESTION => text("question").map(str::to_owned),
+        kind::TITLE => text("title").map(str::to_owned),
+        kind::TOOL_START => {
+            // What was run and why; outputs are deliberately not indexed.
+            let args = event.data.get("args").filter(|a| !a.is_null()).map(Value::to_string).unwrap_or_default();
+            let mut out = format!("{} {} {}", text("name").unwrap_or_default(), text("intent").unwrap_or_default(), args);
+            truncate_chars(&mut out, 4000);
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+pub fn truncate_chars(text: &mut String, max_bytes: usize) {
+    if text.len() > max_bytes {
+        let mut cut = max_bytes;
+        while !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        text.truncate(cut);
+    }
+}
+
+/// Store events idempotently: a `(session, seq)` that exists is skipped.
+pub fn events_insert(conn: &Connection, session_id: &str, events: &[Event]) -> Sql<()> {
+    let mut insert = conn.prepare_cached("INSERT OR IGNORE INTO events (session_id, seq, ts, kind, data) VALUES (?1, ?2, ?3, ?4, ?5)")?;
+    let mut index = conn.prepare_cached("INSERT INTO events_fts (text, session_id, seq, kind) VALUES (?1, ?2, ?3, ?4)")?;
+    for event in events {
+        let added = insert.execute(params![session_id, event.seq, event.ts, event.kind, event.data.to_string()])?;
+        if added > 0
+            && let Some(text) = searchable_text(event)
+        {
+            index.execute(params![text, session_id, event.seq, event.kind])?;
+        }
+    }
+    Ok(())
+}
+
+fn event_from_row(row: &rusqlite::Row<'_>) -> Sql<Event> {
+    Ok(Event { seq: row.get(0)?, ts: row.get(1)?, kind: row.get(2)?, data: serde_json::from_str(&row.get::<_, String>(3)?).unwrap_or(Value::Null) })
+}
+
+/// Events with `seq > after`, oldest first.
+pub fn events_after(conn: &Connection, session_id: &str, after: u64, limit: u32) -> Sql<Vec<Event>> {
+    conn.prepare_cached("SELECT seq, ts, kind, data FROM events WHERE session_id = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3")?
+        .query_map(params![session_id, after, limit], event_from_row)?
+        .collect()
+}
+
+/// The `limit` events before `before` (exclusive), returned oldest first.
+pub fn events_before(conn: &Connection, session_id: &str, before: u64, limit: u32) -> Sql<Vec<Event>> {
+    let mut events: Vec<Event> = conn
+        .prepare_cached("SELECT seq, ts, kind, data FROM events WHERE session_id = ?1 AND seq < ?2 ORDER BY seq DESC LIMIT ?3")?
+        .query_map(params![session_id, before, limit], event_from_row)?
+        .collect::<Sql<_>>()?;
+    events.reverse();
+    Ok(events)
+}
+
+#[derive(Debug, Serialize)]
+pub struct SearchHit {
+    pub session_id: String,
+    pub seq: u64,
+    pub kind: String,
+    /// Matching text with the hits wrapped in `[` `]`.
+    pub snippet: String,
+    pub ts: i64,
+}
+
+pub fn search(conn: &Connection, fts_query: &str, session_id: Option<&str>, limit: u32) -> Sql<Vec<SearchHit>> {
+    conn.prepare_cached(
+        "SELECT f.session_id, f.seq, f.kind, snippet(events_fts, 0, '[', ']', ' … ', 24), e.ts
+         FROM events_fts f JOIN events e ON e.session_id = f.session_id AND e.seq = f.seq
+         WHERE events_fts MATCH ?1 AND (?2 IS NULL OR f.session_id = ?2)
+         ORDER BY rank LIMIT ?3",
+    )?
+    .query_map(params![fts_query, session_id, limit], |row| {
+        Ok(SearchHit { session_id: row.get(0)?, seq: row.get(1)?, kind: row.get(2)?, snippet: row.get(3)?, ts: row.get(4)? })
+    })?
+    .collect()
+}

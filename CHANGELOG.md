@@ -1,0 +1,309 @@
+# Changelog
+
+All notable changes to this project are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
+[Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+### Added
+
+- **Projects.** A project is a name, a folder and the worker the folder is
+  on. Add them under **Projects** (or from a worker's card, or while
+  starting a session), start sessions in them, rename and remove them. The
+  navigation and the board show the sessions of every project or of the one
+  you choose there, and each session says which project it is in. Sessions
+  you already had are sorted into projects made from the folders they ran
+  in. Shepherd works with projects too: "start a session in webshop".
+- **Uninstall a worker from the Workers page.** Press the bin on its card
+  and the worker stops and removes itself from its machine — service,
+  identity, session records and program; worktrees stay. One that is
+  offline is removed at once and uninstalls itself the next time it
+  connects. `shepherd-worker uninstall` on the machine now tells the server
+  as well, so the worker disappears from the list by itself.
+- **Conversations from the terminal.** A project brings in the Claude Code
+  and GitHub Copilot conversations held in its folder: the ones that were
+  there when it was added, and the ones started in a terminal later, with
+  their history, times and titles. Conversations not used for a week arrive
+  archived.
+- **Use the agent's CLI next to Shepherd.** Continue a conversation in a
+  terminal (`claude --resume`, `copilot --resume`) and what you do there
+  shows up in its session within seconds, marked "in the terminal"; the
+  next message from Shepherd continues from it. While a conversation is
+  open in another process, Shepherd waits for it to be closed there rather
+  than fork it.
+- `shepherd-worker join --project <folder>` adds folders as projects when a
+  machine joins: a dev container's workspace is a project from its first
+  start.
+
+### Changed
+
+- **One worker per machine.** A machine joins once and runs one worker, as
+  one service of its user (`shepherd-worker.service`), however many
+  projects it holds. The join command no longer has to be run in a project
+  folder, and a worker is named after its machine unless you name it.
+  `--root` now limits where a machine's projects may be. Workers that
+  joined earlier keep working, each with a project for the folder it
+  served.
+- **A session always runs in a project.** "Another folder…" is gone from
+  the new-session dialog: add the folder as a project (the dialog offers
+  it). A home directory or `/` cannot be a project.
+- Dev container instructions use `--project ${containerWorkspaceFolder}`
+  instead of `--root`.
+- Settings offer GitHub Copilot and Claude Code as the default agent for
+  coding sessions and for Shepherd, also when no worker online has one.
+- Messages from before today show their date as well as the time.
+
+### Fixed
+
+- A conversation that was open while some of its events were not pushed to
+  the browser could stay incomplete until the page was reloaded. It now
+  fetches what it misses.
+- The CI pipeline: lint with the latest Rust, release files handed between
+  jobs as artifacts (pull requests may not write the cache), a race in the
+  self-update test, and the voice tests in the end-to-end job run again.
+
+## [0.5.0] - 2026-11-27
+
+### Added
+
+- **Claude Code.** Workers with Claude Code installed offer it as an agent
+  next to GitHub Copilot: approvals, the agent's questions, side questions
+  (`/ask`), its slash commands, queued and steered messages, model and
+  reasoning changes, and what a session cost in dollars. Shepherd can run
+  on Claude Code too. Choose the default agent for coding sessions and for
+  Shepherd under **Settings → Models**. Sign Claude Code in on the machine
+  with `claude auth login`, or give the worker `CLAUDE_CODE_OAUTH_TOKEN`.
+- **Archive what is done in one step.** Point at a session in the
+  navigation or on the board and press the archive button, press `e` in a
+  session (you go on to the next one), or archive every finished session at
+  once: **Archive all** next to "Done" in the navigation, **Archive done**
+  on the board. Sessions that are still busy are left alone, and the notice
+  offers **Undo**. Shepherd can archive sessions too ("archive the finished
+  ones").
+- **A choice of speech recognition** under **Settings → Voice**: Parakeet
+  0.6B v3 understands 25 European languages and is the most accurate.
+
+### Changed
+
+- **Speech recognition is NVIDIA Parakeet.** The default, Parakeet 110M,
+  is more accurate than before and runs live on about 5% of one CPU core;
+  voice as a whole now needs about 570 MB of memory instead of 800 MB. The
+  new model (136 MB) downloads by itself the next time voice starts, and the
+  old one is removed.
+- **Spoken messages are answered in plain speech.** In a live voice
+  conversation every agent — not only Shepherd — knows the message was
+  spoken and answers without code or Markdown; once you type again, normal
+  answers are back.
+- **Skill descriptions are one simple sentence**: what the skill is about
+  and when to use it. The shipped skills were rewritten that way; a
+  description of two sentences is refused.
+- The group of finished sessions in the navigation is called **Done**.
+
+### Fixed
+
+- A session that finished very quickly could keep showing "Working" until
+  the page was reloaded.
+
+## [0.4.0] - 2026-11-27
+
+### Added
+
+- **Side questions.** `/ask <question>` is answered from the conversation
+  as it stands, without becoming part of it: the agent does not remember
+  the question or its answer. It works while the agent is busy.
+- **Reviews.** Comment on lines in **Changes** (point at a line and press
+  the plus) and in **Files** (click a line number, or select lines and press
+  Ctrl+Shift+M). **Review** collects the comments and sends them to the
+  agent as one message that names the file and line of each. A `file:line`
+  in a message opens that line.
+- **Skills for Shepherd.** Under **Skills**: the instructions Shepherd reads
+  for particular kinds of work (handing over work, reviewing, shipping,
+  running things in parallel, giving an overview). Change them, switch them
+  off, or write your own; Shepherd uses them from its next message.
+- **Settings for models.** A default model and reasoning effort for coding
+  sessions and for Shepherd. Shepherd can now also choose the reasoning
+  effort of a session it starts.
+- **Standing instructions for Shepherd**, and a context limit beyond which
+  its conversation is compacted.
+- **Proxy support.** `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY` are used by
+  workers (their link to the server and their updates), by the server
+  (updates, voice models) and by the agents. The server's proxy can be set
+  under **Settings → Network**; a worker takes `--proxy` or its environment
+  when it joins and remembers it.
+- **Join key in `.env`.** A dev container can read its join key from the
+  project's git-ignored `.env`: `shepherd-worker join --env-file <file>`.
+  The Workers page shows both ways.
+- **Keyboard.** Ctrl/⌘ K finds sessions and actions; `?` lists the
+  shortcuts (new session, next and previous session, go to a page, the
+  views of a session, stop, queue, approve, …). The up arrow brings back
+  earlier messages.
+- **Sign out everywhere else**, under Settings → Passkeys, where the
+  passkey you are signed in with is now marked.
+
+### Changed
+
+- **A new look.** Blue on neutral surfaces instead of green, in the dark
+  and the light theme, and a pass over the whole UI: dialogs open in the
+  middle of the window, toolbars stay on one row, notices no longer cover
+  the message box.
+- **Starting a session shows the model and its reasoning**, set to your
+  defaults, instead of hiding them behind "Options".
+- **Shepherd passes on what you asked for.** It no longer adds plans, test
+  routines and reporting rules to a session's instructions: what and why,
+  not how.
+- **Shepherd's context stays small.** Its tools answer briefly and give
+  detail on request (a diff is the list of files until one file is asked
+  for), session updates carry how the turn ended, and its instructions are
+  no longer stored with every conversation.
+- **The one-time code of "Add worker" is no longer in the address**:
+  `curl … /join.sh | sh -s -- --code <code>`. Addresses end up in proxy
+  logs; arguments do not.
+- **Live voice uses the page's own connection** instead of a WebSocket, so
+  it works wherever the app itself works.
+- `/ask` now asks a side question; the command that makes the agent ask
+  before running tools is `/confirm`.
+- An agent's question shows its options one per row, in full, and the
+  number keys pick one.
+- A review in the making is kept in the browser: it outlives its tab and
+  is the same in every tab.
+
+### Fixed
+
+- Live voice failing with "WebSocket connection failed" on networks where
+  a second connection does not get through.
+- The `/help` dialog (and any dialog with long lines) opening off centre.
+- Long answer options of an agent's question being cut off.
+
+### Security
+
+- Shepherd can only approve tool requests after you allow it in Settings,
+  and while it answers a session update it only acts on the session that
+  update is about. What sessions and workers report is stripped of anything
+  that could pass for an instruction.
+- Saving a file from the browser can no longer be redirected by a link
+  planted in the repository, and `.git` cannot be reached through a link.
+- The worker link refuses browsers, bounds what a stranger can send before
+  signing in, and caps message sizes. A worker only accepts a plain
+  `http://` server on its own machine unless started with `--insecure`.
+- A worker's join key is removed from the environment of the agents it
+  starts. A worker limited to folders stays limited when one of them is
+  missing.
+- Removing a passkey signs out the device that used it, and a sign-in that
+  ends — from that browser or from another — also ends the live updates
+  and the voice conversation it had open.
+- API answers are never cached; HTTPS installs send
+  `Strict-Transport-Security`.
+
+## [0.3.0] - 2026-11-27
+
+The project is now called **Coding Shepherd** (it was Code Orchestrator).
+
+### Changed
+
+- **New name.** The server command is `shepherd`, the worker
+  `shepherd-worker`; settings are `SHEPHERD_*` in
+  `~/.config/coding-shepherd/shepherd.env` and data lives in
+  `~/.local/share/coding-shepherd`. Rerunning the installer moves an existing
+  Code Orchestrator install over (service, settings, data).
+- **Material design, built around the conversation.** There is no header any
+  more: navigation is a drawer on the left, everything about the open session
+  (name, state, model, permissions, usage, the sessions it manages) is a
+  panel on the right, and both collapse to a rail. Light, dark or system theme.
+- **Starting a session asks two things**: what to do and where. The rest is
+  behind "Options".
+- **Live updates use the page's own connection** (a server-sent event stream
+  instead of a WebSocket), and the app keeps working by polling when they are
+  blocked. This fixes the page that loaded but kept saying "reconnecting".
+- The orchestrator is called **Shepherd**. One click opens its conversation;
+  the sessions it manages are listed next to it.
+- Workers and server now speak protocol version 2; workers update themselves.
+
+### Added
+
+- **Files**: browse a session's folder, edit text files with syntax colours
+  (JavaScript/TypeScript, Python, Rust, JSON, YAML, Markdown with preview,
+  CSV), view pictures, upload and download. Big and binary files are not
+  opened, only offered for download.
+- **Slash commands** in the message box: the app's own (`/model`, `/stop`,
+  `/files`, `/rename`, `/new`, …) and the agent's (`/compact`, `/review`,
+  `/usage`, … for GitHub Copilot), in one menu.
+- **Multi-line messages**: the message box grows; Shift+Enter breaks the
+  line (or make Enter do that in Settings).
+- **Join keys for dev containers**: a reusable key lets machines add
+  themselves as workers every time they start, under their project's name,
+  without anyone opening a terminal. A rebuilt container comes back as the
+  same worker.
+- **Sign in to GitHub Copilot from the Workers page** (device code), instead
+  of running `copilot login` in a terminal on each machine. A token in
+  `COPILOT_GITHUB_TOKEN` works too.
+- A worker limited to a project folder (`--root`) starts sessions there by
+  default, so "start a session on webshop" needs no path.
+- **Updates**: Settings shows the running version, whether a newer release
+  exists and what changed; `shepherd update` (or "Update now" for a personal
+  install) installs it, and workers follow the server's version by
+  themselves. "What's new" shows this changelog.
+- `shepherd join-key`, `shepherd update`, `shepherd-worker join` (safe to
+  run at every start) and `shepherd-worker update`.
+
+### Fixed
+
+- A worker no longer keeps reporting "not signed in" after you signed the
+  Copilot CLI in on that machine.
+- Start-up bookkeeping of newer Copilot CLI versions (including the whole
+  system prompt) is no longer stored in every trace.
+- A session created or changed from the UI shows up at once, even when live
+  updates are not connected.
+
+
+## [0.2.0] - 2026-11-27
+
+### Changed
+
+- The installer now sets Code Orchestrator up as a personal application:
+  without root it installs into `~/.local` and runs the server as a systemd
+  user service of your account, with settings in
+  `~/.config/code-orchestrator/orch.env` and data in
+  `~/.local/share/code-orchestrator`. It enables lingering so the server runs
+  without a login session.
+- The system-wide service is now opt-in with `--system` (replaces
+  `--service`); `--no-service` installs only the binaries.
+
+### Added
+
+- `orch` reads `~/.config/code-orchestrator/orch.env`, so `orch token` and
+  `orch enroll` work without options for a personal install. `orch enroll`
+  defaults the public URL like the server does.
+
+### Fixed
+
+- Workers trust the machine's CA store as well as the public CAs, so they
+  can connect to a server whose certificate comes from a private CA.
+
+## [0.1.0] - 2026-11-27
+
+First public release.
+
+### Added
+
+- Server (`orch`) with an embedded web UI, REST API and live WebSocket
+  updates, storing every session event in SQLite with full-text search.
+- Workers (`orch-worker`) that run GitHub Copilot CLI sessions on any Linux
+  machine and mirror them to the server without gaps or duplicates, across
+  disconnects and restarts.
+- One-line worker enrollment (`curl … | sh`) with a single-use code, an
+  Ed25519 key pair per worker and mutual challenge–response authentication.
+  `orch enroll` prints such a command from the server's terminal.
+- Several workers per user, each confined to its own directories:
+  `sh -s -- --dir <path> --root <path>` after the install command.
+- Steering: reply, queue, inject into a running turn, stop, switch model,
+  approve or deny tool requests, answer agent questions.
+- Diffs (uncommitted, since session start, branch versus base) and optional
+  per-session git worktrees.
+- The orchestrator agent: a built-in session with tools to start, follow,
+  search, steer and stop sessions on every worker.
+- On-device voice: dictation, read-aloud and hands-free conversation with
+  small local speech models.
+- Passkey-only sign-in, audit log, and security headers.
+- Static Linux binaries for x86_64 and aarch64, an install script with an
+  optional systemd service, and CI that runs every test on each change.

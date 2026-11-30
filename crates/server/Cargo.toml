@@ -1,0 +1,29 @@
+[package]
+name = "shepherd-server"
+description = "Coding orchestrator: web UI, API, session store and built-in orchestrator agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+build = "build.rs"
+
+[[bin]]
+name = "shepherd"
+path = "src/main.rs"
+
+[features]
+default = ["voice"]
+# On-device speech-to-text and text-to-speech (pulls in ONNX Runtime).
+voice = ["dep:shepherd-voice"]
+
+[dependencies]
+shepherd-protocol.workspace = true
+shepherd-worker.workspace = true
+shepherd-voice = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+futures-util.workspace = true
+ring.workspace = true
+salvo = { version = "1.2", default-features = false, features = ["server", "server-handle", "http1", "websocket", "cookie"] }
+rusqlite = { version = "0.43", features = ["bundled", "fallible_uint"] }

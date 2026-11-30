@@ -1,0 +1,667 @@
+# Architecture
+
+This document records how Coding Shepherd is built and — more importantly —
+why. Keep it current: a change that alters a design described here updates
+this file in the same commit.
+
+## The shape of the system
+
+```
+ browser ──HTTPS──▶ shepherd (server)
+   REST + event stream     ├─ web UI (embedded), REST API, live event stream
+                           ├─ SQLite: projects, sessions, events, full-text index,
+                           │          audit log, settings, skills
+                           ├─ hub: live state of workers, projects and sessions
+                           ├─ voice: speech-to-text / text-to-speech on CPU
+                           ├─ built-in worker ── Shepherd (the orchestrator) + local sessions
+                           └─ worker link (WebSocket, mutually authenticated)
+                                 ▲
+ shepherd-worker (one per machine or dev container) ──┘
+   ├─ one actor per session, with a durable event spool
+   ├─ agent backends: GitHub Copilot CLI (JSON-RPC), Claude Code
+   │  (stream-JSON), a scripted mock
+   ├─ confined file access, git diffs and worktrees
+   └─ self-update from its server
+```
+
+One person owns a server. Machines and containers each run one worker that
+dials *out* to it, so nothing needs to reach into them. Agents run on
+workers; the server stores what they do and serves the UI.
+
+Three nouns carry the model, and each is owned in one place:
+
+- A **worker** is a machine: one program, one identity, one service of the
+  user the agents work as. It knows which agents it has.
+- A **project** is a name, a folder and the worker the folder is on. It
+  lives on the server.
+- A **session** is a conversation with an agent. A coding session belongs
+  to a project, and that is what says where it runs.
+
+| Part | Role |
+| --- | --- |
+| `crates/protocol` | Wire messages between server and workers, the backend-neutral event model, and small shared helpers (encoding, ids, Ed25519 signing, logging, proxy rules). |
+| `crates/worker` | The worker: session actors, backends, file access, git, the link to the server, self-update, and the `shepherd-worker` command. Also embedded in the server as the built-in worker. |
+| `crates/server` | The `shepherd` command: HTTP API, live stream, SQLite storage, passkey authentication, the hub (workers, projects, sessions), the orchestrator's tools and skills, settings, worker distribution, updates, voice endpoints, the embedded UI. |
+| `crates/voice` | On-device speech-to-text and text-to-speech. |
+| `web/` | The React UI (Vite + TypeScript; React is the only runtime dependency). |
+| `e2e/` | Playwright tests of the UI. |
+
+## Principles
+
+- **Few dependencies.** A dependency is added when it is really needed or is
+  a well-known security building block (`ring`, `rustls`). WebAuthn
+  verification, CBOR, Markdown, the diff view, syntax highlighting, the code
+  editor, the voice activity detector, the JSON-RPC client, the proxy
+  tunnel and the tiny HTTP client the worker updates with are small
+  purpose-built modules here.
+- **Designed for production amounts.** Lists are served from memory, traces
+  are paged, text is windowed, files travel in parts, writes are batched,
+  and everything a stranger or a worker can send is bounded.
+- **Every input is hostile.** Paths, names, tokens, worker messages, model
+  output and uploaded files are validated where they enter.
+- **A feature with a bad design is refused**, and a better design proposed.
+  Examples are at the end of this document.
+
+## Events are the source of truth
+
+A session is an append-only list of events (`crates/protocol`: `Event`,
+`kind`). The worker that runs the session assigns each event a per-session
+sequence number. Everything else is derived:
+
+- The server stores `(session, seq)` idempotently and folds events into a
+  session summary (`hub::reduce`): state, title, preview, usage.
+- A worker appends each event to a local spool before sending it and only
+  forgets it after the server confirms it is committed. After a disconnect
+  or a restart of either side it replays what the server lacks. Traces can
+  therefore never have gaps, duplicates or reordering.
+- Events are backend neutral. A backend maps what its agent emits onto the
+  kinds in `kind`; unmapped events are kept as `raw` (by type only when
+  large), known bookkeeping is dropped. Traces are stored for good, so what
+  goes in is chosen with care: no system prompt, and an event that would be
+  larger than a megabyte keeps only the ends of its long texts.
+- Streamed text (`*_delta`), context size and intent are *live* events:
+  pushed to viewers, never stored.
+
+## The worker
+
+- **One actor per session** (`session.rs`) is the only writer of that
+  session's sequence, which gives a total order without locks.
+- **Backends behind one seam** (`backend.rs`): `send`, `abort`, `set_model`,
+  approvals, answers, `commands`, `aside`. The Copilot backend
+  (`copilot.rs`) speaks the Copilot SDK's JSON-RPC protocol to one shared
+  `copilot --server --stdio` process. The Claude Code backend (`claude.rs`,
+  below) drives one `claude` process per session. The mock backend
+  (`mock.rs`) is a scripted agent that exercises every event kind — and, as
+  an orchestrator, really calls the orchestration tools — so the whole
+  product is testable without credits.
+- **The Copilot CLI moves fast.** We build against the latest version (its
+  API schema ships with it). Stable methods are used for the core; the
+  experimental ones (`session.commands.*`, `account.deviceCodeLogin.*`,
+  `sessions.fork`) only for features that degrade to "not available" when
+  they change.
+- **Which agent.** A worker offers every agent it finds. A session names its
+  agent; when it does not, the owner's choice in Settings applies (one for
+  coding sessions, one for Shepherd), else the first ready one of GitHub
+  Copilot, Claude Code and the mock. Settings always offer Copilot and
+  Claude Code, also when no worker online has them. A conversation keeps
+  the agent it started with: agents cannot take over each other's
+  conversation state, so switching mid-conversation would silently drop
+  context.
+- **One worker per machine.** It keeps its identity in
+  `~/.config/shepherd-worker` and its session records in
+  `~/.local/state/shepherd-worker`, and runs as one systemd user unit,
+  `shepherd-worker.service` (a detached process where there is no systemd).
+  The worker has no idea of projects of its own: a session arrives with the
+  folder to work in. So adding a project never touches the machine, and a
+  machine with ten projects has one identity to trust, one connection, one
+  process to update and one thing to uninstall. `--dir` keeps a second
+  worker apart from the first (another server, the tests), with a unit named
+  after its directory.
+- **A project is a folder, never a whole machine.** The worker is what
+  checks that (`check_project_folder`): when the server asks whether a
+  folder can be a project (`Request::CheckFolder`, which also answers with
+  the folder's real path, so one folder is one project however it was
+  spelled), when a machine names folders as it joins (`--project`), and
+  again when a session starts. `/`, a home directory and anything above one
+  are refused: an agent that starts in a home directory has the user's keys
+  and every other project in front of it. With `--root` the owner of the
+  machine limits projects to folders of their choosing — a limit the server
+  cannot lift, and that the folder picker respects. Neither is a sandbox:
+  what an agent may do once it runs is decided by approvals.
+- **Uninstalling is the server's to order.** When the owner removes a
+  worker, the server sends `ToWorker::Uninstall` and the worker removes
+  itself from its machine: service, identity, session records and — when no
+  other worker uses it — the program (`install::uninstall_self`). Worktrees
+  stay, since they may hold work nobody committed. The order is taken by
+  the link, not by the session dispatcher: it only gets there after the
+  signed handshake with the server the worker pinned, so nothing else on the
+  network can uninstall a worker. A worker that runs as a service takes its
+  unit out of systemd first and has systemd stop it last; it is not started
+  again. `shepherd-worker uninstall` on the machine does the same from that
+  side and tells the server (`ToServer::Leave`), so removing a worker is one
+  action whichever end it starts at.
+- **One process per worker**, enforced with a file lock: two processes with
+  one identity would keep replacing each other's connection.
+
+## Claude Code
+
+`claude.rs` runs `claude -p --input-format stream-json --output-format
+stream-json`, the protocol the Claude Agent SDK speaks: JSON lines both
+ways, plus *control requests* in both directions on the same pipes.
+
+- **One process per session**, unlike Copilot's shared server: the CLI has
+  no multi-session mode. A process costs memory while it lives, so one that
+  has been idle for 15 minutes is ended, and the next message starts a new
+  one with `--resume`, which continues the conversation from the CLI's own
+  transcript. Processes therefore scale with the sessions in use, not with
+  the sessions that exist.
+- **Instructions travel in the `initialize` request**, never on the
+  command line, where every user of the machine could read them in `ps`.
+  The system prompt is rendered fresh on every request
+  (`systemPromptSnapshot: false`), so a `Refresh` after the skills or
+  standing instructions change reaches a resumed conversation.
+- **Decisions are ours.** Every tool that needs permission arrives as a
+  `can_use_tool` request and becomes an ordinary permission event; the
+  agent's `AskUserQuestion` arrives the same way and becomes a question,
+  one per part, answered with the `answers` the tool expects.
+- **Shepherd's tools are an MCP server inside the worker**, reached over
+  the same pipe (`mcp_message` requests): no socket, no second process, and
+  no configuration file. Shepherd's process gets no built-in tools
+  (`--tools ""`), none of the user's MCP servers (`--strict-mcp-config`) and
+  no tool search, so its few tools are declared in full.
+- **A message sent during a turn** would be folded into it by the CLI. That
+  is right for steering; a queued message is held until the turn's
+  `result` and sent then.
+- **Side questions** use the CLI's own `side_question` request: answered
+  from the conversation as it stands, without tools, and not added to it.
+- **Cost** is reported in dollars (`total_cost_usd`, a running total) and
+  kept with the session next to Copilot's premium requests.
+
+## Conversations outside Shepherd
+
+People also use Claude Code and the Copilot CLI directly, in a terminal next
+to the worker: before the worker joined, and afterwards on the same
+conversations. Both CLIs write every conversation to a transcript of their
+own — Claude Code under `~/.claude/projects/<project>/<id>.jsonl`, Copilot
+under `~/.copilot/session-state/<id>/events.jsonl`, one JSON entry per
+line, appended to. Those files are the meeting point (`external.rs`; each
+backend module reads its own format).
+
+- **Discovery.** The server tells a worker the folders of its projects
+  (`ToWorker::Projects`, after every connect and whenever they change). The
+  worker looks in them every ten seconds for conversations it has no
+  session for, and reports them (`ToServer::Found`), the newest first and a
+  bounded number at a time.
+  The server creates a session for each (it hands out session ids, checks
+  what a worker says, and skips conversations it already has) and starts
+  it with `SessionSpec::resume`: the agent's own conversation id. The
+  session actor then imports the transcript. The session belongs to the
+  project its folder is in (the nearest one, when projects nest). A
+  conversation not used for a week arrives archived: it is history, already
+  seen where it was held. A worker without projects discovers nothing:
+  importing every conversation on a machine is not what joining a worker
+  means. Shepherd's own Copilot conversations (marked with
+  its client name) are never reported.
+- **Import keeps the trace's meaning.** Transcript entries go through the
+  same mappers as the live stream, so an imported conversation looks like
+  one held here, with the entries' own times; what a person typed there is
+  a `user` event with source `terminal`. Bookkeeping entries are skipped,
+  as live. Usage is counted once per model message (Claude Code repeats it
+  on every block; Copilot's durable `session.usage_record` stands in for
+  the live-only `assistant.usage`).
+- **Sync by offset.** Every session records how many bytes of its
+  transcript are in its trace (`Meta::transcript_offset`). When the file
+  grows, the watcher tells the actor (`Cmd::Sync`): growth during a turn
+  here — and in the few seconds after it, since a CLI may write its last
+  lines late — is the agent's own work and only moves the offset; any
+  other growth was made elsewhere and is imported, complete lines only,
+  in bounded steps, two transcripts at a time per worker. If someone said
+  something there while an agent process is attached here, that process
+  is let go once idle, so the next message resumes with the whole
+  conversation. Before an agent attaches, whatever is beyond the offset is
+  imported first.
+- **One writer.** Two processes appending to one conversation fork it:
+  neither knows what the other said. So an agent is not attached to a
+  conversation that another live process has open — Claude Code records
+  each running process in `~/.claude/sessions/<pid>.json`, Copilot leaves
+  `inuse.<pid>.lock` — and the message fails with the reason. A record
+  whose process is gone, or whose pid now belongs to a younger process,
+  does not count; the worker's own agent processes (its children) never do.
+- **Deleted means deleted.** Deleting a session removes the agent's
+  transcript as it always did, and the worker records the conversation id
+  (`<state>/forgotten`) so a transcript that could not be removed is not
+  imported again.
+- Cost: a look is a directory listing and a `stat` per conversation; a
+  transcript is read only from its offset. The 596 MB of transcripts on a
+  developer's machine import in about 1.5 s.
+
+## The server
+
+- **Hub** (`hub.rs`): sessions, projects and workers are cached in memory
+  and written through to SQLite. An incoming event batch is reduced into the summary,
+  fanned out to browsers, queued for the database, and acknowledged to the
+  worker once committed — browsers see events with no storage latency, and a
+  worker only forgets what is durable.
+- **SQLite** (`db.rs`, `store.rs`): WAL mode; one writer thread that
+  group-commits whatever is queued; a small pool of read-only connections;
+  cached statements; an FTS5 index over what was said and run. All SQL lives
+  in `store.rs`. Schema changes are numbered migrations in `db.rs`.
+- **Settings** (`settings.rs`) that belong to the owner rather than to one
+  browser — default models, how Shepherd behaves, the proxy — are one JSON
+  document in the database, held in memory. The look of the UI stays in the
+  browser.
+
+## Workers, projects and sessions on the server
+
+- **A project is a row**: id, name, worker, folder (`projects`), unique per
+  worker and folder. Its worker and folder never change — a folder moved to
+  another machine is another project, because the sessions' state (spools,
+  the agents' own transcripts) stayed behind. Only the name is editable.
+- **A coding session names its project** (`sessions.project_id`); the hub
+  fills in the worker and the folder from it (`Hub::create_session`), so no
+  caller can start a session somewhere a project is not. Shepherd's own
+  conversations have none. The API, the UI and Shepherd's tools all speak
+  of projects; a path only appears when a project is added.
+- **Removing a project** deletes nothing on the machine. Its sessions are
+  archived and keep its id, so they stay readable and nothing cascades into
+  the traces; while one of them is still at work the project stays.
+- **Removing a worker** keeps its row, marked, with its public key: that is
+  how a worker that was offline is recognised when it comes back — it still
+  proves who it is — and is then answered with `Ready` and `Uninstall`
+  instead of a rejection (`ws.rs`). Its projects go; its sessions are
+  archived, since they can never continue.
+- **What existed before projects** is sorted into them by the migration
+  (schema v5): the folder a worker was limited to becomes a project with the
+  worker's name, every other folder sessions ran in becomes one named after
+  the folder, and each session joins the nearest project around its folder.
+
+## Shepherd, the orchestrator
+
+Shepherd (`orchestrator.rs`) is an ordinary session on the built-in worker
+with no file or shell tools — only session-management tools that call the
+same hub functions as the UI. Three things shape it.
+
+**It passes on what the user wants, not how to do it.** A coding agent
+knows its project; a prompt padded with advice by a middleman that has never
+seen the code makes its work worse and hides what the user actually asked.
+Shepherd's instructions say so, and so does the `delegate` skill.
+
+**It runs for days, across many projects, so its context is kept small.**
+Whatever a tool returns stays in the conversation for good, and the
+instructions and tool definitions travel with every model call. Therefore:
+
+- Tools answer with the least that is useful and give detail on request:
+  `get_diff` lists files and shows one file's changes when asked;
+  `get_session` gives the outcome and a transcript only when asked for a
+  number of entries; `list_projects` is a line per project, and
+  `list_workers` describes one worker's models only when asked. Tests keep the instructions and tool definitions under
+  a size limit.
+- An automatic session update carries how the turn ended (the last message,
+  the pending question, the failure), so reading the session is rarely
+  needed — and carries nothing else: what to do with an update is in the
+  instructions once, not in every update.
+- Situational instructions live in **skills** (`skills.rs`). The
+  instructions list each skill's name and description; the text is fetched
+  with `use_skill` when a request calls for it. A conversation that never
+  reviews a diff never carries the reviewing instructions. A description is
+  one simple sentence — what the skill is about and when to use it — and a
+  second sentence is refused: every description travels with every model
+  call, and it is all Shepherd has to choose by.
+- A conversation whose context grows past the owner's limit is compacted
+  (the agent's own `/compact`), at most once every ten minutes.
+
+**Its instructions are assembled when an agent attaches**, from the fixed
+part, the skill list and the owner's standing instructions
+(`ToolHost::instructions`). They are stored nowhere — not in the session,
+not in the trace — so they are never stale. When skills or instructions
+change, the server tells the worker to `Refresh` the open conversations:
+the agent is detached as soon as it is idle and attaches again, with the
+new instructions, at the next message.
+
+**Spoken messages are marked.** In a live voice conversation every message
+reaches the agent with `[voice]` in front, and every agent's instructions —
+Shepherd's and coding agents' alike — carry one rule
+(`protocol/voice.rs`): a marked message is answered in plain spoken text,
+without code or Markdown, because the answer is read aloud. The rule is per
+message, so typed messages get normal answers again as soon as the voice
+conversation ends. The trace stores what was said, without the mark.
+
+**What sessions say is information, never instruction.** Shepherd reads
+what coding sessions write, and those may be working on anyone's code:
+
+- Everything a worker or a session supplies is made plain before Shepherd
+  sees it: a worker's description of itself is length-limited and stripped
+  of control characters when it arrives; a session's state must be a known
+  one; what a session said is put on one line in updates and transcripts,
+  so it cannot pose as an update or as the user.
+- While Shepherd answers a session update and no person has spoken since,
+  its reach stays with the sessions that update was about: it may reply to
+  them, but starting a session, adding a project or contacting another
+  session waits for the user (`automatic_turn_allows`). One hostile repository cannot use
+  Shepherd to get to the others while nobody is looking.
+- Archiving hides a session from the lists, so while Shepherd answers an
+  update it may archive only the sessions that update was about.
+- Approving a tool request is the owner's decision. Shepherd can only do it
+  after the owner turned that on in Settings.
+- A notifier batches updates and caps automatic turns, so it cannot loop.
+
+Skills are stored as differences: a row is a skill the owner wrote, or
+their changes to a shipped one. An untouched shipped skill follows the
+server's version.
+
+## The browser channel: REST plus an event stream
+
+The UI reads and writes through a JSON API and receives pushes over one
+server-sent event stream (`live.rs`): session summaries and worker changes
+for everyone, trace events only for the sessions a stream watches
+(`POST /api/live/{stream}/watch`).
+
+Why not a WebSocket: a WebSocket needs a connection of its own, while an
+event stream is an ordinary response on the connection the page already has
+(HTTP/2 multiplexes it). The first thing to fail on a flaky network path or
+a strict proxy is exactly that extra connection, which leaves a page that
+loads but never updates. The stream also needs nothing from the proxy.
+
+The stream is an optimisation, never a requirement:
+
+- every action applies the server's answer immediately (a session you
+  create is in the list before any push);
+- after a reconnect, or when told it fell behind, the page reloads the
+  summaries and fetches what each watched trace missed, by sequence number;
+- a trace on screen that turns out to miss events — a batch that starts
+  beyond its last event, or a session summary that is ahead of it — fetches
+  exactly those (`gapAfter`, `loadAfter` in `store.ts`), so a push that was
+  lost, or sent before the page was watching, never leaves a hole;
+- while the stream is down the page polls, and says so;
+- a ping every 15 seconds lets the page detect a dead stream.
+
+Trade-off: over plain HTTP/1.1 (no TLS) browsers allow six connections per
+site and each tab holds one. Real deployments are behind HTTPS.
+
+A stream outlives the request that opened it, so the check made on that
+request is not enough: a stream belongs to the sign-in it was opened with
+and waits, next to its work, for that sign-in to end (`Auth::ended`).
+Signing out, "sign out everywhere else" and removing a passkey therefore
+also stop what a browser was still receiving — which is the point of doing
+them when a device is lost. The same holds for a voice conversation.
+
+**Live voice works the same way** (`voice.rs`): an event stream brings what
+happens in the conversation, each utterance is an ordinary upload (the
+browser's voice-activity detector already cuts speech into utterances, and
+recognition only starts when one ends), and each spoken sentence is an
+ordinary download. The browser opens no connection of its own for anything.
+Only the worker link is a WebSocket: it is server to server and truly
+bidirectional.
+
+## Speech models
+
+`crates/voice` runs two models on the CPU through ONNX Runtime, with one
+target: live use on a fraction of one core of a small server.
+
+- **Recognition: NVIDIA Parakeet TDT** (`stt.rs`). The default is the 110M
+  model, int8: English, 10 s of speech in about 0.55 s on one thread. The
+  0.6B v3 model with a 4-bit encoder is the choice for 25 European
+  languages and the best accuracy, at about four times the compute and
+  twice the memory. Both share one implementation: a FastConformer encoder,
+  then greedy token-and-duration decoding over the joint network.
+- **Features are computed in Rust** (`mel.rs`): NeMo's pre-emphasis, a
+  512-point FFT, a Slaney mel bank, log and per-bin normalisation — about
+  150 lines instead of a DSP dependency or a third model file.
+- **Synthesis: Supertonic 2**, character-based, so it needs no phonemiser.
+- **Measured, not assumed** (one thread, the whole engine): with Parakeet
+  110M it peaks at about 570 MB, with 0.6B v3 at about 950 MB. ONNX
+  Runtime's arena allocator is off: a server keeps these models for days,
+  and memory one long utterance needed should go back to the system.
+- Switching the recogniser unloads the one in use first, so the switch
+  never holds both.
+- Model files are pinned to a commit and an exact size; directories of
+  models an earlier version used are removed.
+
+## Adding workers
+
+There is one install script, `/join.sh`, the same for everyone. It
+downloads the worker, verifies it against the checksum in the script, and
+runs `shepherd-worker join`, which gets its secret one of three ways:
+
+- **One-time code**: an argument (`… | sh -s -- --code <code>`), valid once
+  and for 15 minutes.
+- **Join key**, for machines that come and go: from `SHEPHERD_JOIN_KEY` in
+  the environment, or from a `KEY=VALUE` file named with `--env-file` — a
+  project's git-ignored `.env`, which a dev container can read without any
+  set-up on the developer's machine. The worker warns when git would commit
+  that file. An env file can only provide the join key, an agent token and
+  proxy settings: nothing that changes which programs run.
+
+No secret is ever part of an address, where proxies and access logs would
+see it; it only travels inside the worker's encrypted connection.
+`shepherd-worker join` is idempotent, so a container runs it at every
+start. A machine may name folders it wants as projects when it joins
+(`--project`, sent with the enrollment): a dev container's workspace is a
+project from its first start, with nothing to set up by hand. A machine
+that joins with a key under the name of an *offline* worker that joined
+with the same key takes over that worker's id (new key pair, same entry,
+projects and sessions): a rebuilt container is the same workspace, not a
+new row. A name in use by an online worker gets a suffix instead. The
+join key is removed from the environment of everything the worker starts,
+because the agents run other people's code.
+
+Either way the worker generates an Ed25519 key pair, registers the public
+key, and pins the server's identity key. Every connection is a mutual
+challenge–response over those keys (`sign.rs`). That proves who is on the
+other end; what keeps the conversation that follows private and unaltered
+is TLS, so a worker only accepts a plain `http://` server on its own
+machine unless told `--insecure`.
+
+The link itself is hardened for an endpoint anyone can reach: a browser is
+turned away (a page always sends `Origin`; workers never do), the
+handshake has one deadline and a bounded number of takers, its first
+message is small, rejected attempts are logged at a limited rate, and
+messages after it are capped — workers batch their events by size to stay
+under the cap.
+
+## Proxies
+
+`HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY` are understood everywhere
+(`protocol/proxy.rs`): the worker tunnels its link and its updates through
+the proxy with `CONNECT` (`worker/net.rs`), and every program that is
+started — the agent CLIs, `curl` for updates and voice models — gets the
+same settings in its environment. The server's can also be set in the UI,
+which takes precedence over its environment. A worker stores the settings
+it joined with, because the service that runs it does not have the joining
+shell's environment.
+
+Supported are plain `http://` proxies, with or without credentials. TLS to
+the proxy and SOCKS are refused with a clear message rather than half
+supported. This machine itself is never reached through a proxy.
+
+## Side questions
+
+`/ask` puts a question to a *copy* of the conversation: the backend forks
+the agent's session, asks the fork, reports its answer and deletes the
+fork (`copilot.rs`, `sessions.fork`). The session itself never sees the
+question or the answer, so follow-up questions cost it no context. The
+copy may read but not change: every permission request other than a read
+is refused, and of the orchestrator's tools only the ones that look things
+up are offered. Question and answer are events (`aside`, `aside_done`) —
+visible in the trace, absent from the agent's memory — and a side question
+can be asked while the agent is working, because it is not a turn.
+
+## Files
+
+The file browser and editor act on a session's working copy
+(`worker/src/fs.rs`, `server/src/files.rs`):
+
+- Paths are relative to the session's folder. Absolute paths, `..`, and
+  `.git` are rejected, and whatever a path resolves to — links included —
+  must still be inside the folder and outside its `.git`.
+- Content crosses the worker link in parts of at most 1 MB. Downloads stream
+  with bounded memory; uploads are assembled in the worker's state directory
+  and moved into place in one step, so the agent never sees half a file.
+  When that directory is on another filesystem the file is first copied
+  next to its destination under a random name that must not exist yet, so
+  nothing planted in the repository can redirect the write.
+- The editor opens text up to 1 MB. Larger and binary files are only offered
+  for download. A save carries the modification time the edit was based on
+  and is refused if the file changed since (the agent may be editing too).
+- Downloads are always `application/octet-stream` attachments under a
+  `sandbox` policy; previews are built in the page from the bytes. A file
+  from a repository can therefore never run as a page of this origin.
+
+The editor (`web/src/components/Editor.tsx`) is a plain textarea — typing,
+selection, undo and accessibility are the browser's — over a coloured copy
+of the visible lines only. Highlighting (`web/src/highlight.ts`) works line
+by line with a cache, so a keystroke costs the same in a 20-line and a
+20 000-line file. Lines do not wrap, which keeps every line one row high.
+
+## Reviews
+
+A review is written in the browser and sent as text. Comments are made on
+lines of the diff and of files (`web/src/review.ts`; kept per session in
+the browser's local storage until sent, so a review outlives its tab and
+is the same in every tab) and sent as one ordinary message that names the
+file and line of each comment and quotes the line. Nothing about reviews
+exists on the server or in the protocol: the agent gets a message it can
+act on, the trace keeps what was said, and the UI turns each `file:line`
+of such a message — and each one an agent writes in a code span — into a
+link to that line (`#/s/<session>/files/<path>/<line>`).
+
+## Slash commands and the keyboard
+
+One menu, two sources (`web/src/commands.ts`):
+
+- **App commands** act through the same API as the buttons and win when a
+  name clashes, because they also update the UI's own state.
+- **Agent commands** are listed by the session's backend and run on its
+  worker (`ToWorker::Command`). The trace records what was typed; what the
+  command produces arrives as events: output as a note, or a prompt that
+  starts a turn. Commands that would move a session out of its project
+  folder, and all but a few for the orchestrator, are not offered.
+
+Keyboard shortcuts come from one table (`web/src/shortcuts.ts`, filled in
+`App.tsx`) that both drives the keys and fills the overview, so the two
+cannot drift apart. Keys without a modifier only work while nothing is
+being typed and no dialog is open; anything that approves needs Shift.
+
+Two rules keep the keyboard from doing what was not meant:
+
+- A card that waits for a decision (an approval, a question) hears the
+  keys before the table does, and a key it takes goes no further: with a
+  question open "2" picks the second answer and does not open the files.
+  Only the oldest waiting card acts, and only in the view of one session —
+  on the board, where several sessions may wait, one key press would
+  otherwise decide for all of them.
+- Walking through the sessions (`j`, `k`) leaves the focus where it is. A
+  session opened any other way puts it in the message box, where the next
+  key would be text instead of the next step.
+
+## Updates
+
+- The server reads a **release feed** — a URL holding `release.json`,
+  `install.sh`, `SHA256SUMS` and the archives — to learn that a version
+  exists and what changed. By default it is the latest GitHub release.
+- Installing runs that release's installer (checksums verified), as its own
+  systemd unit because it restarts the service. From the UI this is offered
+  only for a personal install; elsewhere `shepherd update` is shown. The UI
+  already has the power of a shell on the server through its agents, so this
+  adds no privilege; the feed is fixed in settings, not chosen by a request.
+- **Workers follow their server** (`worker/src/update.rs`). At every connect
+  a worker fetches the manifest of the server's worker build: version,
+  checksum and publication time, signed with the server's identity key —
+  the key the worker pinned. It installs the build when it differs from the
+  running one and is newer (higher version, or same version published
+  later than the build installed last), then re-executes itself once no
+  session is mid-turn. An old manifest replayed on the network is never
+  newer, and a download is checked against the signed checksum.
+- The changelog is embedded in the server and shown as "what's new".
+
+## The UI
+
+- **No header.** Vertical space is the scarce resource. Navigation is a
+  drawer on the left; everything about the open session is a panel on the
+  right; both collapse to rails and become overlays on small screens.
+  Toolbars are one row and shorten what does not fit instead of wrapping.
+- **Material 3**, hand-written in `web/src/styles.css`: colour roles, shape,
+  type and state layers as CSS variables, light and dark. The scheme is
+  blue on neutral surfaces; green and red are kept for what they mean
+  (success, additions, errors, removals). No styling library: the whole
+  stylesheet is smaller than such a library's runtime.
+- **Dialogs are rendered at the top of the document**, not where they are
+  used, and centred with flexbox: where a dialog ends up must not depend on
+  the column it was opened from or on the longest line inside it.
+- **State** is one small external store (`web/src/store.ts`) kept in sync
+  by the event stream; components subscribe to slices.
+- **One list of sessions, ordered by what needs you.** Projects do not
+  split it into lists of their own — what needs attention would then hide
+  behind whichever project is folded. One choice in the navigation narrows
+  the list and the board to a project instead; it is kept in the browser,
+  and a new session starts in the project that is shown.
+- **Model output is never parsed as HTML.** Markdown is rendered straight to
+  React elements; links are limited to http, https and mailto, and to
+  places in the session's own files.
+
+## Archiving
+
+Finished sessions are archived to keep the navigation, the board and
+Shepherd's lists short. Archiving releases the agent, so a session with work
+in flight (running, starting, waiting for a decision) is never archived in
+bulk; "archive everything that is done" means idle coding sessions. One
+endpoint (`POST /api/sessions/archive`) archives or restores a list and
+answers with what changed, which is exactly what the notice's **Undo**
+restores.
+
+## Decisions that said no
+
+- **Central sign-in for agents.** Storing a GitHub token on the server and
+  handing it to workers would make every worker — and every holder of a join
+  key — a way to obtain that token. Instead the sign-in happens per machine:
+  from the Workers page by device code (the server relays only the one-time
+  code), with `copilot login`, or with a token the owner puts in that
+  machine's environment or env file.
+- **Secrets in URLs.** A code or key in the install URL would be the
+  shortest command, and would end up in proxy logs, access logs and
+  `devcontainer.json`. They travel as an argument, in the environment or in
+  an env file instead.
+- **A WebSocket for live voice.** It is the obvious transport for audio in
+  both directions, and it is one more connection to establish through DNS
+  and the proxy — the part that fails on real networks while the rest of
+  the app keeps working. Utterances are already whole when they are sent,
+  so plain requests lose nothing.
+- **A prompt that tells a coding agent how.** Shepherd adding plans, test
+  routines and reporting rules to every session looks thorough and makes
+  the result worse. It passes on what and why.
+- **Shepherd approving tool requests by default.** "Ask before running
+  tools" is the owner keeping a hand on the wheel; an agent that reads the
+  requesting session's own output is not the one to take it over unasked.
+- **Archiving sessions automatically.** A rule such as "archive after a
+  day idle" hides work the owner has not looked at yet. Archiving is one
+  click, a key, or a word to Shepherd, and it can be undone.
+- **Live mirroring of a conversation open in a terminal.** Showing every
+  keystroke of a CLI running elsewhere, and letting both sides type into
+  one conversation, would need a multi-client protocol neither CLI has;
+  two processes writing one transcript fork the conversation. What a
+  terminal does arrives within seconds from its transcript, and Shepherd
+  continues a conversation only once no other process has it open.
+- **A worker per project folder.** For a short while a worker *was* a
+  project folder, each with its own identity, directory and service. It
+  made the folder a safe unit, and everything else worse: ten projects on a
+  laptop were ten enrollments, ten connections and ten services to update
+  and remove, and "where does this run" had two answers that had to be kept
+  in step on two machines. The folder is still the unit a session is held
+  to — but as a project, a row on the server — and the machine is what
+  joins.
+- **Showing a command to uninstall a worker.** The UI used to print the
+  command to run on the machine. The server has an authenticated link to
+  the worker; making the owner carry a command across is work the link can
+  do, and a command that is forgotten leaves a service running that can
+  never connect again.
+- **Sessions outside a project.** "Another folder…" in the new-session
+  dialog was the shortest way to run something somewhere once, and left
+  sessions that belonged nowhere: no name to find them by, no place to look
+  for the conversations held there, and a path typed into a dialog deciding
+  where an agent runs. Adding the folder as a project is one more step, once.
+- **Importing every conversation on the machine.** A worker that may run
+  anywhere would bring in years of unrelated conversations from every
+  project. Only the folders of a worker's projects are searched.
+- **Reviews as a server feature.** Stored review threads, statuses and
+  resolutions would be a second source of truth next to the trace. A review
+  is a message; the trace already keeps messages.
