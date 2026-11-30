@@ -33,7 +33,10 @@ while [ $# -gt 0 ]; do
     shift
 done
 bin=$(cd "$bin" && pwd)
-[ -x "$bin/shepherd" ] && [ -x "$bin/shepherd-worker" ] || { echo "error: no shepherd binaries in $bin (run: cargo build --workspace)" >&2; exit 1; }
+if [ ! -x "$bin/shepherd" ] || [ ! -x "$bin/shepherd-worker" ]; then
+    echo "error: no shepherd binaries in $bin (run: cargo build --workspace)" >&2
+    exit 1
+fi
 
 port=${SHEPHERD_E2E_PORT:-7790}
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/shepherd-e2e.XXXXXX")

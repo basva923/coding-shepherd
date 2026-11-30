@@ -293,3 +293,23 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release create "$GITHUB_REF_NAME" release/* --title "Coding Shepherd $GITHUB_REF_NAME" --notes-file notes.md --verify-tag
+
+  # Keep the artifact storage small: once nothing needs the handed-over files
+  # any more, delete them instead of waiting for them to expire. A failed run
+  # keeps them (for a day) so that its failed jobs can be rerun; so do pull
+  # requests, whose token may be read-only.
+  tidy:
+    name: Delete the handed-over files
+    needs: [install, release]
+    if: >-
+      always() && github.event_name != 'pull_request' && needs.install.result == 'success'
+      && (needs.release.result == 'success' || !startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --jq '.artifacts[].id' |
+            while read -r id; do gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id"; done
