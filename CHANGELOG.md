@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-11-30
+
+### Fixed
+
+- **Changes that were cut off.** With more changes than fit the window, the
+  Changes view squeezed every file so that only its first line or so could be
+  seen. A file now takes the room its lines need and the list scrolls.
+
 ## [0.7.1] - 2026-11-30
 
 ### Changed

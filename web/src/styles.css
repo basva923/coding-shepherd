@@ -2350,7 +2350,10 @@ a.nav-item:hover {
   flex-direction: column;
   gap: 12px;
 }
+/* Never shrinks: clipping makes its minimum height 0, so with more changes
+   than fit the column would squeeze the files instead of scrolling. */
 .diff-file {
+  flex: none;
   border: 1px solid var(--outline-variant);
   border-radius: var(--radius-md);
   overflow: hidden;

@@ -1296,7 +1296,7 @@ dependencies = [
 
 [[package]]
 name = "shepherd-protocol"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "ring",
  "serde",
@@ -1305,7 +1305,7 @@ dependencies = [
 
 [[package]]
 name = "shepherd-server"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "futures-util",
  "ring",
@@ -1321,14 +1321,14 @@ dependencies = [
 
 [[package]]
 name = "shepherd-voice"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "ort",
 ]
 
 [[package]]
 name = "shepherd-worker"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "futures-util",
  "rustls",

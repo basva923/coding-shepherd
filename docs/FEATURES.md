@@ -142,7 +142,8 @@ here has an end-to-end test (named in brackets; `smoke` is
 ## Changes and reviews
 
 - Diff of uncommitted work, of everything since the session started, and of
-  the branch against its base, with a file list [changes, smoke].
+  the branch against its base, with a file list; the files are not squeezed
+  to fit, the list scrolls [changes, smoke].
 - Optional per-session git worktree, so several sessions can change one
   repository at once [smoke].
 - **Review**: comment on lines of the diff (added, unchanged and removed
