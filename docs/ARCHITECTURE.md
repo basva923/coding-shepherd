@@ -393,12 +393,18 @@ names and technical terms above all, and an agent that copies them does the
 wrong work. The same rule therefore tells every agent to go by what the
 user evidently meant and to ask when it cannot tell; Shepherd's own
 instructions add that what it hands to a session is the request put right,
-never the garbled text. And what Shepherd passes on while it answers a
-spoken message carries the mark too, visibly, in the session's trace: the
-session then knows that the request went through speech recognition and
-that its answer will be told, not shown. The server adds that mark
-(`passed_on` in `orchestrator.rs`, from which message started the turn),
-not the model: a session must be able to count on it.
+never the garbled text.
+
+**The mark only travels towards an agent.** A model that is sent `[voice]`
+in front of a message tends to write it in front of its reply, and into
+what it passes on. The rule asks it not to, and because a request to a
+model is not a guarantee, the mark is also taken off whatever comes back,
+in the two places everything passes: the worker's session actor, for every
+agent's replies, streamed and stored (`Unmark` and `unmarked` in
+`protocol/voice.rs`), and Shepherd's tools, for what it hands to a session.
+Only a mark in front is removed: further on, the same characters are
+something the agent is talking about. A session Shepherd starts gets a
+request and nothing about how it was made: its answer is read on a screen.
 
 **What sessions say is information, never instruction.** Shepherd reads
 what coding sessions write, and those may be working on anyone's code:
@@ -771,6 +777,12 @@ restores.
 - **A voice conversation that belongs to a page.** It was part of the
   message box, and ended when another session was opened — exactly when
   one asks Shepherd about a session and goes to look at it.
+- **Passing the mark of a spoken message on to coding sessions.** For one
+  release, what Shepherd handed over from a spoken request was marked
+  `[voice]`. The session then answered in spoken style, without code or
+  paths, an answer that is read on a screen; and marks showed up in
+  conversations. The mark says how to answer the person who is speaking,
+  so it stays between that person and the agent they speak to.
 - **A prompt that tells a coding agent how.** Shepherd adding plans, test
   routines and reporting rules to every session looks thorough and makes
   the result worse. It passes on what and why.

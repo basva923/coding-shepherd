@@ -245,6 +245,9 @@ pub struct Actor {
     next_seq: u64,
     state: Option<SessionState>,
     delta: Option<Delta>,
+    /// The reply being streamed, by message id: its start is held back
+    /// until it is clear that it is not the mark of a spoken message.
+    unmark: Option<(String, shepherd_protocol::voice::Unmark)>,
     /// Open questions, oldest first, so a plain reply can answer one.
     questions: Vec<String>,
     /// Detach the agent as soon as its turn is over (see [`Cmd::Refresh`]).
@@ -277,6 +280,7 @@ pub fn spawn(shared: Arc<Shared>, id: String, dir: PathBuf, meta: Meta, known_se
         spool,
         next_seq,
         delta: None,
+        unmark: None,
         questions: Vec::new(),
         refresh: false,
         importer: None,
@@ -452,6 +456,36 @@ impl Actor {
         self.set_state(SessionState::Error, Some(message));
     }
 
+    /// A complete reply of the agent, as it is stored and shown: without
+    /// the mark of a spoken message, which a model that is sent it tends to
+    /// repeat. Whatever the agent, its replies pass here.
+    fn said(&mut self, mut data: Value) -> Value {
+        self.unmark = None;
+        if let Some(text) = data.get("text").and_then(Value::as_str) {
+            let shown = shepherd_protocol::voice::unmarked(text);
+            if shown.len() != text.len() {
+                data["text"] = json!(shown);
+            }
+        }
+        data
+    }
+
+    /// A piece of a reply that is being streamed, likewise; `None` while
+    /// there is nothing to show yet.
+    fn saying(&mut self, mut data: Value) -> Option<Value> {
+        let id = data.get("id").and_then(Value::as_str).unwrap_or_default();
+        if self.unmark.as_ref().is_none_or(|(current, _)| current != id) {
+            self.unmark = Some((id.to_owned(), Default::default()));
+        }
+        let (_, unmark) = self.unmark.as_mut()?;
+        let shown = unmark.push(data.get("text").and_then(Value::as_str).unwrap_or_default());
+        if shown.is_empty() {
+            return None;
+        }
+        data["text"] = json!(shown);
+        Some(data)
+    }
+
     fn on_backend(&mut self, event: BackendEvent) {
         match event {
             BackendEvent::Persist { kind, data } => {
@@ -469,7 +503,13 @@ impl Actor {
                     self.save_meta();
                     return;
                 }
+                let data = if kind == kind::ASSISTANT { self.said(data) } else { data };
                 self.persist(kind, data);
+            }
+            BackendEvent::Live { kind: kind::ASSISTANT_DELTA, data } => {
+                if let Some(data) = self.saying(data) {
+                    self.live(kind::ASSISTANT_DELTA, data);
+                }
             }
             BackendEvent::Live { kind, data } => self.live(kind, data),
             BackendEvent::State(state, reason) => {

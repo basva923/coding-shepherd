@@ -248,8 +248,8 @@ here has an end-to-end test (named in brackets; `smoke` is
 - What was heard is not always what was said: every agent is told to go by
   what you evidently meant, and Shepherd passes a request on with misheard
   words put right, not copied [smoke].
-- What Shepherd passes on from something you said is marked `[voice]` in
-  the session, so that session knows it was spoken [shepherd, smoke].
+- The `[voice]` mark is for the agent only: it shows in no reply and in
+  nothing Shepherd passes on to a session [shepherd, smoke].
 - Speech recognition and synthesis run on the server's CPU, with models
   chosen under Settings → Voice: NVIDIA Parakeet 110M (English, light; the
   default) or Parakeet 0.6B v3 (25 languages) listens; Supertonic 2 (fast;

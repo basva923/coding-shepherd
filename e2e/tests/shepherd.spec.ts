@@ -1,7 +1,7 @@
 // Shepherd, the orchestrator: one conversation that starts, follows and
 // reports on coding sessions.
 import { expect, test } from '@playwright/test';
-import { api, makeRepo, projectFor, send } from '../support';
+import { api, makeRepo, projectFor, send, startSession } from '../support';
 
 test.describe('Shepherd', () => {
   test.describe.configure({ mode: 'serial' });
@@ -94,30 +94,27 @@ test.describe('Shepherd', () => {
     await expect(page.locator('.bubble').first()).toHaveText(/^think it through/);
   });
 
-  test('what it passes on from a spoken message is marked as spoken', async ({ page, request }) => {
+  test('the mark of a spoken message stays out of what it says and passes on', async ({ page, request }) => {
     const sessions = (await api(request, 'get', '/api/sessions')).sessions;
     const shepherd = sessions.find((s: any) => s.kind === 'orchestrator' && !s.archived_at);
-    // Said aloud (a live voice conversation sends what it heard this way).
-    await api(request, 'post', `/api/sessions/${shepherd.id}/messages`, { text: `in ${project} start: read the flock its rights`, source: 'voice' });
+    // Said aloud (a live voice conversation sends what it heard this way): the
+    // agent gets it with "[voice]" in front, and a model tends to repeat that.
+    await api(request, 'post', `/api/sessions/${shepherd.id}/messages`, { text: `in ${project} start: [voice] read the flock its rights`, source: 'voice' });
     await page.goto('/');
     await expect(page.locator('.bubble').filter({ hasText: 'read the flock its rights' })).toContainText('spoken');
     const panel = page.getByRole('complementary', { name: 'Session' });
     await panel.locator('.flock').getByRole('link', { name: /read the flock its rights/ }).click();
-    // The session is named after the request, not after the mark...
+    // What reaches the session is the request, without the mark.
     await expect(panel.getByRole('heading', { name: 'read the flock its rights', exact: true })).toBeVisible();
-    // ...and is told that the request was spoken: it went through speech
-    // recognition, and the answer will be told rather than shown.
-    await expect(page.locator('.bubble').first()).toHaveText(/^\[voice\] read the flock its rights/);
-    await expect(page.locator('.bubble').first()).toContainText('from Shepherd');
-    // Its instructions say what to make of a spoken message, mishearings included.
-    await expect(page.locator('.msg-assistant').filter({ hasText: 'You said: [voice] read the flock its rights' }).first()).toBeVisible();
+    await expect(page.locator('.bubble').first()).toHaveText(/^read the flock its rights/);
 
-    // What is typed next is passed on as it is.
-    await page.goBack();
-    await send(page, 'tell read the flock its rights: now in writing');
-    await expect(page.locator('.msg-assistant').filter({ hasText: 'Delivered to "read the flock its rights"' })).toBeVisible();
-    await panel.locator('.flock').getByRole('link', { name: /read the flock its rights/ }).click();
-    await expect(page.locator('.bubble').filter({ hasText: 'now in writing' })).toHaveText(/^now in writing/);
+    // Nor does a reply show it: this agent repeats a spoken message as it got it.
+    const session = await startSession(request, { cwd: makeRepo('parrot'), title: 'Parrot' });
+    await api(request, 'post', `/api/sessions/${session.id}/messages`, { text: 'parrot this back', source: 'voice' });
+    await page.goto(`/#/s/${session.id}`);
+    await expect(page.locator('.msg-assistant').filter({ hasText: 'parrot this back' })).toBeVisible();
+    await expect(page.locator('.msg-assistant').filter({ hasText: '[voice]' })).toHaveCount(0);
+    await api(request, 'delete', `/api/sessions/${session.id}`);
   });
 
   test('there is one Shepherd: a fresh conversation archives the one that was open', async ({ page, request }) => {

@@ -5,7 +5,8 @@
 //! Keywords in the prompt select behaviour: `slow` (long turn), `fail`
 //! (error), `write` (creates a file in the working directory), `permission`
 //! (asks for approval unless auto-approve is on), `question` (asks the user;
-//! with `long options` the choices are whole sentences).
+//! with `long options` the choices are whole sentences), `parrot` (the reply
+//! is the message exactly as it arrived, a mark in front included).
 //!
 //! As an orchestrator it follows simple instructions by calling the real
 //! orchestration tools, so the whole chain can be tested end to end:
@@ -411,7 +412,8 @@ impl Shared {
                 tokio::time::sleep(Duration::from_millis(850)).await;
             }
         }
-        self.say(&format!("Done. You said: {prompt}"), pace).await;
+        let reply = if has("parrot") { prompt.to_owned() } else { format!("Done. You said: {prompt}") };
+        self.say(&reply, pace).await;
         self.usage(prompt);
         Ok(())
     }

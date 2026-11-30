@@ -561,20 +561,19 @@ run = await eventsUntil(wants, reached('idle'));
 check(/Permission approved/.test(said) && run.events.some((e) => e.kind === 'permission_done' && e.data.allow === true && e.data.by === 'orchestrator'), 'and can once the owner allows it', said);
 await api('PUT', '/api/settings', settings);
 
-console.log('spoken requests and the one Shepherd');
+console.log('the mark of a spoken message, and the one Shepherd');
 const byTitle = async (title) => (await api('GET', '/api/sessions')).json.sessions.find((x) => x.title === title);
-await api('POST', `/api/sessions/${orch}/messages`, { text: `in ${project.id} start: say it aloud`, source: 'voice' });
+await api('POST', `/api/sessions/${orch}/messages`, { text: `in ${project.id} start: [voice] say it aloud`, source: 'voice' });
 let aloud;
 for (let i = 0; i < 100 && !(aloud = await byTitle('say it aloud')); i++) await new Promise((r) => setTimeout(r, 100));
-check(!!aloud, 'a session started from a spoken request is named after the request, not the mark');
+check(!!aloud, 'a spoken request starts a session');
 run = await eventsUntil(aloud.id, reached('idle'));
 const firstSaid = run.events.find((e) => e.kind === 'user');
-check(firstSaid?.data.text === '[voice] say it aloud' && firstSaid.data.source === 'orchestrator', 'what Shepherd passes on from a spoken message is marked as spoken', JSON.stringify(firstSaid?.data));
-await eventsUntil(orch, reached('idle'));
-await tell('tell say it aloud: and now typed');
-run = await eventsUntil(aloud.id, (ev) => ev.some((e) => e.kind === 'user' && e.data.text.includes('and now typed')));
-check(run.events.some((e) => e.kind === 'user' && e.data.text === 'and now typed'), 'what it passes on from a typed message is not', JSON.stringify(run.events.filter((e) => e.kind === 'user').map((e) => e.data.text)));
-await eventsUntil(aloud.id, reached('idle'));
+check(firstSaid?.data.text === 'say it aloud' && firstSaid.data.source === 'orchestrator', 'the mark of a spoken message is not passed on to it', JSON.stringify(firstSaid?.data));
+await api('POST', `/api/sessions/${aloud.id}/messages`, { text: 'parrot this', source: 'voice' });
+run = await eventsUntil(aloud.id, (ev) => lastState(ev) === 'idle' && ev.some((e) => e.kind === 'assistant' && e.data.text.includes('parrot')));
+check(run.events.some((e) => e.kind === 'assistant' && e.data.text === 'parrot this') && run.events.some((e) => e.kind === 'user' && e.data.text === 'parrot this' && e.data.source === 'voice'),
+  'nor does it come back in a reply', JSON.stringify(run.events.filter((e) => e.kind === 'assistant').map((e) => e.data.text)));
 
 const openShepherds = async () => (await api('GET', '/api/sessions')).json.sessions.filter((x) => x.kind === 'orchestrator' && !x.archived_at).map((x) => x.id);
 res = await api('POST', '/api/sessions', { kind: 'orchestrator', backend: 'mock' });

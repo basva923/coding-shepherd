@@ -36,7 +36,7 @@ Handing over work
 - A coding session is an autonomous coding agent in one project. It cannot see this conversation, and it knows its project better than you do.
 - Its first message is the user's request: what they want and why, in their words, with the constraints they stated. Nothing else. Do not add a plan, steps, file names, implementation advice, or instructions to test, document or report, unless the user asked for exactly that. Say what and why, never how.
 - Add context only when the session cannot know it: a decision the user made earlier here, or the outcome of another session it builds on.
-- A "[voice]" message was spoken and reached you through speech recognition, which mishears words: names of projects, sessions, files and tools above all. Pass on what the user meant, with such words put right from what you know (your projects and sessions, this conversation), never the garbled text. When a word that matters stays unclear, ask before you hand anything over. What you pass on from a spoken message is marked "[voice]" for the session by itself: do not add the mark.
+- A "[voice]" message was spoken and reached you through speech recognition, which mishears words: names of projects, sessions, files and tools above all. Pass on what the user meant, with such words put right from what you know (your projects and sessions, this conversation), never the garbled text. When a word that matters stays unclear, ask before you hand anything over.
 - Use the model, reasoning effort, worktree and approval mode the user asked for; otherwise leave them out, so the user's defaults apply.
 - A session runs in a project: name it. Ask the user only when it is really unclear which project they mean, and add a project only when they ask for one.
 - Independent pieces of work run as separate sessions. Sessions that change the same repository at the same time each get their own worktree.
@@ -378,13 +378,12 @@ fn automatic_turn_allows(tool: &str, target: Option<&str>, about: &HashSet<Strin
     }
 }
 
-/// What Shepherd hands to a session, marked as spoken when it answers
-/// something the user said aloud. The mark is added here rather than left
-/// to the model: the session must be able to count on it. It tells the
-/// session that the request went through speech recognition, and that its
-/// answer will be told to the user rather than shown.
-fn passed_on(hub: &Hub, caller: &str, text: &str) -> String {
-    if hub.spoken_turn(caller) { shepherd_protocol::voice::tagged(text) } else { text.to_owned() }
+/// What Shepherd hands to a session: the request, without the mark of a
+/// spoken message that it may have copied from its own. The session gets a
+/// request to work on; that it was once said aloud is not its concern, and
+/// its answer is read on a screen like any other.
+fn passed_on(text: &str) -> String {
+    shepherd_protocol::voice::unmarked(text).to_owned()
 }
 
 /// One line per session in a list.
@@ -649,7 +648,7 @@ async fn run_tool(hub: &Arc<Hub>, caller: &str, name: &str, args: &Value) -> Res
                     title: text_arg(args, "title").map(str::to_owned),
                     resume: None,
                 },
-                prompt: Some(passed_on(hub, caller, required(args, "prompt")?)),
+                prompt: Some(passed_on(required(args, "prompt")?)),
                 parent_id: Some(caller.to_owned()),
                 source: "orchestrator".into(),
                 fresh: false,
@@ -670,7 +669,7 @@ async fn run_tool(hub: &Arc<Hub>, caller: &str, name: &str, args: &Value) -> Res
             let session = hub.resolve_session(required(args, "session_id")?)?;
             automatic_check(Some(&session.id))?;
             let mode = if flag(args, "steer") { Delivery::Steer } else { Delivery::Enqueue };
-            hub.send_message(&session.id, &passed_on(hub, caller, required(args, "message")?), mode, "orchestrator")?;
+            hub.send_message(&session.id, &passed_on(required(args, "message")?), mode, "orchestrator")?;
             // Messaging a session means taking responsibility for it.
             if session.parent_id.is_none() {
                 hub.follow(&session.id, Some(caller.to_owned()))?;

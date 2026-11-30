@@ -194,9 +194,6 @@ pub struct Hub {
     /// Per orchestrator, while it is answering session updates and no person
     /// has spoken since: the sessions those updates were about.
     auto_scope: Mutex<HashMap<String, HashSet<String>>>,
-    /// Orchestrators whose turn in progress answers something the user said
-    /// aloud: what they pass on to sessions in it is marked as spoken.
-    spoken: Mutex<HashSet<String>>,
     /// Orchestrator conversations are compacted beyond this many tokens of
     /// context (0 = never), and when each was compacted last.
     compact_limit: AtomicU64,
@@ -223,7 +220,6 @@ impl Hub {
             seen_by_parent: Mutex::new(HashMap::new()),
             auto_turns: Mutex::new(HashMap::new()),
             auto_scope: Mutex::new(HashMap::new()),
-            spoken: Mutex::new(HashSet::new()),
             compact_limit: AtomicU64::new(0),
             compacted: Mutex::new(HashMap::new()),
         });
@@ -946,7 +942,6 @@ impl Hub {
     fn settle(&self, moved: Vec<SessionRow>) {
         for session in moved {
             if session.kind == SessionKind::Orchestrator && session.archived_at.is_some() {
-                self.spoken.lock().unwrap().remove(&session.id);
                 let _ = self.send_to_worker(&session.worker_id, ToWorker::Close { session_id: session.id.clone(), delete: false });
             }
             let stored = session.clone();
@@ -1014,9 +1009,6 @@ impl Hub {
             return open(self, new.prompt.as_deref(), &new.source)?.ok_or_else(|| "the Shepherd conversation was just archived; try again".into());
         };
         self.settle(moved);
-        if shepherd && new.source == "voice" && new.prompt.is_some() {
-            self.spoken.lock().unwrap().insert(session.id.clone());
-        }
         let stored = session.clone();
         self.db.write_behind(move |c| store::session_upsert(c, &stored), |_| {});
         self.publish_session(&session);
@@ -1048,14 +1040,6 @@ impl Hub {
                 return Err("the session is archived".into());
             }
             self.set_archived(session_id, false)?;
-        }
-        if session.kind == SessionKind::Orchestrator {
-            let mut spoken = self.spoken.lock().unwrap();
-            if source == "voice" {
-                spoken.insert(session_id.to_owned());
-            } else {
-                spoken.remove(session_id);
-            }
         }
         self.send_to_worker(&session.worker_id, ToWorker::Send { session_id: session_id.to_owned(), text: text.to_owned(), mode, source: source.to_owned() })
     }
@@ -1246,7 +1230,6 @@ impl Hub {
         self.seen_by_parent.lock().unwrap().remove(session_id);
         self.auto_turns.lock().unwrap().remove(session_id);
         self.auto_scope.lock().unwrap().remove(session_id);
-        self.spoken.lock().unwrap().remove(session_id);
         self.compacted.lock().unwrap().remove(session_id);
         self.publish(None, json!({"t": "session_removed", "id": session_id}), None);
         Ok(())
@@ -1343,11 +1326,6 @@ impl Hub {
         self.auto_scope.lock().unwrap().get(orchestrator).cloned()
     }
 
-    /// Whether the orchestrator's turn in progress answers a spoken message.
-    pub fn spoken_turn(&self, orchestrator: &str) -> bool {
-        self.spoken.lock().unwrap().contains(orchestrator)
-    }
-
     /// Where a session runs, in a few words: its project, or failing that
     /// its worker.
     pub fn place(&self, session: &SessionRow) -> String {
@@ -1432,8 +1410,6 @@ fn new_row(
 
 /// First line of a prompt, shortened, as a provisional title.
 fn first_line(text: &str) -> String {
-    // The mark of a spoken request is for the agent, not part of a title.
-    let text = text.trim_start().strip_prefix(shepherd_protocol::voice::TAG).unwrap_or(text);
     let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("New session").trim();
     let mut title: String = line.chars().take(80).collect();
     if line.chars().count() > 80 {

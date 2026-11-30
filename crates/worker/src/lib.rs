@@ -1043,4 +1043,30 @@ mod tests {
         assert!(events.iter().any(|e| e.kind == kind::ASSISTANT && e.data["text"].as_str().unwrap().contains("Going with: Proper refactor")));
         std::fs::remove_dir_all(&dir).unwrap();
     }
+
+    #[tokio::test]
+    async fn the_mark_of_a_spoken_message_never_comes_back() {
+        let dir = std::env::temp_dir().join(format!("shepherd-worker-test-{}", shepherd_protocol::enc::random_b32(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (worker, mut rx) = test_worker(&dir);
+        worker.connected(HashMap::new());
+        // The scripted agent repeats what it was sent: the mark in front and all.
+        worker
+            .handle(ToWorker::Start { session_id: "ses_v".into(), spec: spec(&dir), prompt: Some("parrot the [voice] mark".into()), source: "voice".into() })
+            .await;
+        let (mut stored, mut streamed) = (Vec::new(), String::new());
+        while !stored.iter().any(|e: &Event| e.kind == kind::STATE && e.data["state"] == "idle") {
+            match tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv()).await.expect("timed out").expect("closed") {
+                ToServer::Events { events, .. } => stored.extend(events),
+                ToServer::Live { kind: live, data, .. } if live == kind::ASSISTANT_DELTA => streamed.push_str(data["text"].as_str().unwrap()),
+                _ => {}
+            }
+        }
+        let said = |wanted: &str| stored.iter().find(|e| e.kind == wanted).map(|e| e.data["text"].as_str().unwrap().to_owned()).unwrap();
+        assert_eq!(said(kind::USER), "parrot the [voice] mark", "the trace keeps what was said");
+        // In front it is the mark and goes; further on it is what was talked about.
+        assert_eq!(said(kind::ASSISTANT), "parrot the [voice] mark");
+        assert_eq!(streamed, "parrot the [voice] mark", "nor is it shown while the reply is written");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

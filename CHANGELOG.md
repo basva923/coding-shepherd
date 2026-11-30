@@ -6,6 +6,18 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- What Shepherd passes on from something you said is no longer marked
+  `[voice]`: a session gets the request, and answers as it does any other.
+
+### Fixed
+
+- **`[voice]` in replies.** An agent that was spoken to could put the mark
+  of a spoken message in front of what it said, and Shepherd in front of
+  what it passed on. Agents are told not to, and the mark is removed from
+  whatever comes back, so it no longer needs a standing instruction.
+
 ## [0.7.0] - 2026-11-30
 
 ### Added
