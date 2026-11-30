@@ -563,10 +563,19 @@ pub enum ToWorker {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
-    /// Diff for a session's working copy. See [`DiffMode`].
+    /// What changed in a session's working copy: the list of files, without
+    /// their changes. Answer: [`DiffResult`]. See [`DiffMode`].
     Diff {
         session_id: String,
         mode: DiffMode,
+    },
+    /// The changes in some of those files. Answer: `Vec<`[`FilePatch`]`>`, in
+    /// the order asked for and only as many as fit one answer (at least one).
+    DiffPatches {
+        session_id: String,
+        /// [`DiffResult::base_id`].
+        base: String,
+        files: Vec<PatchRequest>,
     },
     /// Directory listing for the "choose a folder" picker.
     ListDir {
@@ -719,22 +728,76 @@ pub struct DiffResult {
     /// What the diff is relative to (a commit id or description).
     #[serde(default)]
     pub base: String,
-    /// Unified diff text (may be truncated, see `truncated`).
+    /// The commit it is relative to, for [`Request::DiffPatches`]; empty when
+    /// there is none. Absent from a worker that predates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_id: Option<String>,
+    /// How many files changed, also when not all are in `files`.
     #[serde(default)]
-    pub patch: String,
+    pub total_files: u64,
+    /// Lines added and removed in all of them.
     #[serde(default)]
-    pub truncated: bool,
+    pub added: u64,
+    #[serde(default)]
+    pub removed: u64,
     #[serde(default)]
     pub files: Vec<DiffFile>,
+    /// Why git could not tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct DiffFile {
     pub path: String,
-    /// `M`, `A`, `D`, `R`, `?` (untracked).
+    /// Where a renamed file came from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
+    /// `M`, `A`, `D`, `R`, `T` (type changed), `U` (merge conflict).
     pub status: String,
     pub added: u32,
     pub removed: u32,
+    /// Not known to git yet (and not ignored).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub untracked: bool,
+    /// Binary, or too large to count: there are no line counts.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub uncounted: bool,
+    /// Changes whenever the file in the working copy does.
+    #[serde(default)]
+    pub version: String,
+}
+
+/// A file whose changes are asked for, as [`DiffFile`] named it.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PatchRequest {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
+    #[serde(default)]
+    pub untracked: bool,
+    /// Where to go on, from [`FilePatch::next`]; 0 for the start.
+    #[serde(default)]
+    pub offset: u64,
+}
+
+/// The changes in one file, or a part of them.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct FilePatch {
+    pub path: String,
+    /// The version these are of: parts of different versions do not fit together.
+    pub version: String,
+    /// Unified diff text: whole lines, very long ones cut short.
+    pub patch: String,
+    /// There is more, from here on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Result of [`Request::ListDir`].

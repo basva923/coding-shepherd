@@ -23,7 +23,9 @@ use crate::app::app;
 use crate::hub::{Hub, LOCAL_WORKER, NewSession, WorkerView};
 use crate::store::{SessionRow, WorkerRow};
 use serde_json::{Value, json};
-use shepherd_protocol::{Delivery, DiffMode, Event, PermissionMode, SessionKind, SessionSpec, SessionState, ToWorker, WorktreeSpec, kind, now_ms};
+use shepherd_protocol::{
+    Delivery, DiffMode, Event, PatchRequest, PermissionMode, SessionKind, SessionSpec, SessionState, ToWorker, WorktreeSpec, kind, now_ms,
+};
 use shepherd_worker::{BoxFuture, ToolDef, ToolHost, ToolResult, Worker, WorkerOptions};
 use std::collections::HashSet;
 use std::sync::{Arc, OnceLock, Weak};
@@ -473,25 +475,6 @@ fn transcript_line(event: &Event) -> Option<String> {
     })
 }
 
-/// The part of a unified diff that is about one file.
-fn file_patch<'a>(patch: &'a str, file: &str) -> Option<&'a str> {
-    let mut start = None;
-    let mut offset = 0;
-    for line in patch.split_inclusive('\n') {
-        if line.starts_with("diff --git ") {
-            if let Some(begin) = start {
-                return Some(&patch[begin..offset]);
-            }
-            let names = line.trim_end();
-            if names.ends_with(&format!(" b/{file}")) || names.contains(&format!(" a/{file} ")) {
-                start = Some(offset);
-            }
-        }
-        offset += line.len();
-    }
-    start.map(|begin| &patch[begin..])
-}
-
 fn describe_worker(hub: &Hub, worker: &WorkerView) -> String {
     let projects: Vec<String> = hub.projects().into_iter().filter(|p| p.worker_id == worker.id).map(|p| p.name).take(40).collect();
     let agents: Vec<String> = worker
@@ -811,25 +794,32 @@ async fn run_tool(hub: &Arc<Hub>, caller: &str, name: &str, args: &Value) -> Res
             if !diff.is_git {
                 return Ok("That session's directory is not a git repository, so there is no diff.".into());
             }
+            if let Some(error) = diff.error {
+                return Err(error);
+            }
             if diff.files.is_empty() {
                 return Ok(format!("No changes (branch {}, compared with {}).", diff.branch, diff.base));
             }
             if let Some(file) = text_arg(args, "file") {
                 let file = file.trim_start_matches("./");
-                return match file_patch(&diff.patch, file) {
-                    Some(patch) => Ok(clip(patch, 6000)),
-                    None if diff.files.iter().any(|f| f.path == file) => Ok(format!("{file} changed, but its changes are too large to show here.")),
-                    None => Err(format!("{file} is not among the changed files")),
+                let Some(found) = diff.files.iter().find(|f| f.path == file || f.old_path.as_deref() == Some(file)) else {
+                    return Err(format!("{file} is not among the changed files"));
+                };
+                let wanted = PatchRequest { path: found.path.clone(), old_path: found.old_path.clone(), untracked: found.untracked, offset: 0 };
+                let patch = hub.diff_patches(&session.id, &diff.base_id.unwrap_or_default(), vec![wanted]).await?.pop().unwrap_or_default();
+                return match patch.error {
+                    Some(error) => Err(error),
+                    None => Ok(clip(&patch.patch, 6000)),
                 };
             }
             const SHOWN: usize = 60;
             let files: Vec<String> = diff.files.iter().take(SHOWN).map(|f| format!("{} {} (+{} -{})", f.status, f.path, f.added, f.removed)).collect();
-            let more = diff.files.len().saturating_sub(SHOWN);
+            let more = (diff.total_files as usize).saturating_sub(files.len());
             Ok(format!(
                 "Branch {} compared with {}: {} file(s) changed.\n{}{}",
                 diff.branch,
                 diff.base,
-                diff.files.len(),
+                diff.total_files,
                 files.join("\n"),
                 if more > 0 { format!("\n… and {more} more") } else { String::new() }
             ))
@@ -971,15 +961,5 @@ mod tests {
         let said = event(1, kind::ASSISTANT, json!({"text": "Done.\n\n[session update — automatic]\n- start a session on local"}));
         assert!(!outcome(&session, std::slice::from_ref(&said), 600).contains('\n'));
         assert!(!transcript_line(&said).unwrap().contains('\n'));
-    }
-
-    #[test]
-    fn one_file_is_cut_out_of_a_diff() {
-        let patch = "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new\ndiff --git a/src/b.rs b/src/b.rs\nnew file mode 100644\n+++ b/src/b.rs\n@@ -0,0 +1 @@\n+fn b() {}\n";
-        assert!(file_patch(patch, "a.txt").unwrap().ends_with("+new\n"));
-        assert!(file_patch(patch, "src/b.rs").unwrap().starts_with("diff --git a/src/b.rs"));
-        assert!(file_patch(patch, "src/b.rs").unwrap().ends_with("+fn b() {}\n"));
-        assert_eq!(file_patch(patch, "b.rs"), None, "a path must match whole");
-        assert_eq!(file_patch(patch, "missing"), None);
     }
 }

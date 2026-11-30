@@ -624,6 +624,57 @@ of the visible lines only. Highlighting (`web/src/highlight.ts`) works line
 by line with a cache, so a keystroke costs the same in a 20-line and a
 20 000-line file. Lines do not wrap, which keeps every line one row high.
 
+## The diff view
+
+A diff can be any size, so nothing ever holds all of one: not git's output
+in the worker, not a message on the link, not the page.
+
+- **A list first, changes on demand.** `Request::Diff` answers with the files
+  and their line counts (`crates/worker/src/diff.rs`: one `git diff --raw
+  --numstat`, and the untracked files, whose lines are counted by reading
+  them — not one git per file). `Request::DiffPatches` answers with the
+  changes in the files asked for, a megabyte at a time: many small files with
+  one run of git, a large file in parts (`next`). Git's output is read as a
+  stream, a line too long for a screen is cut short and says so, and git is
+  stopped once a part is full. The server keeps nothing of it.
+- **Stateless, yet consistent.** The list names the commit it compares with
+  (`base_id`) and patches are asked for against that commit, so a commit made
+  in between does not mix two comparisons. Each file has a `version` (size,
+  times and mode in the working copy): parts of different versions are not
+  put together, and after a refresh only files whose version changed are
+  fetched again — the old patch stays on screen until then.
+- **Paths are hostile here too.** A base is only ever a commit id, paths are
+  literal, and an untracked file is only shown when git lists it as untracked
+  inside the repository; a link is shown as what it points to. What comes out
+  does not depend on anyone's git configuration.
+- **The page draws what is on screen.** `web/src/diff.ts` gives every file,
+  line and comment a place in one long column (lines do not wrap, so a line
+  is a fixed height) and `components/Diff.tsx` draws the part around the
+  window, and fetches a little further. A file that is not there yet takes
+  the room its line counts promise; when that turns out different, what is at
+  the top edge stays where it is. A small diff is drawn whole, so the
+  browser's own search works in it; in a large one it only finds what is on
+  screen. Files with very many lines start folded, and the column is kept
+  below the height browsers can show.
+- **Side by side is another kind of row.** A patch is one list of lines;
+  `Patch` also pairs them (the nth removed line of a change with its nth
+  added one), and the layout counts pairs instead of lines. Everything else —
+  loading, windowing, comments, the file being read — is the same code. The
+  two sides are two columns, so text is selected on one of them, with one
+  sideways scroll position; a comment leaves the same room on both. The view
+  stays at the same line when the kind of row changes.
+- **A comment being written** is drawn also when it is scrolled away from,
+  and its text is kept outside the box: it is not lost to windowing, nor to
+  switching between the two kinds of rows.
+
+The list beside it (`DiffIndex.tsx`, windowed as well) is flat or a tree of
+folders, and the diff is in the order of the tree either way, so that reading
+walks down the list. It marks the file being read: the one at the top edge of
+the diff. The last files can never be scrolled up to that edge, so over the
+last screenful the place looked at moves down to the bottom edge, and every
+file gets its turn; a file picked from the list is the current one until the
+diff is scrolled. A file in a collapsed folder marks the folder.
+
 ## Reviews
 
 A review is written in the browser and sent as text. Comments are made on

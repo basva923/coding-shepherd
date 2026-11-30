@@ -8,7 +8,7 @@ use crate::store;
 use salvo::prelude::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use shepherd_protocol::{Delivery, DiffMode, PermissionMode, SessionKind, SessionSpec, WorktreeSpec, now_ms};
+use shepherd_protocol::{Delivery, DiffMode, PatchRequest, PermissionMode, SessionKind, SessionSpec, WorktreeSpec, now_ms};
 
 /// Everything the UI needs to draw its first frame, in one round trip.
 async fn bootstrap(_req: &mut Request) -> Api {
@@ -319,6 +319,22 @@ async fn diff(req: &mut Request) -> Api {
     to_json(&app().hub.diff(&id, mode).await.map_err(ApiError::unavailable)?)
 }
 crate::endpoint!(diff_handler => diff);
+
+#[derive(Deserialize)]
+struct DiffPatches {
+    /// `base_id` of the list the files are from.
+    base: String,
+    files: Vec<PatchRequest>,
+}
+
+/// `POST /api/sessions/{id}/diff/patches` — the changes in some of the files
+/// of a diff: as many of them as fit one answer.
+async fn diff_patches(req: &mut Request) -> Api {
+    let id = known_session(req)?;
+    let input: DiffPatches = body(req).await?;
+    Ok(json!({"files": app().hub.diff_patches(&id, &input.base, input.files).await.map_err(ApiError::unavailable)?}))
+}
+crate::endpoint!(diff_patches_handler => diff_patches);
 
 async fn search(req: &mut Request) -> Api {
     let query = req.query::<String>("q").unwrap_or_default();

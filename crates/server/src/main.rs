@@ -197,7 +197,8 @@ fn router() -> Router {
                 .push(Router::with_path("config").post(api::configure_handler))
                 .push(Router::with_path("permission").post(api::permission_handler))
                 .push(Router::with_path("answer").post(api::answer_handler))
-                .push(Router::with_path("diff").get(api::diff_handler)),
+                .push(Router::with_path("diff").get(api::diff_handler))
+                .push(Router::with_path("diff/patches").post(api::diff_patches_handler)),
         )
         .push(Router::with_path("search").get(api::search_handler))
         .push(Router::with_path("settings").get(settings::read_handler).put(settings::write_handler))

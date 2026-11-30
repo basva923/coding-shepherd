@@ -2,64 +2,20 @@
 // three bases (uncommitted work, since the session started, or the branch
 // point from the default branch). Lines can be commented on; the comments
 // become a review (see Review.tsx).
+//
+// The list of files comes first; the changes in a file are fetched when it
+// comes near the screen, and only the lines near the screen are drawn (see
+// ../diff for where everything is).
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { api, errorMessage } from '../api';
-import { filePath } from '../lib';
+import { blockAt, blockInView, carryOver, folderPaths, folderTree, foldedAtFirst, inTreeOrder, layOut, place, PatchLoader, ROW, rowTop, type Block, type Layout, type Line, type Side } from '../diff';
+import { filePath, setPrefs, usePrefs } from '../lib';
 import { removeComment, saveComment, useReview, type ReviewComment } from '../review';
-import type { DiffMode, DiffResult, Session } from '../types';
-import { Banner, Empty, Icon, IconButton, Segmented } from '../ui';
+import type { DiffFile, DiffMode, DiffResult, Session } from '../types';
+import { Banner, Button, Empty, Icon, IconButton, Segmented } from '../ui';
+import { DiffIndex } from './DiffIndex';
 import { CommentBox, CommentNote, ReviewButton } from './Review';
-
-interface FileDiff {
-  path: string;
-  header: string[];
-  lines: { kind: 'add' | 'del' | 'ctx' | 'hunk' | 'meta'; text: string; oldNo?: number; newNo?: number }[];
-}
-
-/** Split unified diff text into per-file line lists with line numbers. */
-export function parsePatch(patch: string): FileDiff[] {
-  const files: FileDiff[] = [];
-  let current: FileDiff | null = null;
-  let oldNo = 0;
-  let newNo = 0;
-  let inHunk = false;
-  for (const line of patch.split('\n')) {
-    if (line.startsWith('diff --git ')) {
-      const path = line.slice(11).split(' b/').pop() ?? line;
-      current = { path, header: [], lines: [] };
-      files.push(current);
-      inHunk = false;
-      continue;
-    }
-    if (!current) continue;
-    if (line.startsWith('@@')) {
-      const match = line.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)/);
-      oldNo = match ? Number(match[1]) : 0;
-      newNo = match ? Number(match[2]) : 0;
-      inHunk = true;
-      current.lines.push({ kind: 'hunk', text: line });
-    } else if (!inHunk) {
-      if (line.startsWith('+++ b/')) current.path = line.slice(6);
-      else if (line.startsWith('rename to ')) current.path = line.slice(10);
-      if (line && !line.startsWith('---') && !line.startsWith('+++') && !line.startsWith('index ')) current.header.push(line);
-    } else if (line.startsWith('+')) {
-      current.lines.push({ kind: 'add', text: line.slice(1), newNo: newNo++ });
-    } else if (line.startsWith('-')) {
-      current.lines.push({ kind: 'del', text: line.slice(1), oldNo: oldNo++ });
-    } else if (line.startsWith('\\')) {
-      current.lines.push({ kind: 'meta', text: line });
-    } else if (line.length > 0 || current.lines.length > 0) {
-      current.lines.push({ kind: 'ctx', text: line.slice(1), oldNo: oldNo++, newNo: newNo++ });
-    }
-  }
-  // A trailing empty context line is an artefact of splitting on newlines.
-  for (const file of files) {
-    const last = file.lines[file.lines.length - 1];
-    if (last?.kind === 'ctx' && last.text === '') file.lines.pop();
-  }
-  return files;
-}
 
 const MODES: { id: DiffMode; label: string; hint: string }[] = [
   { id: 'worktree', label: 'Uncommitted', hint: 'Changes in the working copy that are not committed yet' },
@@ -67,25 +23,259 @@ const MODES: { id: DiffMode; label: string; hint: string }[] = [
   { id: 'branch', label: 'Branch', hint: "The branch compared with where it left the repository's default branch" },
 ];
 
-type DiffLine = FileDiff['lines'][number];
+/** Up to this many lines everything is drawn: then the browser's own search finds it too. */
+const DRAW_ALL = 1500;
+/** Pixels drawn above and below the screen, and those fetched ahead. */
+const OVERSCAN = 1000;
+const AHEAD = 3000;
+/** The drawn part only moves in steps of this, not with every pixel scrolled. */
+const STEP = 250;
+/** A note before it was measured. */
+const NOTE = 48;
 
-/** Where a diff line lives: its number in the new file, or in the old one when it was removed. */
-function place(line: DiffLine): { side: 'new' | 'old'; line: number } | null {
-  if (line.kind === 'del' && line.oldNo !== undefined) return { side: 'old', line: line.oldNo };
-  if ((line.kind === 'add' || line.kind === 'ctx') && line.newNo !== undefined) return { side: 'new', line: line.newNo };
-  return null;
+/** The line numbers, which lines have room for besides their text: of one column, and of each of two. */
+const GUTTER = 104;
+const GUTTER_SPLIT = 62;
+/** Narrower than this there is no room for two columns. */
+const SPLIT_MIN = 480;
+
+/** The least width of a column of lines: its longest line fits. */
+const lineRoom = (split: boolean) => (split ? GUTTER_SPLIT : GUTTER) + 12;
+
+interface DiffRowProps {
+  path: string;
+  /** Absent where this side has no line. */
+  line?: Line;
+  side?: Side;
+  top: number;
+  commented: boolean;
+  onComment: (path: string, spot: string) => void;
 }
 
-function FileBlock({ file, defaultOpen, sessionId, comments }: { file: FileDiff; defaultOpen: boolean; sessionId: string; comments: ReviewComment[] }) {
-  const [open, setOpen] = useState(defaultOpen);
-  /** The line a comment is being written on (`side:line`), or the id of the comment being edited. */
-  const [editing, setEditing] = useState('');
-  const added = file.lines.filter((l) => l.kind === 'add').length;
-  const removed = file.lines.filter((l) => l.kind === 'del').length;
+const DiffRow = memo(function DiffRow({ path, line, side, top, commented, onComment }: DiffRowProps) {
+  if (!line) return <div className="diff-line diff-none" style={{ top }} />;
+  const at = place(line);
+  // Unchanged lines are on both sides; they are commented on where they are now.
+  const here = at && (!side || at.side === side) ? at : null;
+  const spanning = line.kind === 'hunk' || (line.kind === 'meta' && !line.text.startsWith('\\'));
   return (
-    <section className="diff-file" id={`diff-${file.path}`}>
+    <div className={`diff-line diff-${line.kind} ${commented ? 'diff-commented' : ''}`} style={{ top }}>
+      <span className="diff-gutter">
+        {here && (
+          <button type="button" className="diff-comment" aria-label={`Comment on ${placeLabel(path, here)}`} title="Comment on this line" onClick={() => onComment(path, `${here.side}:${here.line}`)}>
+            <Icon name="plus" size={12} />
+          </button>
+        )}
+        {side !== 'new' && <span className="diff-no">{line.oldNo ?? ''}</span>}
+        {side !== 'old' && <span className="diff-no">{line.newNo ?? ''}</span>}
+      </span>
+      <span className="diff-text">
+        {line.kind === 'hunk' || line.kind === 'meta' ? '' : line.kind === 'add' ? '+' : line.kind === 'del' ? '−' : ' '}
+        {spanning && side === 'new' ? '' : line.text}
+      </span>
+    </div>
+  );
+});
+
+function placeLabel(path: string, at: { side: Side; line: number }): string {
+  return `${path}:${at.line}${at.side === 'old' ? ' (removed line)' : ''}`;
+}
+
+interface NotesProps {
+  sessionId: string;
+  path: string;
+  line: Line;
+  top: number;
+  comments: ReviewComment[];
+  editing: string;
+  /** What was typed so far, in a box that is drawn anew. */
+  draft?: string;
+  onDraft: (text: string) => void;
+  onEdit: (id: string) => void;
+  onHeight: (height: number) => void;
+}
+
+/** The comments on a line, or the box one is written in. Reports how high it is. */
+function Notes({ sessionId, path, line, top, comments, editing, draft, onDraft, onEdit, onHeight }: NotesProps) {
+  const box = useRef<HTMLDivElement>(null);
+  const report = useRef(onHeight);
+  report.current = onHeight;
+  useLayoutEffect(() => {
+    const el = box.current!;
+    const measure = () => report.current(el.offsetHeight);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+  const at = place(line)!;
+  const label = placeLabel(path, at);
+  const done = () => onEdit('');
+  return (
+    <div className="diff-notes-row" style={{ top }}>
+      <div className="diff-notes" ref={box}>
+        {comments.map((comment) =>
+          editing === comment.id ? (
+            <CommentBox
+              key={comment.id}
+              label={label}
+              initial={comment.text}
+              draft={draft}
+              onDraft={onDraft}
+              onSave={(text) => {
+                saveComment(sessionId, { ...comment, text });
+                done();
+              }}
+              onCancel={done}
+              onRemove={() => {
+                removeComment(sessionId, comment.id);
+                done();
+              }}
+            />
+          ) : (
+            <CommentNote key={comment.id} comment={comment} onEdit={() => onEdit(comment.id)} />
+          ),
+        )}
+        {editing === `${at.side}:${at.line}` && (
+          <CommentBox
+            label={label}
+            draft={draft}
+            onDraft={onDraft}
+            onSave={(text) => {
+              saveComment(sessionId, { path, line: at.line, side: at.side, quote: line.text, text });
+              done();
+            }}
+            onCancel={done}
+          />
+        )}
+      </div>
+    </div>
+  );
+}
+
+interface FileBlockProps {
+  block: Block;
+  sessionId: string;
+  /** The part of the column that is drawn. */
+  from: number;
+  to: number;
+  /** Side by side. */
+  split: boolean;
+  comments: ReviewComment[];
+  editing: string;
+  /** What was typed in comments that are not saved yet. */
+  drafts: Map<string, string>;
+  onFold: (path: string) => void;
+  onEdit: (path: string, what: string) => void;
+  onHeight: (path: string, spot: string, height: number) => void;
+  onRetry: (path: string) => void;
+}
+
+/** The lines of a file that are on screen: all of them in one column, or those of one side. */
+function Lines({ block, sessionId, side, first, last, comments, editing, drafts, onEdit, onHeight, onRetry }: Omit<FileBlockProps, 'from' | 'to' | 'split' | 'onFold'> & { side?: Side; first: number; last: number }) {
+  const { file, notes } = block;
+  const { error } = block.state;
+  const patch = block.state.patch!;
+  const rows = patch.rows(side !== undefined);
+  const noted = new Set(notes.map((note) => note.line));
+  const drawn = [];
+  for (let row = first; row < last; row++) {
+    const index = patch.lineAt(row, side);
+    const line = patch.lines[index];
+    const mine = line && (!side || place(line)?.side === side);
+    drawn.push(<DiffRow key={row} path={file.path} line={line} side={side} top={rowTop(block, row)} commented={!!mine && noted.has(index)} onComment={onEdit} />);
+  }
+  return (
+    <div className="diff-sizer" style={{ height: rowTop(block, block.rows), minWidth: `calc(${lineRoom(side !== undefined)}px + ${patch.widest + 1}ch)` }}>
+      {drawn}
+      {last === rows && rows < block.rows && side !== 'new' && (
+        <div className="diff-more" style={{ top: rowTop(block, rows) }}>
+          {error ? (
+            <>
+              {error}{' '}
+              <Button variant="text" onClick={() => onRetry(file.path)}>
+                Try again
+              </Button>
+            </>
+          ) : (
+            'Loading…'
+          )}
+        </div>
+      )}
+      {notes.map((note) => {
+        const line = patch.lines[note.line]!;
+        const at = place(line)!;
+        if (side && at.side !== side) return null;
+        const here = comments.filter((c) => c.side === at.side && c.line === at.line);
+        const written = editing === note.spot || here.some((c) => c.id === editing);
+        // A comment being written stays, also when it is scrolled away from.
+        if (!written && (note.row < first || note.row >= last)) return null;
+        return (
+          <Notes
+            key={note.spot}
+            sessionId={sessionId}
+            path={file.path}
+            line={line}
+            top={rowTop(block, note.row) + ROW}
+            comments={here}
+            editing={editing}
+            draft={written ? drafts.get(`${file.path}\n${editing}`) : undefined}
+            onDraft={(text) => drafts.set(`${file.path}\n${editing}`, text)}
+            onEdit={(what) => onEdit(file.path, what)}
+            onHeight={(height) => onHeight(file.path, note.spot, height)}
+          />
+        );
+      })}
+    </div>
+  );
+}
+
+/** Two columns that are scrolled sideways together. */
+function Sides({ height, old, now }: { height: number; old: ReactNode; now: ReactNode }) {
+  const left = useRef<HTMLDivElement>(null);
+  const right = useRef<HTMLDivElement>(null);
+  const follow = (from: HTMLDivElement | null, to: HTMLDivElement | null) => {
+    if (from && to && to.scrollLeft !== from.scrollLeft) to.scrollLeft = from.scrollLeft;
+  };
+  return (
+    <div className="diff-sides" style={{ height }}>
+      <div className="diff-lines diff-old" ref={left} onScroll={() => follow(left.current, right.current)}>
+        {old}
+      </div>
+      <div className="diff-lines diff-new" ref={right} onScroll={() => follow(right.current, left.current)}>
+        {now}
+      </div>
+    </div>
+  );
+}
+
+function FileBlock({ from, to, split, onFold, ...shared }: FileBlockProps) {
+  const { block, sessionId, comments, onRetry } = shared;
+  const { file, state, open } = block;
+  const rows = state.patch?.rows(split) ?? 0;
+  const bodyTop = block.top + (block.height - block.body);
+  const noted = block.gaps.reduce((sum, gap) => sum + gap.height, 0);
+  const first = Math.max(0, Math.floor((from - bodyTop - noted) / ROW));
+  const last = Math.min(rows, Math.ceil((to - bodyTop) / ROW));
+  const failed = !!state.error && (state.stale || !rows);
+  const message = block.full ? (
+    'So many lines are open that there is no room for these. Fold files above to see them.'
+  ) : failed ? (
+    <>
+      {state.error}{' '}
+      <Button variant="text" onClick={() => onRetry(file.path)}>
+        Try again
+      </Button>
+    </>
+  ) : rows ? null : state.stale ? (
+    'Loading…'
+  ) : (
+    'There is nothing to show for this file.'
+  );
+  return (
+    <section className="diff-file" id={`diff-${file.path}`} style={{ top: block.top, height: block.height }}>
       <div className="diff-file-head">
-        <button type="button" onClick={() => setOpen(!open)} aria-expanded={open}>
+        <button type="button" onClick={() => onFold(file.path)} aria-expanded={open}>
           <span className={`diff-caret ${open ? 'open' : ''}`}>
             <Icon name="chevron" size={16} />
           </span>
@@ -95,101 +285,278 @@ function FileBlock({ file, defaultOpen, sessionId, comments }: { file: FileDiff;
               <Icon name="comment" size={12} /> {comments.length}
             </span>
           )}
-          <span className="diff-add">+{added}</span>
-          <span className="diff-del">−{removed}</span>
+          {!file.uncounted && (
+            <>
+              <span className="diff-add">+{file.added}</span>
+              <span className="diff-del">−{file.removed}</span>
+            </>
+          )}
         </button>
         <a className="icon-btn" href={`#${filePath(sessionId, file.path)}`} title="Open this file" aria-label={`Open ${file.path}`}>
           <Icon name="external" size={16} />
         </a>
       </div>
-      {open && (
-        <div className="diff-lines">
-          {file.header.filter((h) => /^(new file|deleted file|rename|similarity|Binary)/.test(h)).map((h) => (
-            <div key={h} className="diff-line diff-meta">
-              <span className="diff-gutter" />
-              <span className="diff-text">{h}</span>
-            </div>
-          ))}
-          {file.lines.map((line, index) => {
-            const at = place(line);
-            const spot = at ? `${at.side}:${at.line}` : '';
-            const here = at ? comments.filter((c) => c.side === at.side && c.line === at.line) : [];
-            const label = at ? `${file.path}:${at.line}${at.side === 'old' ? ' (removed line)' : ''}` : '';
-            return (
-              <div key={index} className="diff-row">
-                <div className={`diff-line diff-${line.kind} ${here.length ? 'diff-commented' : ''}`}>
-                  <span className="diff-gutter">
-                    {at && (
-                      <button type="button" className="diff-comment" aria-label={`Comment on ${label}`} title="Comment on this line" onClick={() => setEditing(spot)}>
-                        <Icon name="plus" size={12} />
-                      </button>
-                    )}
-                    <span className="diff-no">{line.oldNo ?? ''}</span>
-                    <span className="diff-no">{line.newNo ?? ''}</span>
-                  </span>
-                  <span className="diff-text">
-                    {line.kind === 'hunk' || line.kind === 'meta' ? '' : line.kind === 'add' ? '+' : line.kind === 'del' ? '−' : ' '}
-                    {line.text}
-                  </span>
-                </div>
-                {at && (here.length > 0 || editing === spot) && (
-                  <div className="diff-notes">
-                    {here.map((comment) =>
-                      editing === comment.id ? (
-                        <CommentBox
-                          key={comment.id}
-                          label={label}
-                          initial={comment.text}
-                          onSave={(text) => {
-                            saveComment(sessionId, { ...comment, text });
-                            setEditing('');
-                          }}
-                          onCancel={() => setEditing('')}
-                          onRemove={() => {
-                            removeComment(sessionId, comment.id);
-                            setEditing('');
-                          }}
-                        />
-                      ) : (
-                        <CommentNote key={comment.id} comment={comment} onEdit={() => setEditing(comment.id)} />
-                      ),
-                    )}
-                    {editing === spot && (
-                      <CommentBox
-                        label={label}
-                        onSave={(text) => {
-                          saveComment(sessionId, { path: file.path, line: at.line, side: at.side, quote: line.text, text });
-                          setEditing('');
-                        }}
-                        onCancel={() => setEditing('')}
-                      />
-                    )}
-                  </div>
-                )}
-              </div>
-            );
-          })}
+      {!open ? null : message ? (
+        <div className="diff-lines" style={{ height: block.body }}>
+          <div className="diff-note">{message}</div>
+        </div>
+      ) : split ? (
+        <Sides height={block.body} old={<Lines {...shared} side="old" first={first} last={last} />} now={<Lines {...shared} side="new" first={first} last={last} />} />
+      ) : (
+        <div className="diff-lines" style={{ height: block.body }}>
+          <Lines {...shared} first={first} last={last} />
         </div>
       )}
     </section>
   );
 }
 
+const NOBODY: ReviewComment[] = [];
+
+interface BodyProps {
+  session: Session;
+  files: DiffFile[];
+  loader: PatchLoader;
+  /** Counts up whenever the loader has something new. */
+  loaded: number;
+  tree: ReturnType<typeof folderTree> | null;
+  collapsed: ReadonlySet<string>;
+  onToggle: (folder: string) => void;
+  /** Side by side is asked for; it is done when there is room. */
+  sideBySide: boolean;
+  onRoom: (enough: boolean) => void;
+}
+
+function DiffBody({ session, files, loader, loaded, tree, collapsed, onToggle, sideBySide, onRoom }: BodyProps) {
+  const content = useRef<HTMLDivElement>(null);
+  const probe = useRef<HTMLDivElement>(null);
+  const comments = useReview(session.id);
+  /** Files folded or opened by hand; the others are as they started. */
+  const [folds, setFolds] = useState<ReadonlyMap<string, boolean>>(new Map());
+  /** Per file, the line a comment is being written on (`side:line`), or the id of the comment being edited. */
+  const [editing, setEditing] = useState<ReadonlyMap<string, string>>(new Map());
+  const heights = useRef(new Map<string, number>());
+  const drafts = useRef(new Map<string, string>());
+  const [measured, remeasure] = useReducer((n: number) => n + 1, 0);
+  /** The part on screen, in steps; and the file being read. */
+  const [view, setView] = useState({ top: 0, height: 800, width: 0, current: 0 });
+  /** Measures of the page that rows depend on. */
+  const [metrics, setMetrics] = useState({ cell: 8, bar: 0 });
+
+  const roomy = view.width === 0 || view.width >= SPLIT_MIN;
+  const split = sideBySide && roomy;
+  useEffect(() => onRoom(roomy), [roomy, onRoom]);
+  /** The width a column of lines has on screen. */
+  const column = split ? Math.floor((view.width - 35) / 2) : view.width - 34;
+
+  const initial = useMemo(() => foldedAtFirst(files), [files]);
+  const byFile = useMemo(() => {
+    const map = new Map<string, ReviewComment[]>();
+    for (const comment of comments) map.set(comment.path, [...(map.get(comment.path) ?? []), comment]);
+    return map;
+  }, [comments]);
+
+  const layout = useMemo(() => {
+    const notes = (path: string) => {
+      const open = editing.get(path);
+      const spots = new Set((byFile.get(path) ?? []).map((c) => `${c.side}:${c.line}`));
+      if (open?.includes(':')) spots.add(open);
+      return spots.size ? [...spots].map((spot) => ({ spot, height: heights.current.get(`${path}\n${spot}`) ?? NOTE })) : undefined;
+    };
+    const bar = (widest: number) => (lineRoom(split) + (widest + 1) * metrics.cell > column ? metrics.bar : 0);
+    return layOut({ files, loader, split, folded: (path) => folds.get(path) ?? initial.has(path), notes, bar });
+  }, [files, loader, loaded, folds, initial, byFile, editing, measured, metrics, split, column]);
+
+  // What is at the top edge stays there when what is above it changes size.
+  const anchor = useRef<{ path: string; offset: number } | null>(null);
+  /** The scroll position this code knows of: any other one is the reader's doing. */
+  const settled = useRef(0);
+  /** The file picked from the list: it stays the current one until scrolled away from. */
+  const picked = useRef('');
+  const shown = useRef<Layout>(layout);
+
+  /** Take note of where the reader scrolled to, if they did. */
+  const follow = useCallback(() => {
+    const el = content.current;
+    if (!el || el.scrollTop === settled.current) return;
+    settled.current = el.scrollTop;
+    picked.current = '';
+    const block = shown.current.blocks[blockAt(shown.current, el.scrollTop)];
+    anchor.current = block && el.scrollTop > 0 ? { path: block.file.path, offset: el.scrollTop - block.top } : null;
+  }, []);
+
+  const look = useCallback(() => {
+    const el = content.current;
+    if (!el) return;
+    follow();
+    const { blocks } = shown.current;
+    const pick = picked.current ? blocks.findIndex((block) => block.file.path === picked.current) : -1;
+    const current = pick >= 0 ? pick : blockInView(shown.current, el.scrollTop, el.clientHeight);
+    const top = Math.floor(el.scrollTop / STEP) * STEP;
+    setView((now) =>
+      now.top === top && now.height === el.clientHeight && now.width === el.clientWidth && now.current === current ? now : { top, height: el.clientHeight, width: el.clientWidth, current },
+    );
+  }, [follow]);
+
+  const settle = useCallback(() => {
+    const el = content.current;
+    if (!el) return;
+    const at = anchor.current;
+    const block = at && shown.current.blocks.find((b) => b.file.path === at.path);
+    if (at && block) {
+      // Within a block that became shorter, no further than its end.
+      const target = block.top + Math.min(at.offset, block.height);
+      if (Math.abs(el.scrollTop - target) >= 1) el.scrollTop = target;
+    }
+    settled.current = el.scrollTop;
+  }, []);
+
+  useLayoutEffect(() => {
+    if (shown.current !== layout) {
+      // A column that became shorter moves the view by itself: that is not the reader's doing.
+      const end = content.current ? content.current.scrollHeight - content.current.clientHeight : 0;
+      if (settled.current <= end) follow();
+      const at = anchor.current;
+      if (at && shown.current.split !== layout.split) {
+        // The other kind of rows: stay at the same line.
+        const [before, now] = [shown.current, layout].map((l) => l.blocks.find((block) => block.file.path === at.path));
+        if (before && now) anchor.current = { path: at.path, offset: carryOver(at.offset, before, now, layout.split) };
+      }
+      shown.current = layout;
+      settle();
+    }
+    look();
+  }, [layout, follow, settle, look]);
+
+  useLayoutEffect(() => {
+    const el = content.current;
+    const gauge = probe.current;
+    if (!el || !gauge) return;
+    const measure = () => {
+      const cell = gauge.firstElementChild!.getBoundingClientRect().width / 100;
+      const bar = gauge.offsetHeight - gauge.clientHeight;
+      setMetrics((now) => (now.cell === cell && now.bar === bar ? now : { cell, bar }));
+      look();
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [look]);
+
+  const pick = useCallback(
+    (index: number) => {
+      const block = shown.current.blocks[index];
+      if (!block) return;
+      picked.current = block.file.path;
+      anchor.current = { path: block.file.path, offset: 0 };
+      settle();
+      look();
+    },
+    [settle, look],
+  );
+  const fold = useCallback((path: string) => setFolds((now) => new Map(now).set(path, !(now.get(path) ?? initial.has(path)))), [initial]);
+  const edit = useCallback((path: string, what: string) => {
+    for (const key of drafts.current.keys()) if (key.startsWith(`${path}\n`)) drafts.current.delete(key);
+    setEditing((now) => new Map(now).set(path, what));
+  }, []);
+  const setHeight = useCallback((path: string, spot: string, height: number) => {
+    const key = `${path}\n${spot}`;
+    if (!height || heights.current.get(key) === height) return;
+    heights.current.set(key, height);
+    remeasure();
+  }, []);
+  const retry = useCallback((path: string) => loader.retry(path), [loader]);
+
+  const all = layout.rows <= DRAW_ALL && layout.blocks.length <= DRAW_ALL / 5;
+  const from = all ? 0 : view.top - OVERSCAN;
+  const to = all ? layout.height : view.top + view.height + STEP + OVERSCAN;
+  const drawn: Block[] = [];
+  for (let i = blockAt(layout, from); i < layout.blocks.length && layout.blocks[i]!.top < to; i++) drawn.push(layout.blocks[i]!);
+  // A comment being written stays, also when it is scrolled away from.
+  for (const [path, what] of editing) {
+    const block = what && !drawn.some((b) => b.file.path === path) ? layout.blocks.find((b) => b.file.path === path) : undefined;
+    if (block) drawn.push(block);
+  }
+
+  // What is on screen first, then what comes next, then what was just passed.
+  useEffect(() => {
+    const wanted: { path: string; more: boolean }[] = [];
+    const above: typeof wanted = [];
+    const start = all ? 0 : Math.max(0, view.top - AHEAD / 2);
+    const end = all ? layout.height : view.top + view.height + AHEAD;
+    for (let i = blockAt(layout, start); i < layout.blocks.length && layout.blocks[i]!.top < end; i++) {
+      const block = layout.blocks[i]!;
+      if (!block.open || block.full) continue;
+      const rows = Math.min(block.rows, Math.ceil((end - block.top) / ROW));
+      (block.top + block.height < view.top ? above : wanted).push({ path: block.file.path, more: rows > (block.state.patch?.rows(split) ?? 0) });
+    }
+    loader.want([...wanted, ...above.reverse()]);
+  }, [layout, loader, loaded, all, split, view.top, view.height]);
+
+  return (
+    <div className="diff-body">
+      <DiffIndex files={files} tree={tree} collapsed={collapsed} onToggle={onToggle} current={view.current} onPick={pick} />
+      <div className="diff-content" ref={content} onScroll={look} style={{ '--diff-column': `${column}px` } as CSSProperties}>
+        <div className="diff-probe diff-lines" ref={probe} aria-hidden="true">
+          <span>{'0'.repeat(100)}</span>
+        </div>
+        <div className="diff-column" style={{ height: layout.height }}>
+          {drawn.map((block) => (
+            <FileBlock
+              key={block.file.path}
+              block={block}
+              sessionId={session.id}
+              from={from}
+              to={to}
+              split={split}
+              comments={byFile.get(block.file.path) ?? NOBODY}
+              editing={editing.get(block.file.path) ?? ''}
+              drafts={drafts.current}
+              onFold={fold}
+              onEdit={edit}
+              onHeight={setHeight}
+              onRetry={retry}
+            />
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function DiffView({ session }: { session: Session }) {
+  const prefs = usePrefs();
   const [mode, setMode] = useState<DiffMode>('session');
-  const [diff, setDiff] = useState<DiffResult | null>(null);
+  const [shown, setShown] = useState<{ diff: DiffResult; files: DiffFile[]; loader: PatchLoader; of: string } | null>(null);
+  const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(new Set());
+  const [roomy, setRoomy] = useState(true);
+  const [loaded, notice] = useReducer((n: number) => n + 1, 0);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
+  /** The latest request: an answer to an earlier one is of no use any more. */
+  const request = useRef(0);
+  const kept = useRef<{ of: string; loader: PatchLoader } | null>(null);
 
   const load = useCallback(async () => {
+    const mine = ++request.current;
     setLoading(true);
     setError('');
     try {
-      setDiff(await api.get<DiffResult>(`/api/sessions/${session.id}/diff?mode=${mode}`));
+      const diff = await api.get<DiffResult>(`/api/sessions/${session.id}/diff?mode=${mode}`);
+      if (mine !== request.current) return;
+      const files = inTreeOrder(diff.files);
+      const of = `${session.id} ${mode}`;
+      setError(diff.error ?? '');
+      // The same comparison again keeps the patches it has.
+      const loader = kept.current?.of === of ? kept.current.loader : new PatchLoader(session.id, notice);
+      loader.update(diff.base_id ?? '', files);
+      kept.current = { of, loader };
+      setShown({ diff, files, loader, of });
     } catch (e) {
-      setError(errorMessage(e));
+      if (mine === request.current) setError(errorMessage(e));
     } finally {
-      setLoading(false);
+      if (mine === request.current) setLoading(false);
     }
   }, [session.id, mode]);
 
@@ -197,14 +564,39 @@ export function DiffView({ session }: { session: Session }) {
   useEffect(() => {
     void load();
   }, [load, session.state === 'idle']);
+  const loader = shown?.loader;
+  useEffect(() => {
+    loader?.open();
+    return () => loader?.close();
+  }, [loader]);
 
-  const files = useMemo(() => (diff ? parsePatch(diff.patch) : []), [diff]);
-  const comments = useReview(session.id);
-  const totals = diff?.files.reduce((sum, f) => ({ added: sum.added + f.added, removed: sum.removed + f.removed }), { added: 0, removed: 0 });
+  const diff = shown?.diff;
+  const files = shown?.files;
+  const tree = useMemo(() => (files && prefs.diffTree ? folderTree(files) : null), [files, prefs.diffTree]);
+  const toggle = useCallback((folder: string) => {
+    setCollapsed((now) => {
+      const next = new Set(now);
+      if (!next.delete(folder)) next.add(folder);
+      return next;
+    });
+  }, []);
 
   return (
     <div className="diff">
       <div className="toolbar">
+        {files && files.length > 0 && (
+          <span className="diff-index-tools">
+            <IconButton icon="tree" label="Show the files as a tree" size={18} active={prefs.diffTree} onClick={() => setPrefs({ diffTree: !prefs.diffTree })} />
+            {tree && tree.folders.length > 0 && (
+              <IconButton
+                icon={collapsed.size ? 'unfold' : 'fold'}
+                label={collapsed.size ? 'Expand all folders' : 'Collapse all folders'}
+                size={18}
+                onClick={() => setCollapsed(new Set(collapsed.size ? [] : folderPaths(tree)))}
+              />
+            )}
+          </span>
+        )}
         <Segmented label="Compare with" options={MODES} value={mode} onChange={setMode} />
         {diff?.is_git && (
           <span className="muted small toolbar-info" title={`${diff.branch} @ ${diff.head}, compared with ${diff.base}`}>
@@ -212,44 +604,42 @@ export function DiffView({ session }: { session: Session }) {
           </span>
         )}
         <span className="spacer" />
-        {totals && diff && diff.files.length > 0 && (
+        {diff && diff.total_files > 0 && (
           <span className="small">
-            {diff.files.length} file{diff.files.length === 1 ? '' : 's'} <span className="diff-add">+{totals.added}</span> <span className="diff-del">−{totals.removed}</span>
+            {diff.total_files} file{diff.total_files === 1 ? '' : 's'} <span className="diff-add">+{diff.added}</span> <span className="diff-del">−{diff.removed}</span>
           </span>
+        )}
+        {files && files.length > 0 && (
+          <IconButton
+            icon="columns"
+            label={roomy ? 'Show old and new side by side' : 'There is no room to show old and new side by side'}
+            size={18}
+            active={prefs.diffSplit && roomy}
+            disabled={!roomy}
+            onClick={() => setPrefs({ diffSplit: !prefs.diffSplit })}
+          />
         )}
         <ReviewButton session={session} />
         <IconButton icon="refresh" label="Refresh" onClick={load} busy={loading} />
       </div>
       {error && <Banner kind="error">{error}</Banner>}
+      {diff && diff.total_files > diff.files.length && (
+        <Banner kind="warn">
+          {diff.total_files} files changed; the first {diff.files.length} are shown.
+        </Banner>
+      )}
       {diff && !diff.is_git && (
         <Empty icon="git" title="Not a git repository">
           Changes are shown when the session's folder is inside a git repository.
         </Empty>
       )}
-      {diff?.is_git && diff.files.length === 0 && !error && (
+      {diff?.is_git && diff.total_files === 0 && !error && (
         <Empty icon="check" title="No changes">
           Nothing differs from {diff.base}.
         </Empty>
       )}
-      {diff && diff.files.length > 0 && (
-        <div className="diff-body">
-          <aside className="diff-files">
-            {diff.files.map((file) => (
-              <a key={file.path} href={`#diff-${file.path}`} onClick={(event) => { event.preventDefault(); document.getElementById(`diff-${file.path}`)?.scrollIntoView({ block: 'start' }); }}>
-                <span className={`diff-status diff-status-${file.status}`}>{file.status}</span>
-                <span className="diff-path">{file.path}</span>
-                <span className="diff-add">+{file.added}</span>
-                <span className="diff-del">−{file.removed}</span>
-              </a>
-            ))}
-          </aside>
-          <div className="diff-content">
-            {diff.truncated && <Banner kind="warn">The diff is large and was cut off; the file list is complete.</Banner>}
-            {files.map((file) => (
-              <FileBlock key={file.path} file={file} defaultOpen={file.lines.length < 400} sessionId={session.id} comments={comments.filter((c) => c.path === file.path)} />
-            ))}
-          </div>
-        </div>
+      {shown && shown.files.length > 0 && (
+        <DiffBody key={shown.of} session={session} files={shown.files} loader={shown.loader} loaded={loaded} tree={tree} collapsed={collapsed} onToggle={toggle} sideBySide={prefs.diffSplit} onRoom={setRoomy} />
       )}
     </div>
   );

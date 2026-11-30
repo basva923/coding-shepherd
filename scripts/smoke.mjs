@@ -288,7 +288,15 @@ check(run.session.input_tokens > 0 && run.session.model_calls === 1 && run.sessi
 check(run.session.preview.startsWith('Done.'), 'the session summary carries the latest message');
 
 res = await api('GET', `/api/sessions/${s1}/diff?mode=worktree`);
-check(res.json.is_git && res.json.files.length === 1 && res.json.files[0].status === 'A' && res.json.patch.includes('frobnicator'), 'worktree diff shows the new file', JSON.stringify(res.json.files));
+check(res.json.is_git && res.json.files.length === 1 && res.json.files[0].status === 'A' && res.json.files[0].added === 1 && !('patch' in res.json), 'the worktree diff lists the new file', JSON.stringify(res.json));
+const changedFile = res.json.files[0];
+const diffBase = res.json.base_id;
+const patches = (files, base = diffBase) => api('POST', `/api/sessions/${s1}/diff/patches`, { base, files });
+res = await patches([{ path: changedFile.path, untracked: true }]);
+check(res.status === 200 && res.json.files[0].patch.includes('frobnicator') && res.json.files[0].version === changedFile.version, 'the changes in a file are fetched on demand', JSON.stringify(res.json));
+res = await patches([{ path: '../../../../../../../../etc/passwd', untracked: true }]);
+check(res.status !== 200 || (res.json.files[0].error && !res.json.files[0].patch), 'nothing outside the repository is shown as a change', JSON.stringify(res.json));
+check((await patches([{ path: changedFile.path }], '--output=/tmp/x')).status === 503, 'a diff only compares with a commit');
 check((await api('GET', `/api/sessions/${s1}/diff?mode=session`)).json.files.length === 1, 'session diff works');
 
 res = await api('GET', `/api/sessions/${s1}/events?before=4&limit=2`);

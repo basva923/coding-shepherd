@@ -177,6 +177,16 @@ export function formatBytes(bytes: number): string {
   return `${(bytes / 1024 / 1024).toFixed(bytes < 10 * 1024 * 1024 ? 1 : 0)} MB`;
 }
 
+/** Width of a line in character cells (tabs and wide characters count for more). */
+export function cells(line: string): number {
+  let width = 0;
+  for (let i = 0; i < line.length; i++) {
+    const code = line.charCodeAt(i);
+    width += code === 9 ? 4 : code >= 0x1100 ? 2 : 1;
+  }
+  return width;
+}
+
 // ---- preferences (this browser only) ---------------------------------------------------
 
 export interface Prefs {
@@ -189,10 +199,14 @@ export interface Prefs {
   panelCollapsed: boolean;
   /** The project whose sessions the navigation and the board show; '' = all of them. */
   project: string;
+  /** The changed files are listed as a tree of folders. */
+  diffTree: boolean;
+  /** Diffs show old and new side by side. */
+  diffSplit: boolean;
 }
 
 const PREFS_KEY = 'shepherd.prefs';
-const defaults: Prefs = { theme: 'system', enterSends: true, navCollapsed: false, panelCollapsed: window.innerWidth < 1280, project: '' };
+const defaults: Prefs = { theme: 'system', enterSends: true, navCollapsed: false, panelCollapsed: window.innerWidth < 1280, project: '', diffTree: false, diffSplit: false };
 
 function readPrefs(): Prefs {
   try {

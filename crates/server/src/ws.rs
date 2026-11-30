@@ -16,7 +16,7 @@ use tokio::sync::mpsc;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 const PING_EVERY: Duration = Duration::from_secs(25);
 /// The largest message a worker may send: a batch of events, a megabyte of
-/// a file, a diff. Workers keep their own messages well under it.
+/// a file, a part of a diff. Workers keep their own messages well under it.
 const WORKER_MAX_MESSAGE: usize = 8 * 1024 * 1024;
 /// The first message only describes the machine; anything bigger is not a worker.
 const MAX_HANDSHAKE_MESSAGE: usize = 256 * 1024;

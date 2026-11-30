@@ -19,8 +19,8 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use shepherd_protocol::sign::Identity;
 use shepherd_protocol::{
-    CommandInfo, Delivery, DiffMode, DiffResult, DirListing, Event, Folder, FoundConversation, FsChunk, FsListing, FsWritten, LoginPrompt, PermissionMode,
-    Request, SessionKind, SessionSpec, SessionState, ToServer, ToWorker, WorkerInfo, enc, kind, now_ms,
+    CommandInfo, Delivery, DiffMode, DiffResult, DirListing, Event, FilePatch, Folder, FoundConversation, FsChunk, FsListing, FsWritten, LoginPrompt,
+    PatchRequest, PermissionMode, Request, SessionKind, SessionSpec, SessionState, ToServer, ToWorker, WorkerInfo, enc, kind, now_ms,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1238,7 +1238,16 @@ impl Hub {
     pub async fn diff(&self, session_id: &str, mode: DiffMode) -> Result<DiffResult, String> {
         let session = self.session(session_id).ok_or("unknown session")?;
         let value = self.request(&session.worker_id, Request::Diff { session_id: session_id.to_owned(), mode }, Duration::from_secs(45)).await?;
-        serde_json::from_value(value).map_err(|e| e.to_string())
+        let diff: DiffResult = serde_json::from_value(value).map_err(|e| e.to_string())?;
+        if diff.is_git && diff.base_id.is_none() {
+            return Err("This worker still runs an older version. It updates itself as soon as none of its sessions is working.".into());
+        }
+        Ok(diff)
+    }
+
+    pub async fn diff_patches(&self, session_id: &str, base: &str, files: Vec<PatchRequest>) -> Result<Vec<FilePatch>, String> {
+        let request = Request::DiffPatches { session_id: session_id.to_owned(), base: base.to_owned(), files };
+        self.session_request(session_id, request, Duration::from_secs(60)).await
     }
 
     pub async fn list_dir(&self, worker_id: &str, path: &str) -> Result<DirListing, String> {

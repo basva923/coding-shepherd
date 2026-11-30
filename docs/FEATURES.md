@@ -144,6 +144,17 @@ here has an end-to-end test (named in brackets; `smoke` is
 - Diff of uncommitted work, of everything since the session started, and of
   the branch against its base, with a file list; the files are not squeezed
   to fit, the list scrolls [changes, smoke].
+- Diffs of any practical size (20 000 files, files with hundreds of thousands
+  of changed lines) open at once and scroll smoothly: changes are fetched as
+  you get to them [changes, smoke].
+- Inline or side by side, with the two sides scrolling together; the choice
+  is remembered, and where there is no room the diff is inline [changes].
+- The file list is flat or a tree with collapsible folders and their totals;
+  the choice is remembered [changes].
+- The file list marks the file being read and follows it while the diff is
+  scrolled [changes].
+- After a refresh only files that changed are fetched again, and a comment
+  being written stays [changes].
 - Optional per-session git worktree, so several sessions can change one
   repository at once [smoke].
 - **Review**: comment on lines of the diff (added, unchanged and removed

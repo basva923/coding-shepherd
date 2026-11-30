@@ -15,6 +15,7 @@ pub mod claude;
 pub mod cli;
 pub mod config;
 pub mod copilot;
+pub mod diff;
 pub mod external;
 pub mod fs;
 pub mod git;
@@ -577,12 +578,15 @@ impl Worker {
     }
 
     /// The directory a session works in, as the root for file access.
-    async fn session_root(&self, session_id: &str) -> Result<fs::Root, String> {
+    async fn session_dir(&self, session_id: &str) -> Result<PathBuf, String> {
         let mailbox = self.mailbox(session_id).ok_or("this session is not known on the worker")?;
         let (reply, result) = oneshot::channel();
         mailbox.send(Cmd::Cwd { reply }).map_err(|_| "the session has ended")?;
-        let cwd = result.await.map_err(|_| "the session has ended")??;
-        fs::Root::open(&cwd).await
+        result.await.map_err(|_| "the session has ended")?
+    }
+
+    async fn session_root(&self, session_id: &str) -> Result<fs::Root, String> {
+        fs::Root::open(&self.session_dir(session_id).await?).await
     }
 
     /// Start signing a backend in; a fresh description follows when done.
@@ -715,6 +719,7 @@ impl Worker {
                 let diff = result.await.map_err(|_| "the session has ended")?;
                 serde_json::to_value(diff).map_err(|e| e.to_string())
             }
+            Request::DiffPatches { session_id, base, files } => value(diff::patches(&self.session_dir(&session_id).await?, &base, files).await?),
             Request::ListDir { path } => {
                 // A worker limited to folders opens its picker in the first.
                 let start = match self.shared.allowed_roots.first() {

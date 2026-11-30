@@ -10,14 +10,26 @@ import { notify } from '../store';
 import type { Session } from '../types';
 import { Banner, Button, Dialog, Field, Icon, IconButton } from '../ui';
 
+interface CommentBoxProps {
+  label: string;
+  initial?: string;
+  /** What was typed before the box was drawn anew, and where to keep what is typed. */
+  draft?: string;
+  onDraft?: (text: string) => void;
+  onSave: (text: string) => void;
+  onCancel: () => void;
+  onRemove?: () => void;
+}
+
 /** The small editor for one comment, used inline in the diff and over the code in the file view. */
-export function CommentBox({ label, initial = '', onSave, onCancel, onRemove }: { label: string; initial?: string; onSave: (text: string) => void; onCancel: () => void; onRemove?: () => void }) {
-  const [text, setText] = useState(initial);
+export function CommentBox({ label, initial = '', draft, onDraft, onSave, onCancel, onRemove }: CommentBoxProps) {
+  const [text, setText] = useState(draft ?? initial);
   const input = useRef<HTMLTextAreaElement>(null);
   useEffect(() => {
     const el = input.current;
     if (!el) return;
-    el.focus();
+    // Drawn anew it may be out of sight: the view stays where it is.
+    el.focus({ preventScroll: draft !== undefined });
     el.setSelectionRange(el.value.length, el.value.length);
   }, []);
   return (
@@ -34,7 +46,10 @@ export function CommentBox({ label, initial = '', onSave, onCancel, onRemove }: 
         value={text}
         aria-label={label}
         placeholder="What should change here, and why?"
-        onChange={(event) => setText(event.target.value)}
+        onChange={(event) => {
+          setText(event.target.value);
+          onDraft?.(event.target.value);
+        }}
         onKeyDown={(event) => {
           if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
             event.preventDefault();

@@ -2298,18 +2298,65 @@ a.nav-item:hover {
   padding: 8px;
   border-right: 1px solid var(--outline-variant);
 }
-.diff-files a {
+.diff-files-sizer {
+  position: relative;
+}
+.diff-files-rows {
+  position: absolute;
+  left: 0;
+  right: 0;
+}
+/* Every row is as high as DiffIndex.tsx says. */
+.diff-entry {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 4px 8px;
+  width: 100%;
+  height: 26px;
+  padding: 0 8px;
+  border: 0;
   border-radius: var(--radius-sm);
+  background: none;
   color: var(--on-surface);
   font-size: 13px;
+  text-align: left;
+  cursor: pointer;
 }
-.diff-files a:hover {
+.diff-entry:hover {
   background: color-mix(in srgb, var(--on-surface) 8%, transparent);
   text-decoration: none;
+}
+/* The file being read. */
+.diff-entry.active {
+  background: var(--secondary-container);
+  color: var(--on-secondary-container);
+}
+.diff-folder {
+  gap: 4px;
+}
+.diff-folder .diff-caret {
+  width: 18px;
+  place-items: center;
+  color: var(--on-surface-variant);
+}
+.diff-folder .diff-del,
+.diff-folder .diff-add {
+  opacity: 0.7;
+}
+.diff-folder .diff-add {
+  margin-left: 4px;
+  margin-right: 4px;
+}
+.diff-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.diff-index-tools {
+  flex: none;
+  display: flex;
 }
 .diff-path {
   flex: 1;
@@ -2344,21 +2391,26 @@ a.nav-item:hover {
 .diff-content {
   flex: 1;
   min-width: 0;
+  position: relative;
   overflow-y: auto;
-  padding: 12px 16px 32px;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
+  /* The view keeps its own place while files above it load. */
+  overflow-anchor: none;
 }
-/* Never shrinks: clipping makes its minimum height 0, so with more changes
-   than fit the column would squeeze the files instead of scrolling. */
+/* The whole diff as one column in which every file has its place: the sizes
+   here are the ones web/src/diff.ts counts with. */
+.diff-column {
+  position: relative;
+}
 .diff-file {
-  flex: none;
+  position: absolute;
+  left: 16px;
+  right: 16px;
   border: 1px solid var(--outline-variant);
   border-radius: var(--radius-md);
   overflow: hidden;
 }
 .diff-file-head {
+  height: 34px;
   display: flex;
   align-items: center;
   background: var(--surface-container);
@@ -2398,11 +2450,54 @@ a.nav-item:hover {
 }
 .diff-lines {
   overflow-x: auto;
+  overflow-y: hidden;
   font: 12.5px/19px var(--mono);
+  tab-size: 4;
+}
+.diff-sizer {
+  position: relative;
+}
+/* Old and new side by side. */
+.diff-sides {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+}
+.diff-sides .diff-gutter {
+  width: 62px;
+}
+.diff-new {
+  border-left: 1px solid var(--outline-variant);
+}
+.diff-none {
+  background: var(--surface-container-low);
+}
+.diff-probe {
+  position: absolute;
+  visibility: hidden;
+  width: 10px;
+  overflow-x: scroll;
 }
 .diff-line {
+  position: absolute;
+  left: 0;
   display: flex;
-  min-width: max-content;
+  min-width: 100%;
+  height: 19px;
+}
+.diff-more {
+  position: absolute;
+  left: 0;
+}
+.diff-note,
+.diff-more {
+  padding: 0 12px;
+  color: var(--on-surface-variant);
+  font: 400 13px/38px var(--font);
+  white-space: nowrap;
+}
+.diff-note .btn,
+.diff-more .btn {
+  height: 28px;
 }
 .diff-gutter {
   flex: none;
@@ -2453,13 +2548,18 @@ a.nav-item:hover {
   color: var(--primary);
 }
 /* Comments stay in view when the code is scrolled sideways. */
+.diff-notes-row {
+  position: absolute;
+  left: 0;
+  right: 0;
+}
 .diff-notes {
   position: sticky;
   left: 0;
   display: flex;
   flex-direction: column;
   gap: 6px;
-  max-width: min(720px, 100%);
+  width: min(720px, var(--diff-column, 100%));
   padding: 6px 12px 8px 26px;
   font: 400 14px/20px var(--font);
 }
@@ -3530,7 +3630,8 @@ a.nav-item:hover {
   .board {
     padding: 56px 10px 24px;
   }
-  .diff-files {
+  .diff-files,
+  .diff-index-tools {
     display: none;
   }
   .toolbar,

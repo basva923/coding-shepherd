@@ -619,7 +619,7 @@ impl Actor {
                 // Diffs can be slow on big repositories; never block the actor.
                 let (cwd, start) = (PathBuf::from(&self.meta.cwd), self.meta.start_head.clone());
                 tokio::spawn(async move {
-                    let _ = reply.send(git::diff(&cwd, mode, start.as_deref()).await);
+                    let _ = reply.send(crate::diff::list(&cwd, mode, start.as_deref()).await);
                 });
             }
         }

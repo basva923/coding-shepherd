@@ -6,6 +6,34 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-11-30
+
+### Added
+
+- **Where you are in a big diff.** The file list of the Changes view marks
+  the file you are reading and keeps it in sight while you scroll.
+- **Changed files as a tree.** The button above the file list shows the
+  files as folders that collapse, with the lines added and removed in each.
+  The diff itself is in the same order.
+- **Side-by-side diffs.** A button in the Changes view shows old and new
+  next to each other instead of inline. Comments go on either side, and
+  switching keeps your place and what you were typing.
+- **Diffs of any size.** Changes are no longer cut off after a megabyte:
+  they are fetched as you scroll to them and only what is on screen is
+  drawn, so a diff of thousands of files opens at once and scrolls smoothly.
+  Files with more than 10 000 changed lines start folded, and very large
+  ones are read in parts.
+
+### Changed
+
+- Renames, binary files, changed file types and files with unusual names are
+  shown correctly whatever the git configuration of the machine.
+
+### Fixed
+
+- A new link to a folder is shown in the changes as what it points to; git
+  was left to look inside that folder, which may be outside the repository.
+
 ## [0.7.2] - 2026-11-30
 
 ### Fixed

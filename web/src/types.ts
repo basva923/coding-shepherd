@@ -125,20 +125,44 @@ export interface VoiceStatus {
 
 export interface DiffFile {
   path: string;
+  /** Where a renamed file came from. */
+  old_path?: string;
   status: string;
   added: number;
   removed: number;
+  /** Not known to git yet. */
+  untracked?: boolean;
+  /** Binary, or too large: there are no line counts. */
+  uncounted?: boolean;
+  /** Changes whenever the file does. */
+  version: string;
 }
 
+/** What changed: the files, without their changes (those are `FilePatch`es). */
 export interface DiffResult {
   is_git: boolean;
   root: string;
   branch: string;
   head: string;
   base: string;
-  patch: string;
-  truncated: boolean;
+  /** The commit compared with, for fetching patches. */
+  base_id?: string;
+  /** Of all files, also when not all are listed. */
+  total_files: number;
+  added: number;
+  removed: number;
   files: DiffFile[];
+  error?: string;
+}
+
+/** The changes in one file, or a part of them. */
+export interface FilePatch {
+  path: string;
+  version: string;
+  patch: string;
+  /** Where the rest starts. */
+  next?: number;
+  error?: string;
 }
 
 export interface DirListing {

@@ -9,22 +9,13 @@
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { highlightLine, type Lang, type Token } from '../highlight';
+import { cells } from '../lib';
 import { renderTokens } from '../markdown';
 
 const LINE = 20;
 const GUTTER = 56;
 /** Lines rendered above and below the visible ones, so scrolling shows no gaps. */
 const OVERSCAN = 30;
-
-/** Width of a line in character cells (tabs and wide characters count for more). */
-function cells(line: string): number {
-  let width = 0;
-  for (let i = 0; i < line.length; i++) {
-    const code = line.charCodeAt(i);
-    width += code === 9 ? 4 : code >= 0x1100 ? 2 : 1;
-  }
-  return width;
-}
 
 interface Props {
   value: string;
