@@ -124,7 +124,7 @@ test.describe('conversations from the terminal', () => {
     expect(events.find((e) => e.data.text === 'and add a test')!.data.source).toBe('user');
   });
 
-  test('a conversation open in another process is not continued here until it is closed there', async ({ page, request }) => {
+  test('a conversation open in another process is not continued here until it is closed there', async ({ page }) => {
     // The CLI records the process that has a conversation open.
     const record = path.join(claudeDir, 'sessions', `${process.pid}.json`);
     fs.mkdirSync(path.dirname(record), { recursive: true });
