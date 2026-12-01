@@ -58,7 +58,8 @@ export COPILOT_CLI_PATH=/nonexistent/copilot
 export CLAUDE_CLI_PATH=/nonexistent/claude
 
 echo "==> API smoke test"
-SHEPHERD_UPDATE_URL=off "$bin/shepherd" --mock --listen "127.0.0.1:$port" --public-url "http://localhost:$port" --data-dir "$tmp/data" >"$tmp/server.log" 2>&1 &
+# Routines may run every minute here, so that one is seen to run on schedule.
+SHEPHERD_UPDATE_URL=off SHEPHERD_ROUTINE_MIN_MINUTES=1 "$bin/shepherd" --mock --listen "127.0.0.1:$port" --public-url "http://localhost:$port" --data-dir "$tmp/data" >"$tmp/server.log" 2>&1 &
 pid=$!
 
 token=

@@ -6,15 +6,19 @@
 //! (error), `write` (creates a file in the working directory), `permission`
 //! (asks for approval unless auto-approve is on), `question` (asks the user;
 //! with `long options` the choices are whole sentences), `parrot` (the reply
-//! is the message exactly as it arrived, a mark in front included).
+//! is the message exactly as it arrived, a mark in front included), `story`
+//! (a long reply of many sentences — with `slow`, written slowly — and
+//! whatever is said to it meanwhile is answered after it, as a real agent
+//! finishes the message it is writing before it reads on).
 //!
 //! As an orchestrator it follows simple instructions by calling the real
 //! orchestration tools, so the whole chain can be tested end to end:
 //! `list workers`, `list sessions`,
 //! `[on <worker>] [in <dir>] [model <id>] [effort <level>] start: <task>`,
 //! `tell <session>: <message>`, `stop <session>`, `diff <session>`,
-//! `approve <session>: <request id>`, `use skill <name>`, and
-//! `show instructions` (what it was told to be).
+//! `approve <session>: <request id>`, `use skill <name>`, `list routines`,
+//! `routine <name> in <project> at <cron schedule>: <prompt>`,
+//! `remove routine <name>`, and `show instructions` (what it was told to be).
 
 use crate::backend::{BackendEvent, EventSink, ToolHost};
 use serde_json::{Value, json};
@@ -198,6 +202,12 @@ impl MockSession {
     }
 }
 
+/// A reply long enough to be interrupted.
+const STORY: &str = "Once there was a shepherd who kept a hundred sheep on a green hill. Every morning she counted them one by one. \
+One day a lamb was missing from the flock. She looked behind the old stone wall. She looked under the willow by the river. \
+At last she heard a small voice from the barn. The lamb had found the bag of oats and eaten all of it. \
+She carried it home and closed the gate. From that day on she counted the sheep twice. And the lamb never went looking for oats again.";
+
 /// What a scripted orchestrator instruction asks for.
 #[derive(Debug, PartialEq)]
 enum Instruction {
@@ -262,6 +272,23 @@ fn parse_instruction(prompt: &str) -> Instruction {
     }
     if lower.starts_with("stop ") {
         return Instruction::Tool("stop_session", json!({"session_id": text[5..].trim()}));
+    }
+    if lower.contains("list routines") {
+        return Instruction::Tool("list_routines", json!({}));
+    }
+    if let Some(name) = lower.strip_prefix("remove routine ") {
+        return Instruction::Tool("save_routine", json!({"name": name.trim(), "delete": true}));
+    }
+    // `routine <name> in <project> at <minute hour day month weekday>: <prompt>`
+    if lower.starts_with("routine ")
+        && let Some((head, prompt)) = text[8..].split_once(':')
+        && let Some((name, rest)) = head.split_once(" in ")
+        && let Some((project, schedule)) = rest.split_once(" at ")
+    {
+        return Instruction::Tool(
+            "save_routine",
+            json!({"name": name.trim(), "project": project.trim(), "schedule": schedule.trim(), "prompt": prompt.trim()}),
+        );
     }
     if lower.contains("list workers") {
         return Instruction::Tool("list_workers", json!({}));
@@ -398,6 +425,15 @@ impl Shared {
             let ok = std::fs::write(&path, format!("written by the mock agent for: {prompt}\n")).is_ok();
             self.tool("write", &format!("create {name}"), if ok { "file created" } else { "could not write" }, ok).await;
         }
+        if has("story") {
+            self.say(STORY, Duration::from_millis(if has("slow") { 120 } else { 15 })).await;
+            let steering: Vec<String> = std::mem::take(&mut *self.steering.lock().unwrap());
+            for note in steering {
+                self.say(&format!("Understood, adjusting course: {note}. "), Duration::from_millis(15)).await;
+            }
+            self.usage(prompt);
+            return Ok(());
+        }
         if has("slow") {
             for step in 1..=20 {
                 if self.aborted.load(Ordering::SeqCst) {
@@ -453,6 +489,12 @@ mod tests {
             parse_instruction("[session update — automatic]\n- \"Fix\" (ses_1) finished.\nTell the user."),
             Instruction::Update("\"Fix\" (ses_1) finished.".into())
         );
+        assert_eq!(
+            parse_instruction("routine Nightly in Webshop at 0 3 * * *: update the dependencies"),
+            Instruction::Tool("save_routine", json!({"name": "Nightly", "project": "Webshop", "schedule": "0 3 * * *", "prompt": "update the dependencies"}))
+        );
+        assert_eq!(parse_instruction("remove routine Nightly"), Instruction::Tool("save_routine", json!({"name": "nightly", "delete": true})));
+        assert_eq!(parse_instruction("list routines"), Instruction::Tool("list_routines", json!({})));
         assert_eq!(parse_instruction("hello"), Instruction::Unknown);
     }
 }

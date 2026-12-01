@@ -257,7 +257,7 @@ function Reasoning({ text, streaming }: { text: string; streaming?: boolean }) {
   );
 }
 
-const SOURCE_LABEL: Record<string, string> = { voice: 'spoken', orchestrator: 'from Shepherd', system: 'automatic update', terminal: 'in the terminal' };
+const SOURCE_LABEL: Record<string, string> = { voice: 'spoken', orchestrator: 'from Shepherd', system: 'automatic update', terminal: 'in the terminal', routine: 'from a routine' };
 
 /**
  * The text of a code review, with each `file:line` it names linked to that
@@ -289,7 +289,7 @@ function ReviewText({ text, sessionId }: { text: string; sessionId: string }) {
 }
 
 function UserMessage({ event, sessionId }: { event: TraceEvent; sessionId: string }) {
-  const { text, source, mode, command } = event.data;
+  const { text, source, mode, command, interrupted } = event.data;
   const [open, setOpen] = useState(false);
   if (source === 'system' && command) {
     // The server's own housekeeping, such as compacting a long conversation.
@@ -315,7 +315,9 @@ function UserMessage({ event, sessionId }: { event: TraceEvent; sessionId: strin
         <div className="msg-meta">
           {source === 'voice' && <Icon name="mic" size={12} />}
           {source === 'terminal' && <Icon name="terminal" size={12} />}
+          {source === 'routine' && <Icon name="clock" size={12} />}
           {SOURCE_LABEL[source] && <span>{SOURCE_LABEL[source]}</span>}
+          {interrupted && <span title="Said while the reply was still being read aloud: the agent was told how far it was heard">· interrupting</span>}
           {mode === 'steer' && <span>· steered</span>}
           <span>{clock(event.ts)}</span>
         </div>

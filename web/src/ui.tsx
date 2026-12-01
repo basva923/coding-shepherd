@@ -15,6 +15,12 @@ const paths: Record<string, ReactNode> = {
       <path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21" />
     </>
   ),
+  'mic-off': (
+    <>
+      <path d="M9 9V6a3 3 0 0 1 5.7-1.3M15 10.5V11a3 3 0 0 1-4.6 2.5" />
+      <path d="M5.5 11a6.5 6.5 0 0 0 10.4 5.2M18.5 11a6.5 6.5 0 0 1-.4 2.2M12 17.5V21M4 4l16 16" />
+    </>
+  ),
   wave: <path d="M4 10v4M8 6v12M12 3v18M16 7v10M20 10v4" />,
   speaker: (
     <>
@@ -115,6 +121,8 @@ const paths: Record<string, ReactNode> = {
   ),
   refresh: <path d="M20 12a8 8 0 1 1-2.6-5.9M20 4v5h-5" />,
   bolt: <path d="M13 3 5 13.5h6L10 21l8-10.5h-6z" />,
+  clock: <path d="M12 3.5a8.5 8.5 0 1 0 0 17 8.5 8.5 0 0 0 0-17zM12 7.5V12l3 2" />,
+  play: <path d="M8 5.5v13l10.5-6.5z" />,
   edit: <path d="M4 20h4L19 9l-4-4L4 16zM13.5 6.5l4 4" />,
   sparkle: <path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8zM19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8z" />,
   logout: <path d="M10 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h4M15 8l4 4-4 4M19 12H9" />,

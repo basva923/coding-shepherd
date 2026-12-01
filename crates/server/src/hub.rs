@@ -170,6 +170,8 @@ pub struct NewSession {
     /// Shepherd only: start a new conversation although one is open, which
     /// is then archived. Otherwise asking for Shepherd gives the open one.
     pub fresh: bool,
+    /// The routine this session is a run of.
+    pub routine_id: Option<String>,
 }
 
 type PendingReply = (String, oneshot::Sender<Result<Value, String>>);
@@ -247,6 +249,12 @@ impl Hub {
 
     fn publish_session(&self, session: &SessionRow) {
         self.publish(None, json!({"t": "session", "session": session}), None);
+    }
+
+    /// Tell every open browser something that is not about one session: a
+    /// change to what other parts of the server keep (routines).
+    pub fn announce(&self, message: Value) {
+        self.publish(None, message, None);
     }
 
     pub fn notice(&self, session_id: Option<&str>, level: &str, message: &str) {
@@ -992,7 +1000,8 @@ impl Hub {
         let title =
             new.spec.title.clone().filter(|t| !t.trim().is_empty()).or_else(|| new.prompt.as_deref().map(first_line)).unwrap_or_else(|| "New session".into());
         let title_locked = new.spec.title.as_deref().is_some_and(|t| !t.trim().is_empty());
-        let session = new_row(&new.worker_id, new.project_id, new.spec.clone(), new.parent_id, title, title_locked, now, now);
+        let mut session = new_row(&new.worker_id, new.project_id, new.spec.clone(), new.parent_id, title, title_locked, now, now);
+        session.routine_id = new.routine_id;
         // In one step, so that two requests at once cannot both open a
         // Shepherd conversation, nor archive each other's.
         let moved = {
@@ -1025,6 +1034,17 @@ impl Hub {
     }
 
     pub fn send_message(&self, session_id: &str, text: &str, mode: Delivery, source: &str) -> Result<(), String> {
+        self.deliver(session_id, text, mode, source, None)
+    }
+
+    /// What was said in a live voice conversation. `heard`: it was said
+    /// while the session's reply was still being read aloud, and that is
+    /// how far the reply was heard.
+    pub fn send_spoken(&self, session_id: &str, text: &str, mode: Delivery, heard: Option<String>) -> Result<(), String> {
+        self.deliver(session_id, text, mode, "voice", heard)
+    }
+
+    fn deliver(&self, session_id: &str, text: &str, mode: Delivery, source: &str, heard: Option<String>) -> Result<(), String> {
         let session = self.session(session_id).ok_or("unknown session")?;
         if text.trim().is_empty() {
             return Err("the message is empty".into());
@@ -1041,7 +1061,8 @@ impl Hub {
             }
             self.set_archived(session_id, false)?;
         }
-        self.send_to_worker(&session.worker_id, ToWorker::Send { session_id: session_id.to_owned(), text: text.to_owned(), mode, source: source.to_owned() })
+        let message = ToWorker::Send { session_id: session_id.to_owned(), text: text.to_owned(), mode, source: source.to_owned(), heard };
+        self.send_to_worker(&session.worker_id, message)
     }
 
     /// Run one of the agent's own slash commands in a session.
@@ -1219,6 +1240,11 @@ impl Hub {
             .collect();
         done.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
         done
+    }
+
+    /// Whether a run of a routine is still at work.
+    pub fn routine_busy(&self, routine_id: &str) -> bool {
+        self.sessions.read().unwrap().values().any(|s| s.routine_id.as_deref() == Some(routine_id) && s.archived_at.is_none() && is_busy(s))
     }
 
     pub async fn delete_session(&self, session_id: &str) -> Result<(), String> {
@@ -1413,6 +1439,7 @@ fn new_row(
         created_at,
         updated_at,
         archived_at: None,
+        routine_id: None,
         spec,
     }
 }
@@ -1606,6 +1633,7 @@ pub(crate) mod tests {
             created_at: 0,
             updated_at: 0,
             archived_at: None,
+            routine_id: None,
         }
     }
 

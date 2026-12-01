@@ -44,6 +44,10 @@ pub struct Settings {
     /// Proxy for the server's own connections and its built-in worker.
     /// Fields left empty come from the server's environment.
     pub proxy: ProxyConfig,
+    /// The owner's time zone, as the time zone database names it
+    /// ("Europe/Brussels"): the one the schedules of routines are in.
+    /// Empty until one is chosen, which means UTC.
+    pub timezone: String,
 }
 
 impl Default for Settings {
@@ -59,6 +63,7 @@ impl Default for Settings {
             shepherd_context_limit: 60_000,
             shepherd_may_approve: false,
             proxy: ProxyConfig::default(),
+            timezone: String::new(),
         }
     }
 }
@@ -88,6 +93,9 @@ impl Settings {
         }
         self.proxy = ProxyConfig { https: self.proxy.https.trim().into(), http: self.proxy.http.trim().into(), no_proxy: self.proxy.no_proxy.trim().into() };
         self.proxy.validate()?;
+        self.timezone = self.timezone.trim().to_owned();
+        // Also says so when this server has no data for the zone.
+        crate::tz::Zone::load(&self.timezone)?;
         Ok(self)
     }
 
@@ -142,6 +150,9 @@ impl Settings {
         }
         if self.proxy != other.proxy {
             names.push("proxy");
+        }
+        if self.timezone != other.timezone {
+            names.push("time zone");
         }
         names
     }
@@ -206,6 +217,9 @@ async fn write(req: &mut Request) -> Api {
     if changed.contains(&"proxy") {
         proxy::set(app.settings.proxy());
         crate::orchestrator::proxy_changed().await;
+    }
+    if changed.contains(&"time zone") {
+        app.routines.zone_changed();
     }
     Ok(json!({"settings": wanted, "proxy_environment": app.settings.environment.redacted()}))
 }
@@ -283,5 +297,10 @@ mod tests {
         let before = Settings::default();
         let after = Settings { session_effort: "high".into(), proxy: ProxyConfig { no_proxy: ".lan".into(), ..Default::default() }, ..Default::default() };
         assert_eq!(after.changes(&before), ["session model", "proxy"]);
+        // A time zone is a name from the time zone database, never a path.
+        assert!(Settings { timezone: " UTC ".into(), ..Default::default() }.checked().is_ok());
+        assert!(Settings { timezone: "../../etc/passwd".into(), ..Default::default() }.checked().is_err());
+        assert!(Settings { timezone: "Mars/Olympus_Mons".into(), ..Default::default() }.checked().unwrap_err().contains("time zone"));
+        assert_eq!(Settings { timezone: "UTC".into(), ..Default::default() }.changes(&before), ["time zone"]);
     }
 }

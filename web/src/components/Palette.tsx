@@ -123,7 +123,7 @@ export function Palette({ actions, onOpenSession, onClose }: { actions: PaletteA
 }
 
 export function ShortcutHelp({ shortcuts, onClose }: { shortcuts: Shortcut[]; onClose: () => void }) {
-  const groups: Shortcut['group'][] = ['Anywhere', 'Go to', 'In a session', 'Message box'];
+  const groups: Shortcut['group'][] = ['Anywhere', 'Go to', 'In a session', 'Voice', 'Message box'];
   return (
     <Dialog title="Keyboard shortcuts" onClose={onClose} wide>
       <div className="shortcut-groups">

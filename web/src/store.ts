@@ -14,7 +14,7 @@
 import { useSyncExternalStore } from 'react';
 import { ApiError, api, errorMessage, setUnauthorizedHandler } from './api';
 import { clearReview, pruneReviews } from './review';
-import type { Bootstrap, Defaults, Project, Session, TraceEvent, VoiceStatus, Worker } from './types';
+import type { Bootstrap, Defaults, Project, Routine, Session, TraceEvent, VoiceStatus, Worker } from './types';
 
 export interface Trace {
   events: TraceEvent[];
@@ -44,6 +44,9 @@ export interface State {
   localWorker: string;
   workers: Record<string, Worker>;
   projects: Record<string, Project>;
+  routines: Record<string, Routine>;
+  /** The time zone the schedules of routines are in. */
+  timezone: string;
   sessions: Record<string, Session>;
   traces: Record<string, Trace>;
   voice: VoiceStatus;
@@ -65,6 +68,8 @@ let state: State = {
   localWorker: 'local',
   workers: {},
   projects: {},
+  routines: {},
+  timezone: 'UTC',
   sessions: {},
   traces: {},
   voice: { available: false, state: 'off' },
@@ -198,6 +203,46 @@ export async function renameProject(id: string, name: string) {
 export async function removeProject(id: string) {
   await api.delete(`/api/projects/${id}`);
   dropProject(id);
+  // Its routines went with it.
+  set({ routines: Object.fromEntries(Object.entries(state.routines).filter(([, routine]) => routine.project_id !== id)) });
+}
+
+// ---- routines --------------------------------------------------------------------
+
+function upsertRoutine(routine: Routine) {
+  set({ routines: { ...state.routines, [routine.id]: routine } });
+}
+
+function dropRoutine(id: string) {
+  const { [id]: _gone, ...routines } = state.routines;
+  set({ routines });
+}
+
+/** What a routine is made of; all of it when one is made, any of it when one is changed. */
+export type RoutineInput = Partial<Pick<Routine, 'name' | 'prompt' | 'schedule' | 'project_id' | 'worktree' | 'enabled'>>;
+
+/** Make a routine (`id` empty) or change one. */
+export async function saveRoutine(id: string, input: RoutineInput): Promise<Routine> {
+  const routine = id ? await api.patch<Routine>(`/api/routines/${id}`, input) : await api.post<Routine>('/api/routines', input);
+  upsertRoutine(routine);
+  return routine;
+}
+
+export async function removeRoutine(id: string) {
+  await api.delete(`/api/routines/${id}`);
+  dropRoutine(id);
+}
+
+/** Run a routine now, whatever its schedule says. Answers with the session. */
+export async function runRoutine(id: string): Promise<Session> {
+  const session = await api.post<Session>(`/api/routines/${id}/run`);
+  upsertSession(session);
+  return session;
+}
+
+/** The time zone schedules are in, after it was changed in the settings. */
+export function setTimezone(timezone: string) {
+  set({ timezone: timezone || 'UTC' });
 }
 
 // ---- traces ----------------------------------------------------------------------
@@ -465,6 +510,12 @@ function onMessage(raw: string) {
     case 'project_removed':
       dropProject(message.id);
       break;
+    case 'routine':
+      upsertRoutine(message.routine);
+      break;
+    case 'routine_removed':
+      dropRoutine(message.id);
+      break;
     case 'worker_removed': {
       const { [message.id as string]: _gone, ...workers } = state.workers;
       set({ workers });
@@ -559,6 +610,8 @@ function applyBootstrap(boot: Bootstrap) {
     localWorker: boot.local_worker,
     workers: Object.fromEntries(boot.workers.map((w) => [w.id, w])),
     projects: Object.fromEntries((boot.projects ?? []).map((p) => [p.id, p])),
+    routines: Object.fromEntries((boot.routines ?? []).map((r) => [r.id, r])),
+    timezone: boot.timezone || 'UTC',
     sessions: Object.fromEntries(boot.sessions.map((s) => [s.id, s])),
     voice: boot.voice,
     defaults: boot.defaults ?? state.defaults,
@@ -603,7 +656,7 @@ export async function signOut() {
   await api.post('/api/auth/logout').catch(() => {});
   closeStream();
   stopPolling();
-  set({ auth: 'signed-out', sessions: {}, traces: {}, workers: {}, projects: {}, user: null });
+  set({ auth: 'signed-out', sessions: {}, traces: {}, workers: {}, projects: {}, routines: {}, user: null });
 }
 
 setUnauthorizedHandler(() => {

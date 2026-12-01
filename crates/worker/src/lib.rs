@@ -507,13 +507,13 @@ impl Worker {
                 match self.create(&session_id, spec, prompt.is_some()) {
                     Ok(mailbox) => {
                         if let Some(text) = prompt {
-                            let _ = mailbox.send(Cmd::Send { text, mode: Default::default(), source });
+                            let _ = mailbox.send(Cmd::Send { text, mode: Default::default(), source, heard: None });
                         }
                     }
                     Err(message) => self.report(&session_id, message),
                 }
             }
-            ToWorker::Send { session_id, text, mode, source } => self.to_session(&session_id, Cmd::Send { text, mode, source }),
+            ToWorker::Send { session_id, text, mode, source, heard } => self.to_session(&session_id, Cmd::Send { text, mode, source, heard }),
             ToWorker::Command { session_id, name, input, source } => self.to_session(&session_id, Cmd::Command { name, input, source }),
             ToWorker::Aside { session_id, id, question } => self.to_session(&session_id, Cmd::Aside { id, question }),
             ToWorker::Refresh { session_id } => {
@@ -970,7 +970,7 @@ mod tests {
         // The server only stored the first three events, then the link dropped.
         worker.handle(ToWorker::Ack { session_id: "ses_a".into(), seq: 3 }).await;
         worker.disconnected();
-        worker.handle(ToWorker::Send { session_id: "ses_a".into(), text: "again".into(), mode: Delivery::Enqueue, source: "user".into() }).await;
+        worker.handle(ToWorker::Send { session_id: "ses_a".into(), text: "again".into(), mode: Delivery::Enqueue, source: "user".into(), heard: None }).await;
         tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
         assert!(rx.try_recv().is_err(), "nothing is sent while disconnected");
 
@@ -1026,7 +1026,9 @@ mod tests {
         assert_eq!(streamed, stored[1].data["text"].as_str().unwrap(), "the answer is streamed while it is written");
         // The agent is attached anew when its instructions change, and keeps working.
         worker.handle(ToWorker::Refresh { session_id: "ses_s".into() }).await;
-        worker.handle(ToWorker::Send { session_id: "ses_s".into(), text: "and now?".into(), mode: Delivery::Enqueue, source: "user".into() }).await;
+        worker
+            .handle(ToWorker::Send { session_id: "ses_s".into(), text: "and now?".into(), mode: Delivery::Enqueue, source: "user".into(), heard: None })
+            .await;
         let events = drain(&mut rx, SessionState::Idle).await;
         assert!(!events.iter().any(|e| e.kind == kind::ASIDE), "{events:?}");
         assert!(events.iter().any(|e| e.kind == kind::ASSISTANT && e.data["text"] == "Done. You said: and now?"));
@@ -1042,7 +1044,9 @@ mod tests {
         worker.handle(ToWorker::Start { session_id: "ses_q".into(), spec: spec(&dir), prompt: Some("ask me a question".into()), source: "user".into() }).await;
         let events = drain(&mut rx, SessionState::Waiting).await;
         assert!(events.iter().any(|e| e.kind == kind::QUESTION));
-        worker.handle(ToWorker::Send { session_id: "ses_q".into(), text: "Proper refactor".into(), mode: Delivery::Enqueue, source: "user".into() }).await;
+        worker
+            .handle(ToWorker::Send { session_id: "ses_q".into(), text: "Proper refactor".into(), mode: Delivery::Enqueue, source: "user".into(), heard: None })
+            .await;
         let events = drain(&mut rx, SessionState::Idle).await;
         assert!(events.iter().any(|e| e.kind == kind::QUESTION_DONE && e.data["answer"] == "Proper refactor"));
         assert!(events.iter().any(|e| e.kind == kind::ASSISTANT && e.data["text"].as_str().unwrap().contains("Going with: Proper refactor")));

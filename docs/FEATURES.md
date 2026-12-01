@@ -17,8 +17,11 @@ here has an end-to-end test (named in brackets; `smoke` is
   worktree, with a chosen agent, model and reasoning effort), message or
   steer a session, read how it ended or its
   transcript, wait for it, stop it, read its diff, search all transcripts,
-  follow a session it did not start, archive sessions you are done with
+  follow a session it did not start, archive sessions you are done with,
+  list routines and make, change or remove one when you ask
   [shepherd, smoke, archive].
+- While it answers a session update it makes no routine: that waits for
+  you [unit tests in `orchestrator.rs`].
 - Runs on GitHub Copilot or Claude Code, chosen in Settings [claude].
 - It passes on what you asked for — what and why, not how — and adds
   nothing of its own to a session's instructions [shepherd].
@@ -113,9 +116,10 @@ here has an end-to-end test (named in brackets; `smoke` is
   also from inside the message box [shortcuts].
 - Shortcuts for everything frequent: new session, next and previous
   session, archive this session (`e`), go to Shepherd, board, projects,
-  workers, skills and settings, the views of a session, the message box, folding the side panels, stopping a turn,
-  queueing a message, approving and denying, picking an answer
-  [shortcuts, session].
+  routines, workers, skills and settings, the views of a session, the
+  message box, folding the side panels, stopping a turn, queueing a message,
+  approving and denying, picking an answer, and a voice conversation (start
+  or end it, stop the reading, the microphone) [shortcuts, session, voice].
 - Keys that decide something (approve, deny, pick an answer) only act on
   the session that is open, on one request at a time, and never on the
   board [shortcuts, session].
@@ -196,6 +200,35 @@ here has an end-to-end test (named in brackets; `smoke` is
 - Sessions from before projects existed are sorted into projects made from
   the folders they ran in [unit test in `db.rs`].
 
+## Routines
+
+- A routine is a prompt that starts a coding session in a project on a
+  schedule; optionally every run works in a git worktree of its own
+  [routines, smoke].
+- The schedule is cron (minute, hour, day of the month, month, day of the
+  week; lists, ranges, steps, names, `@daily` and the like). The dialog
+  offers the common ones and shows the next runs of whatever is typed; what
+  is not a schedule, never runs, or runs more often than every five minutes
+  is refused with the reason [routines, smoke, unit tests in `cron.rs`].
+- Schedules are in your time zone, a setting that starts as your browser's:
+  nine o'clock stays nine o'clock when the clocks change. A time the clocks
+  skip runs that much later; a time they show twice runs once
+  [routines, smoke, unit tests in `cron.rs` and `tz.rs`].
+- A run is an ordinary session, named after its routine and marked as its
+  run; its first message says it came from a routine. The Routines page
+  shows each routine's next run, its latest runs and what the last one came
+  to [routines, smoke].
+- A routine does not start while its previous run is still at work, nor
+  when its worker is offline: the run is skipped and the routine says why
+  [smoke].
+- A run the server was not there for is made up for within a quarter of an
+  hour, and skipped after that [unit test in `routines.rs`].
+- Run a routine now; switch it off and on; change it; remove it (its
+  sessions stay). Removing a project removes its routines
+  [routines, smoke].
+- Routines made or changed elsewhere — another tab, Shepherd — appear by
+  themselves [routines].
+
 ## Workers
 
 - A machine has one worker: one identity and one service of the user the
@@ -251,9 +284,29 @@ here has an end-to-end test (named in brackets; `smoke` is
 - Dictate a message; have a reply read aloud [voice].
 - Spoken messages are marked for the agent, which then answers in plain
   spoken text — no code or Markdown — until you type again [voice, claude].
-- Hands-free conversation: talk, the reply is spoken while it is written,
-  talking over it interrupts. It uses the page's own connection, like
+- Hands-free conversation: talk, and the reply is spoken sentence by
+  sentence while it is written. It uses the page's own connection, like
   everything else [voice].
+- **Talking over a reply stops it at once**, and none of the rest is read —
+  also when the agent goes on writing it. The agent is told that it was
+  interrupted and how far it was heard, so it does not build on what you
+  never heard; the message is marked as interrupting [voice, unit tests in
+  `dialogue.rs`].
+- **A sound is not a turn.** A cough, a key or a noise that stays does not
+  cost the reply: it is held for a moment and goes on where it was. So does
+  "mm-hmm" while you listen [voice, detector, unit tests in `dialogue.rs`].
+- **"Stop"** (or "wait", "hold on") while a reply is read ends the reading
+  without bothering the agent; so do the pulsing circle and the `S` key.
+  The microphone can be turned off (`M`), and `V` starts or ends the
+  conversation [voice].
+- A turn ends after a pause you choose (quick, normal, patient); a short
+  answer ends sooner. A soft tone says that you were heard; it can be
+  turned off [voice, detector].
+- A question the agent asks is read with its options, and what you say
+  answers it. A tool request is announced and decided on the screen
+  [unit tests in `dialogue.rs`].
+- The conversation survives a broken connection: it reconnects and goes on
+  where it was, without saying anything twice [voice].
 - The conversation goes on while you look at something else: another
   session, the board, the settings. The navigation shows it and leads back;
   another session's waveform button moves it there [voice].
@@ -286,6 +339,7 @@ here has an end-to-end test (named in brackets; `smoke` is
 - Shepherd's standing instructions, context limit, and whether it may
   approve tool requests [settings, smoke].
 - Network proxy [settings, smoke].
+- The time zone the schedules of routines are in [routines, smoke].
 
 ## Account and security
 

@@ -42,6 +42,7 @@ Handing over work
 - Use the model, reasoning effort, worktree and approval mode the user asked for; otherwise leave them out, so the user's defaults apply.
 - A session runs in a project: name it. Ask the user only when it is really unclear which project they mean, and add a project only when they ask for one.
 - Independent pieces of work run as separate sessions. Sessions that change the same repository at the same time each get their own worktree.
+- A routine starts a session with the same prompt on a schedule. Make or change one only when the user asks for work that repeats.
 
 Following sessions
 - You are told when a session you started or messaged finishes, asks something, needs an approval or fails ("[session update ...]"). Do not poll and do not wait.
@@ -114,6 +115,7 @@ pub fn new_orchestrator_session(
         parent_id: None,
         source: source.to_owned(),
         fresh: false,
+        routine_id: None,
     })
 }
 
@@ -294,6 +296,22 @@ fn tool_list() -> Vec<ToolDef> {
         ),
         tool("search_sessions", true, "Search what was said and run in all sessions.", json!({"query": {"type": "string"}, "session_id": session}), &["query"]),
         tool("follow_session", false, "Get updates for a session you did not start.", json!({"session_id": session}), &["session_id"]),
+        tool("list_routines", true, "The user's routines: prompts that start a session in a project on a schedule.", json!({}), &[]),
+        tool(
+            "save_routine",
+            false,
+            "Make a routine, or change the one with that name. `delete` removes it.",
+            json!({
+                "name": {"type": "string"},
+                "prompt": {"type": "string", "description": "What each run is asked to do, as for start_session."},
+                "schedule": {"type": "string", "description": "Cron: minute hour day month weekday, in the user's time zone. \"0 9 * * 1-5\" is weekdays at nine."},
+                "project": project,
+                "isolate_worktree": {"type": "boolean"},
+                "enabled": {"type": "boolean"},
+                "delete": {"type": "boolean"},
+            }),
+            &["name"],
+        ),
         tool("use_skill", true, "Load a skill's instructions, by its name in your list of skills.", json!({"name": {"type": "string"}}), &["name"]),
     ]
 }
@@ -375,6 +393,8 @@ fn automatic_turn_allows(tool: &str, target: Option<&str>, about: &HashSet<Strin
     match tool {
         "start_session" => needs_user("Starting a session"),
         "create_project" => needs_user("Adding a project"),
+        // A routine goes on starting sessions long after this turn.
+        "save_routine" => needs_user("Changing a routine"),
         "send_to_session" | "decide_permission" | "archive_sessions" if !within => needs_user("Reaching another session"),
         _ => Ok(()),
     }
@@ -635,6 +655,7 @@ async fn run_tool(hub: &Arc<Hub>, caller: &str, name: &str, args: &Value) -> Res
                 parent_id: Some(caller.to_owned()),
                 source: "orchestrator".into(),
                 fresh: false,
+                routine_id: None,
             };
             app().settings.get().apply_defaults(&mut new.spec, offered);
             if let (Some(effort), Some(offered)) = (effort, offered) {
@@ -847,6 +868,38 @@ async fn run_tool(hub: &Arc<Hub>, caller: &str, name: &str, args: &Value) -> Res
             hub.follow(&session.id, Some(caller.to_owned()))?;
             Ok(format!("You will now receive updates for \"{}\".", session.title))
         }
+        "list_routines" => Ok(app().routines.describe()),
+        "save_routine" => {
+            automatic_check(None)?;
+            let routines = &app().routines;
+            let name = required(args, "name")?;
+            let existing = routines.resolve(name);
+            if flag(args, "delete") {
+                let routine = existing.ok_or_else(|| format!("there is no routine \"{name}\"; list_routines shows their names"))?;
+                routines.remove(&routine.id).await?;
+                return Ok(format!("Removed the routine \"{}\".", routine.name));
+            }
+            let project_id = match text_arg(args, "project") {
+                Some(reference) => Some(hub.resolve_project(reference)?.id),
+                None => None,
+            };
+            let change = crate::routines::Change {
+                name: existing.is_none().then(|| name.to_owned()),
+                prompt: text_arg(args, "prompt").map(passed_on),
+                schedule: text_arg(args, "schedule").map(str::to_owned),
+                project_id,
+                worktree: args.get("isolate_worktree").and_then(Value::as_bool),
+                enabled: args.get("enabled").and_then(Value::as_bool),
+            };
+            let saved = routines.save(existing.as_ref().map(|r| r.id.as_str()).unwrap_or_default(), change)?;
+            let zone = routines.zone();
+            let when = match saved.next_run_at {
+                Some(next) => format!("next run {} ({})", crate::cron::local_time(next, &zone), crate::routines::zone_name()),
+                None => "switched off".into(),
+            };
+            let project = hub.project(&saved.row.project_id).map(|p| p.name).unwrap_or_default();
+            Ok(format!("Saved the routine \"{}\": {} in {project}, {when}.", saved.row.name, saved.row.schedule))
+        }
         "use_skill" => {
             let name = required(args, "name")?.to_lowercase();
             match app().skills.get(&name).filter(|skill| skill.enabled) {
@@ -882,7 +935,10 @@ mod tests {
         assert!(Tools { hub: Weak::new() }.tools(SessionKind::Coding).is_empty());
         // Everything that can change something is closed to a side question.
         let changing: Vec<&str> = tools.iter().filter(|t| !t.read_only).map(|t| t.name.as_str()).collect();
-        assert_eq!(changing, ["create_project", "start_session", "send_to_session", "stop_session", "decide_permission", "archive_sessions", "follow_session"]);
+        assert_eq!(
+            changing,
+            ["create_project", "start_session", "send_to_session", "stop_session", "decide_permission", "archive_sessions", "follow_session", "save_routine"]
+        );
         // The definitions travel with every model call: keep them lean.
         let size: usize = tools.iter().map(|t| t.description.len() + t.parameters.to_string().len()).sum();
         assert!(size < 6500, "the tool definitions grew to {size} bytes");
@@ -950,6 +1006,8 @@ mod tests {
         // Anything that reaches further waits for the user.
         assert!(automatic_turn_allows("start_session", None, &about).unwrap_err().contains("go-ahead"));
         assert!(automatic_turn_allows("create_project", None, &about).is_err(), "so does reaching a folder no project had");
+        assert!(automatic_turn_allows("save_routine", None, &about).is_err(), "and what would go on starting sessions by itself");
+        assert!(automatic_turn_allows("list_routines", None, &about).is_ok());
         assert!(automatic_turn_allows("send_to_session", Some("ses_b"), &about).is_err());
         assert!(automatic_turn_allows("decide_permission", Some("ses_b"), &about).is_err());
         assert!(automatic_turn_allows("archive_sessions", Some("ses_a"), &about).is_ok());

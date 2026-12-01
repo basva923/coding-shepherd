@@ -5,6 +5,7 @@ mod app;
 mod assets;
 mod auth;
 mod cbor;
+mod cron;
 mod db;
 mod files;
 mod guard;
@@ -13,9 +14,11 @@ mod hub;
 mod install;
 mod live;
 mod orchestrator;
+mod routines;
 mod settings;
 mod skills;
 mod store;
+mod tz;
 mod update;
 mod voice;
 mod webauthn;
@@ -59,6 +62,8 @@ ENVIRONMENT
   SHEPHERD_LOG               error | warn | info (default) | debug
   SHEPHERD_WEB_DIR           serve the web UI from this directory instead of the built-in copy
   SHEPHERD_UPDATE_URL        release feed to update from, or `off` to never check
+  SHEPHERD_ROUTINE_MIN_MINUTES
+                             shortest time between two runs of a routine [default 5]
   HTTPS_PROXY, HTTP_PROXY, NO_PROXY
                              proxy for the server's own connections (updates, voice
                              models) and for the agents of its built-in worker.
@@ -207,6 +212,10 @@ fn router() -> Router {
         .push(Router::with_path("skills/{name}").put(skills::save_handler).delete(skills::remove_handler))
         .push(Router::with_path("projects").get(api::list_projects_handler).post(api::create_project_handler))
         .push(Router::with_path("projects/{id}").patch(api::rename_project_handler).delete(api::remove_project_handler))
+        .push(Router::with_path("routines").get(routines::list_handler).post(routines::create_handler))
+        .push(Router::with_path("routines/preview").post(routines::preview_handler))
+        .push(Router::with_path("routines/{id}").patch(routines::update_handler).delete(routines::remove_handler))
+        .push(Router::with_path("routines/{id}/run").post(routines::run_handler))
         .push(Router::with_path("workers").get(api::list_workers_handler))
         .push(Router::with_path("workers/enroll").post(api::enroll_handler))
         .push(Router::with_path("join-keys").get(api::join_keys_handler).post(api::create_join_key_handler))
@@ -233,10 +242,15 @@ fn router() -> Router {
         .push(Router::with_path("voice/enable").post(voice::enable_handler))
         .push(Router::with_path("voice/stt").post(voice::stt_handler))
         .push(Router::with_path("voice/tts").post(voice::tts_handler))
-        .push(Router::with_path("voice/live").get(voice::live_handler))
-        .push(Router::with_path("voice/live/{id}/utterance").post(voice::utterance_handler))
-        .push(Router::with_path("voice/live/{id}/cancel").post(voice::cancel_handler))
-        .push(Router::with_path("voice/live/{id}/audio/{clip}").get(voice::audio_handler));
+        .push(Router::with_path("voice/live").post(voice::live::open_handler))
+        .push(
+            Router::with_path("voice/live/{id}")
+                .delete(voice::live::close_handler)
+                .push(Router::with_path("events").get(voice::live::events_handler))
+                .push(Router::with_path("utterance").post(voice::live::utterance_handler))
+                .push(Router::with_path("interrupt").post(voice::live::interrupt_handler))
+                .push(Router::with_path("audio/{clip}").get(voice::live::audio_handler)),
+        );
 
     let api = Router::with_path("api")
         .hoop(auth::same_origin)
@@ -288,7 +302,7 @@ async fn serve(options: HashMap<String, String>) -> Result<(), String> {
             store::login_all(c)
         })
         .await?;
-    let (stored_settings, stored_skills) = db.read(|c| Ok((settings::load(c)?, store::skill_all(c)?))).await?;
+    let (stored_settings, stored_skills, stored_routines) = db.read(|c| Ok((settings::load(c)?, store::skill_all(c)?, store::routine_all(c)?))).await?;
     // Also makes the stored proxy settings those of this process.
     let settings = settings::SettingsStore::new(stored_settings);
 
@@ -305,11 +319,13 @@ async fn serve(options: HashMap<String, String>) -> Result<(), String> {
         updates: Default::default(),
         settings,
         skills: skills::Skills::new(stored_skills),
+        routines: routines::Routines::new(stored_routines),
     });
 
     orchestrator::start_local_worker(&hub, data_dir.join("worker"), mock);
     app().voice.autostart();
     app().updates.watch();
+    app().routines.watch();
 
     let acceptor = TcpListener::new(listen).try_bind().await.map_err(|e| format!("cannot listen on {listen}: {e}"))?;
     println!();

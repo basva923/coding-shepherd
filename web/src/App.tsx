@@ -9,7 +9,7 @@ import { listen, type Shortcut } from './shortcuts';
 import { archiveSessions, attempt, dismiss, getState, notify, start, useStore } from './store';
 import type { Session } from './types';
 import { Button, Empty, IconButton, Spinner } from './ui';
-import { endLive, useLive } from './voice';
+import { currentLive, endLive, interruptLive, muteLive, startLive, useLive } from './voice';
 import { Auth } from './components/Auth';
 import { Board } from './components/Board';
 import { Chat } from './components/Chat';
@@ -19,6 +19,7 @@ import { Nav, openShepherd, VoiceDock } from './components/Nav';
 import { NewSession } from './components/NewSession';
 import { Palette, ShortcutHelp, type PaletteAction } from './components/Palette';
 import { Projects } from './components/Projects';
+import { Routines } from './components/Routines';
 import { SessionPanel } from './components/SessionPanel';
 import { Settings } from './components/Settings';
 import { Skills } from './components/Skills';
@@ -187,7 +188,7 @@ export function App() {
   }, [route.page, sessionId]);
   useEffect(() => setFull(false), [sessionId]);
 
-  // A voice conversation outlives the page it was started on (`voice.ts`),
+  // A voice conversation outlives the page it was started on (`voice/live.ts`),
   // but not its session: it ends when that is archived or deleted, and
   // when the user signs out.
   const live = useLive();
@@ -238,6 +239,7 @@ export function App() {
       { keys: 'g s', label: 'Shepherd', group: 'Go to', run: () => void openShepherd() },
       { keys: 'g b', label: 'Board', group: 'Go to', run: () => navigate('/board') },
       { keys: 'g p', label: 'Projects', group: 'Go to', run: () => navigate('/projects') },
+      { keys: 'g r', label: 'Routines', group: 'Go to', run: () => navigate('/routines') },
       { keys: 'g w', label: 'Workers', group: 'Go to', run: () => navigate('/workers') },
       { keys: 'g k', label: 'Skills', group: 'Go to', run: () => navigate('/skills') },
       { keys: 'g ,', label: 'Settings', group: 'Go to', run: () => navigate('/settings') },
@@ -248,6 +250,17 @@ export function App() {
       { keys: 'mod+.', label: 'Stop the current turn', group: 'In a session', run: () => sessionId && void attempt(() => api.post(`/api/sessions/${sessionId}/abort`)) },
       { keys: 't', label: 'Show or hide the full trace', group: 'In a session', run: () => sessionId && setFull((current) => !current) },
       { keys: 'e', label: 'Archive this session and go to the next', group: 'In a session', run: () => sessionId && void archiveOpen() },
+      {
+        keys: 'v',
+        label: 'Start a voice conversation with this session, or end it',
+        group: 'Voice',
+        run: () => {
+          if (currentLive()?.sessionId === sessionId) endLive();
+          else if (sessionId && getState().voice.state === 'ready') startLive(sessionId);
+        },
+      },
+      { keys: 's', label: 'Stop reading the reply', group: 'Voice', run: () => interruptLive() },
+      { keys: 'm', label: 'Turn the microphone off or on', group: 'Voice', run: () => muteLive(!currentLive()?.snapshot.muted) },
       { keys: '1 … 9', label: 'Pick an answer to the agent’s question', group: 'In a session', passive: true },
       { keys: 'shift+a', label: 'Approve the pending request', group: 'In a session', passive: true },
       { keys: 'shift+d', label: 'Deny the pending request', group: 'In a session', passive: true },
@@ -273,6 +286,7 @@ export function App() {
       { id: 'a-new-shepherd', label: 'New Shepherd conversation', icon: 'crook', run: () => void openShepherd(true) },
       { id: 'a-board', label: 'Board', detail: 'all sessions side by side', icon: 'grid', keys: 'g b', run: () => navigate('/board') },
       { id: 'a-projects', label: 'Projects', detail: 'the folders sessions run in', icon: 'folder', keys: 'g p', run: () => navigate('/projects') },
+      { id: 'a-routines', label: 'Routines', detail: 'sessions that start on a schedule', icon: 'clock', keys: 'g r', run: () => navigate('/routines') },
       { id: 'a-workers', label: 'Workers', detail: 'the machines they are on', icon: 'server', keys: 'g w', run: () => navigate('/workers') },
       { id: 'a-skills', label: 'Skills', detail: 'how Shepherd works', icon: 'book', keys: 'g k', run: () => navigate('/skills') },
       { id: 'a-settings', label: 'Settings', icon: 'settings', keys: 'g ,', run: () => navigate('/settings') },
@@ -326,6 +340,7 @@ export function App() {
           <ConnectionStatus />
           {route.page === 'board' && <Board onNew={() => openNew()} />}
           {route.page === 'projects' && <Projects onNew={(project) => openNew('', project)} />}
+          {route.page === 'routines' && <Routines />}
           {route.page === 'workers' && <Workers />}
           {route.page === 'skills' && <Skills selected={route.name} />}
           {route.page === 'settings' && <Settings />}

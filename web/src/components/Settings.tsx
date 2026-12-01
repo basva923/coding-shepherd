@@ -6,10 +6,10 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { api, errorMessage } from '../api';
 import { KNOWN_AGENTS, agentLabel, setPrefs, usePrefs, type Prefs } from '../lib';
 import { Markdown } from '../markdown';
-import { attempt, notificationsEnabled, notify, refreshVoice, setDefaults, setNotifications, signOut, useStore } from '../store';
+import { attempt, notificationsEnabled, notify, refreshVoice, setDefaults, setNotifications, setTimezone, signOut, useStore } from '../store';
 import type { ModelInfo, ProxySettings, ServerSettings, UpdateStatus, Worker } from '../types';
 import { Banner, Button, Field, FieldGroup, Icon, IconButton, Segmented, Spinner, Switch } from '../ui';
-import { loadPrefs, savePrefs, speak } from '../voice';
+import { PAUSES, loadPrefs, savePrefs, speak } from '../voice';
 import { addPasskey } from '../webauthn';
 
 /** The version headings of the changelog, without its preamble and link list. */
@@ -243,6 +243,22 @@ interface Loaded {
   proxy_environment: ProxySettings;
 }
 
+/** The zone this browser is in, and the zones it knows, where it can say. */
+const browserZone = (() => {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || '';
+  } catch {
+    return '';
+  }
+})();
+const timezones: string[] = (() => {
+  try {
+    return (Intl as unknown as { supportedValuesOf(key: string): string[] }).supportedValuesOf('timeZone');
+  } catch {
+    return [];
+  }
+})();
+
 /** The three cards whose settings live on the server. Each saves on its own. */
 function ServerSettingsCards() {
   const workers = useStore((s) => s.workers);
@@ -283,6 +299,7 @@ function ServerSettingsCards() {
       setLoaded(result);
       setDraft({ ...draft, ...Object.fromEntries(fields.map((field) => [field, result.settings[field]])) });
       setDefaults(result.settings);
+      setTimezone(result.settings.timezone);
       notify('info', 'Saved.');
     } catch (e) {
       setError({ card, message: errorMessage(e) });
@@ -384,6 +401,41 @@ function ServerSettingsCards() {
             hint="For sessions that ask before running tools. Off: Shepherd passes each request on to you. Shepherd reads what those sessions write, so only turn this on for work you trust."
           />
           {footer('shepherd', shepherdFields)}
+        </form>
+      </section>
+
+      <section className="card" aria-label="Routines">
+        <h2>
+          <Icon name="clock" /> Routines
+        </h2>
+        <p className="muted">
+          <a href="#/routines">Routines</a> start sessions on a schedule. The schedule is read in your time zone, so nine o'clock stays nine o'clock when the clocks change.
+        </p>
+        <form {...form('routines', ['timezone'])}>
+          <Field
+            label="Time zone"
+            hint={
+              <>
+                A name from the time zone database, such as Europe/Brussels; empty means UTC.
+                {browserZone && browserZone !== draft.timezone && (
+                  <>
+                    {' '}
+                    <button type="button" className="link" onClick={() => edit({ timezone: browserZone })}>
+                      Use this browser's: {browserZone}
+                    </button>
+                  </>
+                )}
+              </>
+            }
+          >
+            <input value={draft.timezone ?? ''} list="timezones" spellCheck={false} autoComplete="off" placeholder="UTC" onChange={(event) => edit({ timezone: event.target.value })} />
+          </Field>
+          <datalist id="timezones">
+            {timezones.map((zone) => (
+              <option key={zone} value={zone} />
+            ))}
+          </datalist>
+          {footer('routines', ['timezone'])}
         </form>
       </section>
 
@@ -607,6 +659,16 @@ function Voice() {
               <input type="range" min="0.7" max="1.6" step="0.05" value={prefs.speed} onChange={(event) => update({ speed: Number(event.target.value) })} />
             </Field>
           </div>
+          <Field label="Your turn ends after" hint="How long you may pause in a voice conversation before what you said is sent. Shorter answers sooner; longer leaves room to think.">
+            <select value={PAUSES.some((pause) => pause.ms === prefs.pause) ? prefs.pause : 700} onChange={(event) => update({ pause: Number(event.target.value) })}>
+              {PAUSES.map((pause) => (
+                <option key={pause.ms} value={pause.ms}>
+                  {pause.label} — {(pause.ms / 1000).toFixed(1)} s of silence
+                </option>
+              ))}
+            </select>
+          </Field>
+          <Switch checked={prefs.sounds} onChange={(sounds) => update({ sounds })} label="Sounds" hint="A soft tone when what you said was taken in, so you know without looking" />
           <div>
             <Button
               variant="tonal"
@@ -621,7 +683,10 @@ function Voice() {
               Test voice
             </Button>
           </div>
-          <p className="muted small">In a conversation: the microphone dictates a message; the waveform starts a hands-free conversation in which you can interrupt at any time.</p>
+          <p className="muted small">
+            In a conversation: the microphone dictates a message; the waveform starts a hands-free conversation. Talk over a reply to interrupt it — or say “stop”, click the pulsing circle or press S. Headphones, or a browser with echo
+            cancellation, make interrupting by voice work best.
+          </p>
         </div>
       )}
     </section>

@@ -96,6 +96,7 @@ export type Route =
   | { page: 'session'; id: string; view: SessionView; file?: FileTarget }
   | { page: 'board' }
   | { page: 'projects' }
+  | { page: 'routines' }
   | { page: 'workers' }
   | { page: 'skills'; name?: string }
   | { page: 'settings' };
@@ -118,6 +119,7 @@ export function parseRoute(hash: string): Route {
   }
   if (page === 'board') return { page: 'board' };
   if (page === 'projects') return { page: 'projects' };
+  if (page === 'routines') return { page: 'routines' };
   if (page === 'workers') return { page: 'workers' };
   if (page === 'skills') return { page: 'skills', name: id ? decode(id) : undefined };
   if (page === 'settings') return { page: 'settings' };

@@ -387,6 +387,85 @@ pub fn skill_delete(conn: &Connection, name: &str) -> Sql<bool> {
 }
 
 // ---------------------------------------------------------------------------
+// routines
+// ---------------------------------------------------------------------------
+
+/// A prompt that starts a session in a project on a schedule.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct RoutineRow {
+    pub id: String,
+    pub name: String,
+    pub prompt: String,
+    /// A cron schedule (see `cron.rs`), in the owner's time zone.
+    pub schedule: String,
+    pub project_id: String,
+    /// Each run works in a git worktree of its own.
+    pub worktree: bool,
+    pub enabled: bool,
+    pub created_at: i64,
+    /// From when its schedule counts: when it was made, last changed or
+    /// switched on. Runs that were due before are not made up for.
+    pub since: i64,
+    /// When it last came up, what came of that, and the session it started.
+    pub last_run_at: Option<i64>,
+    pub last_result: Option<String>,
+    pub last_session_id: Option<String>,
+}
+
+pub fn routine_all(conn: &Connection) -> Sql<Vec<RoutineRow>> {
+    conn.prepare(
+        "SELECT id, name, prompt, schedule, project_id, worktree, enabled, created_at, since, last_run_at, last_result, last_session_id FROM routines",
+    )?
+    .query_map([], |row| {
+        Ok(RoutineRow {
+            id: row.get(0)?,
+            name: row.get(1)?,
+            prompt: row.get(2)?,
+            schedule: row.get(3)?,
+            project_id: row.get(4)?,
+            worktree: row.get(5)?,
+            enabled: row.get(6)?,
+            created_at: row.get(7)?,
+            since: row.get(8)?,
+            last_run_at: row.get(9)?,
+            last_result: row.get(10)?,
+            last_session_id: row.get(11)?,
+        })
+    })?
+    .collect()
+}
+
+pub fn routine_upsert(conn: &Connection, r: &RoutineRow) -> Sql<()> {
+    conn.prepare_cached(
+        "INSERT INTO routines (id, name, prompt, schedule, project_id, worktree, enabled, created_at, since, last_run_at, last_result, last_session_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+         ON CONFLICT(id) DO UPDATE SET
+            name = excluded.name, prompt = excluded.prompt, schedule = excluded.schedule, project_id = excluded.project_id,
+            worktree = excluded.worktree, enabled = excluded.enabled, since = excluded.since, last_run_at = excluded.last_run_at,
+            last_result = excluded.last_result, last_session_id = excluded.last_session_id",
+    )?
+    .execute(params![
+        r.id,
+        r.name,
+        r.prompt,
+        r.schedule,
+        r.project_id,
+        r.worktree,
+        r.enabled,
+        r.created_at,
+        r.since,
+        r.last_run_at,
+        r.last_result,
+        r.last_session_id
+    ])
+    .map(drop)
+}
+
+pub fn routine_delete(conn: &Connection, id: &str) -> Sql<()> {
+    conn.execute("DELETE FROM routines WHERE id = ?1", [id]).map(drop)
+}
+
+// ---------------------------------------------------------------------------
 // sessions and events
 // ---------------------------------------------------------------------------
 
@@ -426,11 +505,14 @@ pub struct SessionRow {
     pub created_at: i64,
     pub updated_at: i64,
     pub archived_at: Option<i64>,
+    /// The routine that started it, if one did; the id stays when the
+    /// routine is removed.
+    pub routine_id: Option<String>,
 }
 
 const SESSION_COLUMNS: &str = "id, worker_id, kind, parent_id, title, title_locked, spec, state, state_reason, model, preview, last_seq, \
     input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, model_calls, cost, credits_nano, \
-    context_tokens, context_limit, created_at, updated_at, archived_at, cost_usd, project_id";
+    context_tokens, context_limit, created_at, updated_at, archived_at, cost_usd, project_id, routine_id";
 
 fn session_from_row(row: &rusqlite::Row<'_>) -> Sql<SessionRow> {
     let kind: String = row.get(2)?;
@@ -462,6 +544,7 @@ fn session_from_row(row: &rusqlite::Row<'_>) -> Sql<SessionRow> {
         archived_at: row.get(24)?,
         cost_usd: row.get(25)?,
         project_id: row.get(26)?,
+        routine_id: row.get(27)?,
     })
 }
 
@@ -475,7 +558,7 @@ pub fn session_upsert(conn: &Connection, s: &SessionRow) -> Sql<()> {
         SessionKind::Orchestrator => "orchestrator",
     };
     conn.prepare_cached(&format!(
-        "INSERT INTO sessions ({SESSION_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)
+        "INSERT INTO sessions ({SESSION_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)
          ON CONFLICT(id) DO UPDATE SET
             parent_id = excluded.parent_id, title = excluded.title, title_locked = excluded.title_locked, spec = excluded.spec,
             state = excluded.state, state_reason = excluded.state_reason, model = excluded.model, preview = excluded.preview,
@@ -489,7 +572,7 @@ pub fn session_upsert(conn: &Connection, s: &SessionRow) -> Sql<()> {
         s.id, s.worker_id, kind, s.parent_id, s.title, s.title_locked, serde_json::to_string(&s.spec).unwrap_or_default(),
         s.state, s.state_reason, s.model, s.preview, s.last_seq, s.input_tokens, s.output_tokens, s.cache_read_tokens,
         s.cache_write_tokens, s.reasoning_tokens, s.model_calls, s.cost, s.credits_nano, s.context_tokens, s.context_limit,
-        s.created_at, s.updated_at, s.archived_at, s.cost_usd, s.project_id
+        s.created_at, s.updated_at, s.archived_at, s.cost_usd, s.project_id, s.routine_id
     ])
     .map(drop)
 }

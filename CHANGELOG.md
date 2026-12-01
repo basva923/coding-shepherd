@@ -6,6 +6,52 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-01
+
+### Added
+
+- **Routines.** A prompt that starts a coding session in a project on a
+  schedule: every weekday at nine, every hour, the first of the month. The
+  new Routines page (`g r`) makes them — with a few common schedules to
+  pick from and the next runs shown as you type — runs one now, switches it
+  off, and shows what its latest runs came to. Each run is an ordinary
+  session; a run can work in a git worktree of its own. A routine does not
+  start while its previous run is still at work.
+- **Schedules in your time zone.** Nine o'clock stays nine o'clock when the
+  clocks change. The zone starts as your browser's and is a setting.
+- **Shepherd makes routines.** Ask it to do something every morning; it
+  lists, makes, changes and removes routines.
+- **Stop the voice without a word.** In a voice conversation the pulsing
+  circle, or `S`, ends the reading. `M` turns the microphone off and on,
+  `V` starts and ends the conversation.
+- **"Stop", "wait", "hold on"** while a reply is read end the reading; the
+  agent goes on with its work.
+- **Voice settings**: how long a pause ends your turn (quick, normal,
+  patient), and a soft tone that says you were heard.
+- A question the agent asks is read aloud with its options, and a tool
+  request is announced.
+
+### Changed
+
+- **Live voice, rebuilt.** Talking over a reply stops it at once and stays
+  stopped; the agent is told that it was interrupted and how far you heard
+  it, so its answer does not assume the rest. A cough, a key or a noise in
+  the room no longer costs the reply: it pauses for a moment and goes on.
+  The detector tells a voice from other sounds and from the app's own
+  voice, and a short answer no longer waits as long as a sentence.
+- A voice conversation survives a broken connection and a restart of the
+  server: it reconnects and continues.
+
+### Fixed
+
+- The voice kept talking after you interrupted it when the agent was still
+  writing its reply.
+- Replies that arrived as text but were never spoken: a sound in the room
+  silenced them for good, one sentence that failed to download held up all
+  that followed, and under load parts of a reply were lost on the way.
+- A voice conversation in which the browser had stopped the sound stayed
+  silent without saying why.
+
 ### Security
 
 - **Nobody can keep you from signing in.** Starting many sign-ins no longer

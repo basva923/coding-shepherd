@@ -199,6 +199,7 @@ function activity(sessions: Session[]): string {
 
 function ProjectCard({ project, sessions, onNew }: { project: Project; sessions: Session[]; onNew: (projectId: string) => void }) {
   const worker = useStore((s) => s.workers[project.worker_id]);
+  const routines = useStore((s) => Object.values(s.routines).filter((r) => r.project_id === project.id).length);
   const [editing, setEditing] = useState(false);
   const [name, setName] = useState(project.name);
   useEffect(() => setName(project.name), [project.name]);
@@ -209,7 +210,8 @@ function ProjectCard({ project, sessions, onNew }: { project: Project; sessions:
     else setName(project.name);
   };
   const remove = async () => {
-    if (!confirm(`Remove the project "${project.name}"? Its sessions are archived and stay readable. Nothing on ${worker?.name ?? 'the worker'} is deleted.`)) return;
+    const gone = routines ? ` Its ${routines === 1 ? 'routine is' : `${routines} routines are`} removed with it.` : '';
+    if (!confirm(`Remove the project "${project.name}"? Its sessions are archived and stay readable.${gone} Nothing on ${worker?.name ?? 'the worker'} is deleted.`)) return;
     await attempt(() => removeProject(project.id));
   };
   const show = () => {

@@ -27,6 +27,26 @@ export interface Project {
   created_at: number;
 }
 
+/** A prompt that starts a session in a project on a schedule. */
+export interface Routine {
+  id: string;
+  name: string;
+  prompt: string;
+  /** Cron: minute, hour, day of the month, month, day of the week — in the owner's time zone. */
+  schedule: string;
+  project_id: string;
+  /** Each run works in a git worktree of its own. */
+  worktree: boolean;
+  enabled: boolean;
+  created_at: number;
+  /** When it last came up, what came of that, and the session it started. */
+  last_run_at: number | null;
+  last_result: string | null;
+  last_session_id: string | null;
+  /** `null` when it is switched off. */
+  next_run_at: number | null;
+}
+
 export interface Session {
   id: string;
   worker_id: string;
@@ -56,6 +76,8 @@ export interface Session {
   created_at: number;
   updated_at: number;
   archived_at: number | null;
+  /** The routine that started it; the id stays when the routine is removed. */
+  routine_id?: string | null;
 }
 
 export interface TraceEvent {
@@ -251,6 +273,8 @@ export interface ServerSettings extends Defaults {
   shepherd_context_limit: number;
   shepherd_may_approve: boolean;
   proxy: ProxySettings;
+  /** The time zone the schedules of routines are in; '' = not chosen yet (UTC). */
+  timezone: string;
 }
 
 export interface Skill {
@@ -268,6 +292,9 @@ export interface Bootstrap {
   user: { id: string; name: string } | null;
   workers: Worker[];
   projects: Project[];
+  routines?: Routine[];
+  /** The time zone schedules are in. */
+  timezone?: string;
   sessions: Session[];
   voice: VoiceStatus;
   version: string;

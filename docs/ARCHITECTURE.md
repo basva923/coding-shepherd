@@ -10,9 +10,11 @@ this file in the same commit.
  browser ──HTTPS──▶ shepherd (server)
    REST + event stream     ├─ web UI (embedded), REST API, live event stream
                            ├─ SQLite: projects, sessions, events, full-text index,
-                           │          audit log, settings, skills
+                           │          audit log, settings, skills, routines
                            ├─ hub: live state of workers, projects and sessions
-                           ├─ voice: speech-to-text / text-to-speech on CPU
+                           ├─ routines: sessions started on a schedule
+                           ├─ voice: speech-to-text / text-to-speech on CPU, and
+                           │         the spoken conversation with a session
                            ├─ built-in worker ── Shepherd (the orchestrator) + local sessions
                            └─ worker link (WebSocket, mutually authenticated)
                                  ▲
@@ -41,7 +43,7 @@ Three nouns carry the model, and each is owned in one place:
 | --- | --- |
 | `crates/protocol` | Wire messages between server and workers, the backend-neutral event model, and small shared helpers (encoding, ids, Ed25519 signing, logging, proxy rules). |
 | `crates/worker` | The worker: session actors, backends, file access, git, the link to the server, self-update, and the `shepherd-worker` command. Also embedded in the server as the built-in worker. |
-| `crates/server` | The `shepherd` command: HTTP API, live stream, SQLite storage, passkey authentication, the hub (workers, projects, sessions), the orchestrator's tools and skills, settings, worker distribution, updates, voice endpoints, the embedded UI. |
+| `crates/server` | The `shepherd` command: HTTP API, live stream, SQLite storage, passkey authentication, the hub (workers, projects, sessions), the orchestrator's tools and skills, routines and their schedules, settings, worker distribution, updates, live voice, the embedded UI. |
 | `crates/voice` | On-device speech-to-text and text-to-speech. |
 | `web/` | The React UI (Vite + TypeScript; React is the only runtime dependency). |
 | `e2e/` | Playwright tests of the UI. |
@@ -52,8 +54,8 @@ Three nouns carry the model, and each is owned in one place:
   a well-known security building block (`ring`, `rustls`). WebAuthn
   verification, CBOR, Markdown, the diff view, syntax highlighting, the code
   editor, the voice activity detector, the JSON-RPC client, the proxy
-  tunnel and the tiny HTTP client the worker updates with are small
-  purpose-built modules here.
+  tunnel, the tiny HTTP client the worker updates with, cron schedules and
+  the reader of time zone files are small purpose-built modules here.
 - **Designed for production amounts.** Lists are served from memory, traces
   are paged, text is windowed, files travel in parts, writes are batched,
   and everything a stranger or a worker can send is bounded.
@@ -319,6 +321,54 @@ backend module reads its own format).
   worker's name, every other folder sessions ran in becomes one named after
   the folder, and each session joins the nearest project around its folder.
 
+## Routines
+
+A routine is a prompt that starts a coding session in a project on a
+schedule (`routines.rs`): every weekday at nine, every hour, the first of
+the month.
+
+- **A run is a session.** A routine is a row; what it did is the sessions
+  it started, each of which names it (`sessions.routine_id`) and has its
+  prompt as first message, marked as the routine's. There is no second kind
+  of history: the lists, the traces, archiving and Shepherd work on runs
+  because they work on sessions. Removing a routine leaves its sessions.
+- **The scheduler remembers nothing.** A routine is due when a run of it
+  lies between the last time it came up (or was made, changed or switched
+  on) and now — a rule over two stored moments, not a table of pending
+  runs. A restart at the wrong second therefore loses nothing, and nothing
+  runs twice. A run that is more than a quarter of an hour late is skipped:
+  a night's worth of work starting when a laptop is opened in the morning is
+  a surprise, not a service. The scheduler looks at the clock at least every
+  half minute, because a clock can jump and a timer cannot tell.
+- **One run at a time, and not too often.** A routine does not start while
+  its previous run is at work; the run is skipped and the routine says so.
+  A schedule that runs more often than every five minutes is refused when it
+  is saved (`SHEPHERD_ROUTINE_MIN_MINUTES`): every run is a session that
+  costs something and stays in the lists.
+- **A run works unattended.** It approves its own tool requests, starts with
+  the owner's default agent, model and effort as they are when it runs, and
+  is named after its routine, so its runs are told apart by when they ran.
+  With "own worktree" each run gets a branch and checkout of its own.
+- **Schedules are cron, read in the owner's time zone** (`cron.rs`). Five
+  fields, because that is what people who schedule things can already write
+  and read; the UI offers the common ones and shows the next runs of
+  whatever is typed, computed by the server, so there is one implementation.
+  The zone is a setting, not the server's: a server is often in UTC and its
+  owner is not, and "every day at nine" has to stay at nine when the clocks
+  change. A time the clocks skip runs as much later as was skipped; a time
+  they show twice runs once.
+- **Time zones come from the system's zone files** (`tz.rs`): TZif, a list
+  of moments at which the offset changed and a rule for afterwards. Reading
+  one is a page of code; the usual crate brings its own copy of the
+  database, to answer two questions. The name of a zone comes from a browser
+  and becomes a path, so only names made of what zone names are made of are
+  looked up. A server without zone data keeps UTC and says so.
+- **A project that goes takes its routines with it**: a routine without a
+  place to run is nothing.
+- **Shepherd makes routines when asked** (`list_routines`, `save_routine`),
+  and never on the say-so of a session update: a routine goes on starting
+  sessions long after the turn that made it.
+
 ## Shepherd, the orchestrator
 
 Shepherd (`orchestrator.rs`) is an ordinary session on the built-in worker
@@ -387,6 +437,14 @@ Shepherd's and coding agents' alike — carry one rule
 without code or Markdown, because the answer is read aloud. The rule is per
 message, so typed messages get normal answers again as soon as the voice
 conversation ends. The trace stores what was said, without the mark.
+
+**An interruption is said.** A spoken message may cut the agent's reply
+short: the person starts talking while it is still being read. The agent
+wrote that reply to the end and has no way to know how little of it was
+heard — it would build on a list of options the person never got. So such a
+message carries, right after the mark, the last words of the reply that
+were played (`wire_text`), and the rule says what that means. The trace
+marks the message as interrupting; the note itself is for the agent.
 
 **What was heard is not always what was said.** Speech recognition mishears
 names and technical terms above all, and an agent that copies them does the
@@ -465,20 +523,9 @@ Signing out, "sign out everywhere else" and removing a passkey therefore
 also stop what a browser was still receiving — which is the point of doing
 them when a device is lost. The same holds for a voice conversation.
 
-**Live voice works the same way** (`voice.rs`): an event stream brings what
-happens in the conversation, each utterance is an ordinary upload (the
-browser's voice-activity detector already cuts speech into utterances, and
-recognition only starts when one ends), and each spoken sentence is an
-ordinary download. The browser opens no connection of its own for anything.
-Only the worker link is a WebSocket: it is server to server and truly
-bidirectional.
-
-In the browser a live conversation belongs to the app, not to the page it
-was started on (`voice.ts` holds the one there is: one microphone, one
-conversation). Looking at another session, the board or the settings leaves
-it running; the navigation shows it then and leads back. It ends when the
-user ends it, when it is moved to another session, and with its session or
-the sign-in.
+**Live voice travels the same way** (see *Live voice* below): an event
+stream, uploads and downloads on the page's own connection. Only the worker
+link is a WebSocket: it is server to server and truly bidirectional.
 
 ## Sign-in, and what a stranger can hold
 
@@ -545,6 +592,124 @@ down* about rejected attempts.
 All of this bounds what is held, not how much arrives: a flood of requests
 is still a flood. Telling one client from another, and slowing one down,
 is left to the TLS proxy in front (see *Decisions that said no*).
+
+## Live voice
+
+A hands-free conversation with a session: you talk, it answers aloud while
+it is still writing, and either of you can stop the other. Four parts, each
+owning what only it can decide:
+
+| Part | Owns |
+| --- | --- |
+| The browser (`web/src/voice/`, `web/public/vad-worklet.js`) | Hearing and playing: says when someone speaks, sends each utterance, plays the sentences it is given — and stops playing the moment a voice is heard, without asking anyone. |
+| The dialogue (`server/src/voice/dialogue.rs`) | Whose turn it is: what of the session's reply is spoken, whether what was said takes the floor, what the agent is told about being interrupted. |
+| The conversation (`server/src/voice/live.rs`) | Carrying: the session's events in, utterances to the recogniser, sentences to the synthesiser, events and speech out. |
+| The engines (`server/src/voice/mod.rs`, `crates/voice`) | Two calls: speech to text, text to speech. |
+
+The dialogue does nothing itself — no clock, no model, no network. It is
+told what happens and answers with what is to be done. Turn-taking is all
+edge cases, and this is what makes them testable by example.
+
+**The floor.** Every sentence the server makes belongs to a *floor*, a
+number that goes up each time the person takes it, and has a number of its
+own on that floor. That one idea carries interruption end to end:
+
+- **Speaking takes the floor.** When what was said is a turn, the floor
+  number goes up. The browser drops every sentence of an earlier floor,
+  playing or queued, and ignores whatever of them still arrives; the server
+  drops the speech it had ready and — the part that is easy to miss — the
+  rest of the message the agent was writing. An agent finishes its sentence
+  after it was interrupted; without this it would go on being read aloud
+  over the person who just spoke.
+- **Stopping is not dropping.** The browser stops talking when it hears a
+  voice, because only it can do that at once. Whether what it heard is a
+  turn is the dialogue's answer, a moment later; until then playback is
+  held, not thrown away. A cough, a key, a door — and the reply goes on
+  where it was, a few words back.
+- **Not every sound is a turn.** Nothing intelligible leaves the floor where
+  it is. So does "mm-hmm" while a reply is read: someone listening says so.
+  "Stop" (or "wait", "hold on") while a reply is read ends the reading and
+  sends nothing: the session goes on with its work. The same words when
+  nothing is being read are a message like any other.
+- **The agent is told how far it was heard** (see *An interruption is
+  said*): the browser reports where playback stood when the person began,
+  and the message that took the floor carries the last words played.
+- **There is always a button.** How well a voice is heard over our own
+  depends on the room, the speakers and the browser's echo cancellation —
+  none of which is ours. The orb in the conversation, and a key, end the
+  reading without a word; the microphone can be turned off.
+
+In the browser a live conversation belongs to the app, not to the page it
+was started on (`voice/live.ts` holds the one there is: one microphone, one
+conversation). Looking at another session, the board or the settings leaves
+it running; the navigation shows it then and leads back. It ends when the
+user ends it, when it is moved to another session, and with its session or
+the sign-in.
+
+**What is spoken.** The session's replies, sentence by sentence as they are
+written, with Markdown made speakable. A question the agent asks is said
+with its options, and the spoken answer answers it. A tool request is
+announced and decided on the screen: a misheard word must not run a command.
+A conversation that is joined in the middle of a turn says nothing of that
+turn — half a sentence is worse than none.
+
+**The transport** is a handful of ordinary requests on the page's own
+connection (`POST /api/voice/live` opens a conversation; an event stream
+brings what happens; each utterance is an upload, each sentence a download).
+A connection of its own is the part that fails on real networks while the
+rest of the app keeps working.
+
+**It holds up when things go wrong**, which is when the first version went
+silent:
+
+- **A conversation outlives its stream.** Events are numbered and the latest
+  are kept, so a stream that breaks comes back and continues after the last
+  event it had. A conversation nobody listens to for 45 seconds ends by
+  itself; when the server no longer has it (it was restarted), the browser
+  opens a new one and keeps the microphone.
+- **The session's stream is a head start, not the truth.** The pieces of a
+  reply that stream in are used to speak early; the message as it is stored
+  in the end is what was written. The dialogue counts what it has said and
+  says the rest when the whole arrives. Pieces that go missing on the way
+  (a slow subscriber is skipped by the hub) are noticed by sequence number
+  and read from the store. No sentence is lost, none is said twice.
+- **Nothing is made far ahead.** Speech is made at most eight sentences
+  ahead of what the browser fetched, and the browser fetches three ahead of
+  what it plays. A long reply costs neither side more than a short one, and
+  an interruption throws little away.
+- **One failure is one sentence.** A sentence that cannot be fetched is
+  skipped; it never holds up the ones after it. Utterances are recognised
+  one after the other, so what was said first is heard first.
+- **A browser that will not play says so.** Browsers stop audio on their
+  own (a phone call, a new output device, no touch yet); the conversation
+  shows that and a touch resumes it.
+
+**Hearing a voice** (`vad-worklet.js`) is a small detector on the audio
+thread, in two steps because two things depend on it that want opposite
+things. After 60 ms of something loud it says *onset*, and the app turns its
+own voice down: cheap, and undone without anyone noticing. When it goes on
+and has a pitch — it repeats itself at a period a voice can have — it says
+*speech*, and the app stops talking. A click, a hiss, a fan never get that
+far. What counts as loud is measured, not set: a few times the noise of the
+room, and, while the app talks, a few times what the echo cancellation
+leaves of its own voice. Turning down at the onset doubles as the test that
+tells the two apart: the echo drops with the volume, a person does not. A
+turn ends after a pause the owner chooses, and a word or two ("yes") ends
+sooner than a sentence someone may still be thinking about.
+
+**What can change without the rest changing** — the reason for the seams:
+
+- *How a voice is detected* (a learned detector, detection on the server):
+  the app only knows the four messages `onset`, `speech`, `cancel`, `end`.
+- *Recognising while the person speaks*: utterances are numbered, so parts
+  of one can be sent as they are spoken; the dialogue gets the same
+  transcript, sooner.
+- *How a turn is judged to be over* (by what was said, not by a pause), and
+  any other rule of turn-taking: the dialogue is the one place, and its
+  tests say what must keep working.
+- *Other models, or speech that streams*: behind the two calls of the
+  engines; sentences are already addressed by floor and number.
+- *Another client* (a phone, a headset): the protocol is six requests.
 
 ## Speech models
 
@@ -902,6 +1067,32 @@ restores.
   and the proxy — the part that fails on real networks while the rest of
   the app keeps working. Utterances are already whole when they are sent,
   so plain requests lose nothing.
+- **Cancelling the reply when a sound is heard.** The first live voice told
+  the server to cancel as soon as the detector heard something, which was
+  the obvious way to interrupt. Any sound did it — a cough cost the whole
+  reply, for good — and it only dropped what was queued: the agent went on
+  writing and the rest was read aloud over the person. Hearing a voice now
+  only *holds* playback; what was said decides, and deciding moves the
+  floor for everything at once.
+- **Sending all the microphone's audio to the server**, to detect speech and
+  ends of turns there, with better models. It would make the browser a
+  plain terminal — and make stopping our own voice wait for a round trip
+  and a model, when it has to feel immediate. The browser decides what must
+  be instant; the server decides what must be right.
+- **A learned voice detector in the browser.** It would tell voices from
+  noise better than energy and pitch do. It needs a model runtime in the
+  page, megabytes for one decision. The detector is behind four messages,
+  so one can replace it; until then the two-step detector, the hold and the
+  button make a wrong guess cheap.
+- **Approving tool requests by voice.** "Yes" is the word speech recognition
+  is most willing to hear. The request is said aloud and decided on the
+  screen.
+- **Making up for every run a routine missed.** A server that was off for a
+  night would start a night's worth of sessions in the morning. One late
+  run within a quarter of an hour is made up for; older ones are not.
+- **Routines in the server's time zone.** No setting and no zone files —
+  and nine o'clock would be eight or ten for most owners, twice a year a
+  different one.
 - **A phonemiser program for Kokoro.** `espeak-ng` is what most Kokoro
   ports call. It is a package to install on every server, it is not what
   the model was trained on, and a lexicon lookup with a few rules is small

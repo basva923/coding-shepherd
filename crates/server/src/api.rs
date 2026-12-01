@@ -27,6 +27,8 @@ async fn bootstrap(_req: &mut Request) -> Api {
         },
         "workers": app.hub.workers(),
         "projects": app.hub.projects(),
+        "routines": app.routines.views(),
+        "timezone": crate::routines::zone_name(),
         "sessions": app.hub.sessions(),
         "voice": app.voice.status(),
         "version": env!("CARGO_PKG_VERSION"),
@@ -106,6 +108,7 @@ async fn create_session(req: &mut Request) -> Api {
             parent_id: None,
             source,
             fresh: false,
+            routine_id: None,
         },
     };
     new.fresh = input.fresh;
@@ -387,11 +390,13 @@ async fn rename_project(req: &mut Request) -> Api {
 }
 crate::endpoint!(rename_project_handler => rename_project);
 
-/// Remove a project; its sessions are archived. Nothing on the worker changes.
+/// Remove a project; its sessions are archived, and the routines that ran
+/// in it go with it. Nothing on the worker changes.
 async fn remove_project(req: &mut Request) -> Api {
     let id = known_project(req)?;
     app().hub.remove_project(&id).await?;
-    Ok(json!({"ok": true}))
+    let routines = app().routines.project_removed(&id).await;
+    Ok(json!({"ok": true, "routines_removed": routines}))
 }
 crate::endpoint!(remove_project_handler => remove_project);
 

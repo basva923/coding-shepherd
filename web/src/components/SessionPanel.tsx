@@ -189,6 +189,7 @@ export function SessionPanel({ session, worker, view, full, setFull, collapsed, 
   const go = (target: SessionView) => navigate(sessionPath(session.id, target));
   const offline = worker ? !worker.online : true;
   const project = useStore((state) => (session.project_id ? state.projects[session.project_id] : undefined));
+  const routine = useStore((state) => (session.routine_id ? state.routines[session.routine_id] : undefined));
 
   if (collapsed && !open) {
     return (
@@ -254,6 +255,12 @@ export function SessionPanel({ session, worker, view, full, setFull, collapsed, 
                   {shortPath(session.spec.cwd, worker?.info.home)}
                   {session.spec.worktree ? ' · worktree' : ''}
                 </dd>
+              </>
+            )}
+            {session.routine_id && (
+              <>
+                <dt>Routine</dt>
+                <dd title="This session is a run of a routine">{routine ? <a href="#/routines">{routine.name}</a> : 'removed'}</dd>
               </>
             )}
             <dt>Agent</dt>

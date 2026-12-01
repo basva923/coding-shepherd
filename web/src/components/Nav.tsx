@@ -94,12 +94,12 @@ export function VoiceDock({ activeId, compact, onNavigate }: { activeId: string;
   const live = useLive();
   const session = useStore((s) => (live ? s.sessions[live.sessionId] : undefined));
   if (!live || live.sessionId === activeId) return null;
-  const { phase, level, error, caption } = live.snapshot;
+  const { phase, level, error, caption, muted, blocked } = live.snapshot;
   const who = !session ? 'a session' : session.kind === 'orchestrator' ? 'Shepherd' : session.title;
-  const label = phase === 'error' ? error || LIVE_LABEL.error : LIVE_LABEL[phase];
+  const label = phase === 'error' ? error || LIVE_LABEL.error : blocked ? 'Open it to hear the reply' : LIVE_LABEL[phase];
   const orb = (
     <span className="live-orb" style={{ transform: `scale(${1 + level * 0.55})` }}>
-      <Icon name={phase === 'speaking' ? 'speaker' : 'mic'} size={compact ? 16 : 18} />
+      <Icon name={phase === 'speaking' ? 'speaker' : muted ? 'mic-off' : 'mic'} size={compact ? 16 : 18} />
     </span>
   );
   const open = () => {
@@ -178,6 +178,7 @@ export function Nav({ route, collapsed, open, onNew, onNavigate }: Props) {
   const destinations: { path: string; page: Route['page']; label: string; icon: IconName; badge?: number }[] = [
     { path: '/board', page: 'board', label: 'Board', icon: 'grid' },
     { path: '/projects', page: 'projects', label: 'Projects', icon: 'folder' },
+    { path: '/routines', page: 'routines', label: 'Routines', icon: 'clock' },
     { path: '/workers', page: 'workers', label: 'Workers', icon: 'server', badge: offlineWorkers },
     { path: '/skills', page: 'skills', label: 'Skills', icon: 'book' },
     { path: '/settings', page: 'settings', label: 'Settings', icon: 'settings' },

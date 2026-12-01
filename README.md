@@ -10,7 +10,7 @@ orchestrator that manages them for you.**
 [![Release](https://img.shields.io/github/v/release/basva923/coding-shepherd?sort=semver)](https://github.com/basva923/coding-shepherd/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-[Install](#install) · [Quick start](#quick-start) · [Workers](#workers) · [Projects](#projects) · [Dev containers](#dev-containers) · [HTTPS](#https-and-other-devices) · [Proxies](#proxies) · [Updates](#updates) · [Voice](#voice) · [Security](#security-model) · [Development](#development)
+[Install](#install) · [Quick start](#quick-start) · [Workers](#workers) · [Projects](#projects) · [Routines](#routines) · [Dev containers](#dev-containers) · [HTTPS](#https-and-other-devices) · [Proxies](#proxies) · [Updates](#updates) · [Voice](#voice) · [Security](#security-model) · [Development](#development)
 
 </div>
 
@@ -35,6 +35,8 @@ UI.
   Uninstalling a worker is a click in the UI.
 - **Projects.** A project is a name, a folder and the worker it is on.
   Sessions start in a project, and the lists show every project or one.
+- **Routines.** A prompt that starts a session in a project on a schedule —
+  every weekday at nine, every hour — in your time zone.
 - **Full trace, live.** Every message, reasoning block, tool call, approval,
   model switch and usage record is stored in SQLite and streamed live.
 - **Steer while it works.** Reply, queue a follow-up, inject a correction
@@ -52,7 +54,8 @@ UI.
   and branch versus base; optional per-session git worktrees. Comment on
   lines of the diff or of a file and send the comments as one review.
 - **Voice.** Dictate messages, have replies read aloud, or hold a hands-free
-  conversation with Shepherd. Speech runs on the server's own CPU.
+  conversation with Shepherd that you can interrupt as you would a person.
+  Speech runs on the server's own CPU.
 - **Updates.** The server tells you when a release is out and what changed;
   one click or `shepherd update` installs it, and workers follow by themselves.
 - **Passkey sign-in.** No passwords.
@@ -262,6 +265,24 @@ Claude Code is signed in on the machine with `claude auth login`, or with
 `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) in the worker's
 environment.
 
+## Routines
+
+A routine starts a coding session in a project on a schedule. Under
+**Routines**, choose what the agent should do each time, the project and
+when: one of the common schedules or any cron expression (`0 9 * * 1-5` is
+weekdays at nine) — the dialog shows the next runs as you type. Times are in
+your time zone (Settings → Routines), which starts as your browser's.
+
+Each run is an ordinary session named after the routine, optionally in a git
+worktree of its own, and works unattended with your default agent and model.
+A routine waits for its previous run to finish, skips a run when its worker
+is offline, and makes up for a run the server missed only within a quarter
+of an hour. You can also ask Shepherd: "every Monday at eight, review what
+is open in the shop".
+
+A schedule that runs more often than every five minutes is refused
+(`SHEPHERD_ROUTINE_MIN_MINUTES` changes that).
+
 ## Dev containers
 
 A **join key** (Workers → Add worker → Dev containers, or `shepherd join-key`)
@@ -405,11 +426,19 @@ conversation has two extra buttons:
 
 - the **microphone** dictates a message into the message box; assistant
   messages get a **read aloud** button;
-- the **waveform** starts a hands-free conversation: just talk, the reply is
-  spoken sentence by sentence while it is still being written, and talking
-  over it interrupts it. Use it with Shepherd to start, check and steer
-  sessions by voice. It goes on while you look at other sessions or pages;
-  the navigation shows it and leads back.
+- the **waveform** starts a hands-free conversation: just talk, and the reply
+  is spoken sentence by sentence while it is still being written. Use it
+  with Shepherd to start, check and steer sessions by voice. It goes on
+  while you look at other sessions or pages; the navigation shows it and
+  leads back.
+
+In a conversation you interrupt as you would a person: talk over the reply
+and it stops; the agent is told how far you heard it. A cough or a noise
+does not cost the reply — it pauses and goes on. Saying "stop", clicking the
+pulsing circle or pressing `S` ends the reading without a message; `M` turns
+the microphone off. How long a pause ends your turn is a setting. Speaking
+over the reply works best with headphones; on speakers it relies on the
+browser's echo cancellation. The button always works.
 
 | | Model | Notes |
 | --- | --- | --- |

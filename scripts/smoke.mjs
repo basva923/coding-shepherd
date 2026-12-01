@@ -7,7 +7,7 @@
 // implementation on Node's crypto), signs in again with it, and exercises
 // sessions, steering, permissions, questions, side questions, diffs, search,
 // the live event stream, files, slash commands, the orchestrator with its
-// skills and settings, projects, worker enrollment and uninstalling, join keys
+// skills and settings, projects, routines, worker enrollment and uninstalling, join keys
 // (also from an env file),
 // a proxy, agent sign-in and updates through the public HTTP API only.
 // (The web UI itself is covered by the Playwright tests in e2e/.)
@@ -334,6 +334,78 @@ check((await api('GET', '/api/bootstrap')).json.projects.length === 1, 'the firs
   await api('DELETE', `/api/sessions/${res.json.id}`);
 }
 
+console.log('routines');
+res = await api('GET', '/api/routines');
+check(res.status === 200 && res.json.routines.length === 0 && res.json.timezone === 'UTC', 'there are no routines to begin with, and schedules are in UTC', res.text);
+res = await api('POST', '/api/routines/preview', { schedule: '0 9 * * 1-5' });
+check(res.status === 200 && res.json.next.length === 3 && res.json.next.every((ts) => new Date(ts).getUTCHours() === 9 && new Date(ts).getUTCMinutes() === 0 && ![0, 6].includes(new Date(ts).getUTCDay())),
+  'a schedule says when it runs next', res.text);
+for (const [schedule, why] of [['every morning', 'five parts'], ['61 * * * *', 'minute'], ['0 0 31 2 *', 'never runs']]) {
+  res = await api('POST', '/api/routines/preview', { schedule });
+  check(res.status === 400 && res.json.error.includes(why), `"${schedule}" is refused, with the reason`, res.text);
+}
+// Schedules are in the owner's time zone, which is a name from the time zone database.
+const settingsBefore = (await api('GET', '/api/settings')).json.settings;
+check((await api('PUT', '/api/settings', { ...settingsBefore, timezone: '../../etc/passwd' })).status === 400, 'a time zone is a name, never a path');
+if (fs.existsSync('/usr/share/zoneinfo/Europe/Brussels')) {
+  res = await api('PUT', '/api/settings', { ...settingsBefore, timezone: 'Europe/Brussels' });
+  check(res.status === 200 && res.json.settings.timezone === 'Europe/Brussels', 'the time zone of schedules is a setting', res.text);
+  res = await api('POST', '/api/routines/preview', { schedule: '0 9 * * *' });
+  const brussels = new Intl.DateTimeFormat('en-GB', { timeZone: 'Europe/Brussels', hour: '2-digit', minute: '2-digit' });
+  check(res.json.timezone === 'Europe/Brussels' && res.json.next.every((ts) => brussels.format(new Date(ts)) === '09:00'), 'nine o\'clock is nine o\'clock there, summer and winter', res.text);
+  await api('PUT', '/api/settings', settingsBefore);
+}
+const routineRepo = tempRepo();
+const routineProject = await projectFor(routineRepo);
+res = await api('POST', '/api/routines', { prompt: 'say hello from the schedule\nand nothing else', schedule: '*  * * * *', project_id: routineProject.id });
+const everyMinute = res.json;
+check(res.status === 200 && everyMinute.name === 'say hello from the schedule' && everyMinute.schedule === '* * * * *' && everyMinute.enabled && everyMinute.next_run_at - Date.now() <= 60_000,
+  'a routine is a prompt, a schedule and a project; it is named after its prompt', res.text);
+// It runs when its time comes: watched while the rest of this test goes on, and switched off after its first run.
+const ranOnSchedule = (async () => {
+  for (let i = 0; i < 150; i++) {
+    const now = (await api('GET', '/api/routines')).json.routines.find((r) => r.id === everyMinute.id);
+    if (now?.last_session_id) {
+      await api('PATCH', `/api/routines/${everyMinute.id}`, { enabled: false });
+      return now;
+    }
+    await sleep(500);
+  }
+  return null;
+})();
+check((await api('POST', '/api/routines', { name: 'Say hello from the SCHEDULE', prompt: 'x', schedule: '0 9 * * *', project_id: routineProject.id })).status === 400, 'two routines cannot have one name');
+check((await api('POST', '/api/routines', { prompt: 'x', schedule: '0 9 * * *', project_id: 'prj_nope' })).status === 400, 'a routine needs a project that exists');
+check((await api('POST', '/api/routines', { prompt: '  ', schedule: '0 9 * * *', project_id: routineProject.id })).status === 400, 'and a prompt');
+check((await api('POST', '/api/routines', { prompt: 'x', schedule: 'tomorrow', project_id: routineProject.id })).status === 400, 'and a schedule that is one');
+res = await api('POST', '/api/routines', { name: 'Slow work', prompt: 'slow work for the routine', schedule: '0 3 1 1 *', project_id: routineProject.id, worktree: true });
+const yearly = res.json;
+check(res.status === 200 && yearly.worktree && yearly.last_run_at === null, 'a routine can give each run its own worktree', res.text);
+res = await api('POST', `/api/routines/${yearly.id}/run`);
+const firstRun = res.json;
+check(res.status === 200 && firstRun.routine_id === yearly.id && firstRun.title === 'Slow work' && firstRun.project_id === routineProject.id && firstRun.spec.worktree, 'a routine can be run now: a session that names it', res.text);
+const firstMessage = (await eventsUntil(firstRun.id, (ev) => ev.some((e) => e.kind === 'user'))).events.find((e) => e.kind === 'user').data;
+check(firstMessage.source === 'routine' && firstMessage.text === 'slow work for the routine', 'its prompt is the first message, marked as the routine\'s', JSON.stringify(firstMessage));
+res = await api('POST', `/api/routines/${yearly.id}/run`);
+check(res.status === 503 && /previous run is still working/.test(res.json.error), 'a routine does not start while its previous run is at work', res.text);
+await api('POST', `/api/sessions/${firstRun.id}/abort`);
+await eventsUntil(firstRun.id, reached('idle'));
+res = (await api('GET', '/api/routines')).json.routines.find((r) => r.id === yearly.id);
+check(res.last_result === 'started' && res.last_session_id === firstRun.id && res.last_run_at > 0, 'what its last run came to is kept', JSON.stringify(res));
+res = await api('PATCH', `/api/routines/${yearly.id}`, { enabled: false, name: 'Slow work, renamed' });
+check(res.status === 200 && res.json.enabled === false && res.json.next_run_at === null && res.json.name === 'Slow work, renamed' && res.json.prompt === 'slow work for the routine', 'a routine is changed and switched off', res.text);
+check((await api('GET', '/api/bootstrap')).json.routines.length === 2, 'the first frame of the UI has the routines');
+{
+  // A project that goes takes its routines with it.
+  const scratch = await projectFor(tempRepo());
+  res = await api('POST', '/api/routines', { prompt: 'in a project that goes away', schedule: '0 9 * * *', project_id: scratch.id });
+  const doomed = res.json.id;
+  res = await api('DELETE', `/api/projects/${scratch.id}`);
+  check(res.json.routines_removed === 1 && (await api('GET', '/api/routines')).json.routines.every((r) => r.id !== doomed), 'removing a project removes its routines');
+}
+check((await api('DELETE', `/api/routines/${yearly.id}`)).status === 200 && (await api('GET', `/api/sessions/${firstRun.id}/events?limit=1`)).json.session.routine_id === yearly.id, 'a routine is removed; the sessions it started stay');
+check((await api('POST', `/api/routines/${yearly.id}/run`)).status === 404, 'and it no longer runs');
+await api('DELETE', `/api/sessions/${firstRun.id}`);
+
 console.log('sessions');
 check((await api('POST', '/api/sessions', { backend: 'mock', prompt: 'nowhere' })).status === 400, 'a coding session needs a project');
 res = await startIn(repo, { prompt: 'please write a file for the frobnicator' });
@@ -614,6 +686,16 @@ check((await api('PUT', '/api/settings', { ...settings, shepherd_context_limit: 
 res = await api('PUT', '/api/settings', { ...settings, proxy: { https: 'http://user:secret@proxy.invalid:3128', no_proxy: 'localhost,.internal' } });
 check(res.status === 200 && res.json.settings.proxy.https.includes('secret'), 'a proxy is stored');
 check((await api('GET', '/api/audit')).json.entries.every((e) => !e.detail.includes('secret')), 'its password does not end up in the security log');
+
+// Routines are Shepherd's to make when asked.
+said = await tell(`routine Nightly in ${project.id} at 0 3 * * *: update the dependencies`);
+check(/Saved the routine "Nightly": 0 3 \* \* \* in Smoke project, next run \d{4}-\d\d-\d\d 03:00 \(UTC\)/.test(said), 'the orchestrator makes a routine', said);
+said = await tell('list routines');
+check(/- "Nightly" — 0 3 \* \* \* in Smoke project, next run/.test(said), 'and lists them', said);
+said = await tell(`routine Nightly in ${project.id} at * * * * *: update the dependencies`);
+check(/more often than every/.test(said) === false && /Saved the routine "Nightly": \* \* \* \* \*/.test(said), 'changing one by its name', said);
+said = await tell('remove routine Nightly');
+check(/Removed the routine "Nightly"/.test(said) && (await api('GET', '/api/routines')).json.routines.every((r) => r.name !== 'Nightly'), 'and removes it', said);
 
 // Approving a tool request stays with the owner unless they hand it over.
 res = await startIn(repo, { permission_mode: 'ask', prompt: 'this needs permission', title: 'Wants approval' });
@@ -1061,6 +1143,19 @@ console.log('sign-ins');
   await sleep(200);
   check(!fresh.closed && fresh.said().includes('"challenge"') && !fresh.said().includes('busy'), 'and the link is as open as before');
   fresh.end();
+}
+
+console.log('a routine on its schedule');
+{
+  const ran = await ranOnSchedule;
+  check(ran?.last_result === 'started' && ran.last_session_id, 'the routine ran when its minute came', JSON.stringify(ran));
+  const session = (await api('GET', `/api/sessions/${ran.last_session_id}/events?limit=50`)).json;
+  check(session.session.routine_id === everyMinute.id && session.session.title === 'say hello from the schedule' && session.events.some((e) => e.kind === 'user' && e.data.source === 'routine'),
+    'as a session of its project, with its prompt', JSON.stringify(session.session));
+  check(Math.abs(new Date(ran.last_run_at).getUTCSeconds() - 0) <= 5 || new Date(ran.last_run_at).getUTCSeconds() >= 58, 'at the start of that minute', new Date(ran.last_run_at).toISOString());
+  await api('DELETE', `/api/routines/${everyMinute.id}`);
+  await api('DELETE', `/api/projects/${routineProject.id}`);
+  fs.rmSync(routineRepo, { recursive: true, force: true });
 }
 
 console.log('updates');

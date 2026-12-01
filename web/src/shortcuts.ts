@@ -11,7 +11,7 @@ export interface Shortcut {
   /** As shown and as matched: "mod+k", "g b", "?", "shift+a", "alt+ArrowDown". */
   keys: string;
   label: string;
-  group: 'Anywhere' | 'Go to' | 'In a session' | 'Message box';
+  group: 'Anywhere' | 'Go to' | 'In a session' | 'Voice' | 'Message box';
   /** Shown in the dialog only: the key is handled where it is typed. */
   passive?: boolean;
   run?: () => void;

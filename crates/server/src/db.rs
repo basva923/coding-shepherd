@@ -213,6 +213,25 @@ const SCHEMA: &[&str] = &[
         ORDER BY length(p.dir) DESC LIMIT 1)
     WHERE kind = 'coding';
     ",
+    // v6: routines. A routine is a prompt that starts a session in a project
+    // on a schedule; a session remembers the routine that started it.
+    "
+    CREATE TABLE routines (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        prompt TEXT NOT NULL,
+        schedule TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        worktree INTEGER NOT NULL DEFAULT 0,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        created_at INTEGER NOT NULL,
+        since INTEGER NOT NULL,
+        last_run_at INTEGER,
+        last_result TEXT,
+        last_session_id TEXT
+    );
+    ALTER TABLE sessions ADD COLUMN routine_id TEXT;
+    ",
 ];
 
 pub struct Db {

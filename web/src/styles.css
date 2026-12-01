@@ -1339,18 +1339,20 @@ a.nav-item:hover {
 }
 .nav-foot {
   display: flex;
-  gap: 4px;
-  padding: 6px 8px 8px;
+  gap: 2px;
+  padding: 6px 4px 8px;
   border-top: 1px solid var(--outline-variant);
 }
 .nav-dest {
   flex: 1;
+  /* Six of them share the width of the drawer. */
+  min-width: 0;
   position: relative;
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 2px;
-  padding: 6px 4px 4px;
+  padding: 6px 2px 4px;
   border-radius: var(--radius-md);
   color: var(--on-surface-variant);
   font-size: 11px;
@@ -2174,10 +2176,25 @@ a.nav-item:hover {
   flex: none;
   width: 40px;
   height: 40px;
+  padding: 0;
+  border: 0;
   border-radius: 50%;
   background: var(--tertiary);
   color: var(--on-tertiary);
   transition: transform 0.08s;
+}
+button.live-orb {
+  cursor: pointer;
+}
+/* While it talks, the orb is how to make it stop. */
+.live-speaking button.live-orb:hover {
+  background: var(--error);
+  color: var(--on-error);
+}
+.live-muted .live-orb,
+.live-reconnecting .live-orb,
+.live-connecting .live-orb {
+  background: var(--outline);
 }
 .live-text {
   flex: 1;
@@ -2959,7 +2976,9 @@ a.nav-item:hover {
 .entity-head {
   display: flex;
   align-items: center;
-  gap: 8px;
+  /* On a narrow screen the actions go below the name instead of squeezing it. */
+  flex-wrap: wrap;
+  gap: 4px 8px;
 }
 .entity-head h3 {
   font-size: 16px;
@@ -2977,6 +2996,73 @@ a.nav-item:hover {
   color: var(--on-surface-variant);
   overflow-wrap: anywhere;
 }
+/* ---- routines ------------------------------------------------------------------------------- */
+
+.routine .entity-head h3 {
+  cursor: pointer;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.routine-prompt {
+  font-size: 13px;
+  color: var(--on-surface-variant);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+.routine-runs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 14px;
+  font-size: 12px;
+}
+.routine-run {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--on-surface-variant);
+  text-decoration: none;
+}
+.routine-run:hover {
+  color: var(--primary);
+}
+.routine-missed {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--error);
+}
+/* A switch that is named by where it stands, without text of its own. */
+.switch-bare {
+  gap: 0;
+  margin-right: 4px;
+}
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.chip-choice {
+  background: none;
+  cursor: pointer;
+  font-family: inherit;
+}
+.chip-choice:hover {
+  background: color-mix(in srgb, var(--on-surface) 8%, transparent);
+}
+.chip-choice.active {
+  background: var(--secondary-container);
+  border-color: transparent;
+  color: var(--on-secondary-container);
+}
+.field-hint-error {
+  color: var(--error);
+}
+
 .agents {
   display: flex;
   flex-direction: column;

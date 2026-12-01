@@ -7,20 +7,26 @@ import { isActive, modKey, usePrefs, wasGlanced } from '../lib';
 import { attempt, notify, useStore } from '../store';
 import type { AgentCommand, Delivery, Session, Worker } from '../types';
 import { Button, Dialog, Icon, IconButton } from '../ui';
-import { Dictation, endLive, LIVE_LABEL, startLive, stopSpeaking, useLive, type LiveSnapshot } from '../voice';
+import { Dictation, endLive, interruptLive, LIVE_LABEL, muteLive, startLive, stopSpeaking, useLive, type LiveSnapshot } from '../voice';
 
 /** The live voice conversation with this session. It keeps running when
- *  the page is left (see `voice.ts`); the navigation shows it then. */
+ *  the page is left (see `voice/live.ts`); the navigation shows it then. */
 function LiveBar({ snapshot }: { snapshot: LiveSnapshot }) {
+  const speaking = snapshot.phase === 'speaking';
+  const label = snapshot.phase === 'error' ? snapshot.error || LIVE_LABEL.error : snapshot.blocked ? 'Tap here to hear the reply' : LIVE_LABEL[snapshot.phase];
   return (
-    <div className={`live live-${snapshot.phase}`} role="status">
-      <div className="live-orb" style={{ transform: `scale(${1 + snapshot.level * 0.55})` }}>
-        <Icon name={snapshot.phase === 'speaking' ? 'speaker' : 'mic'} size={20} />
-      </div>
+    <div className={`live live-${snapshot.phase}`} role="status" aria-label="Voice conversation">
+      {/* The orb is also the way to make it stop talking, for when talking over it does not. */}
+      <button type="button" className="live-orb" style={{ transform: `scale(${1 + snapshot.level * 0.55})` }} onClick={interruptLive} title={speaking ? 'Stop reading (S)' : undefined} aria-label={speaking ? 'Stop reading' : 'Voice'}>
+        <Icon name={speaking ? 'speaker' : snapshot.muted ? 'mic-off' : 'mic'} size={20} />
+      </button>
       <div className="live-text">
-        <strong>{snapshot.phase === 'error' ? snapshot.error || LIVE_LABEL.error : LIVE_LABEL[snapshot.phase]}</strong>
+        <strong>{label}</strong>
         <span>{snapshot.phase !== 'error' && snapshot.error ? snapshot.error : snapshot.caption}</span>
       </div>
+      {snapshot.phase !== 'error' && (
+        <IconButton icon={snapshot.muted ? 'mic-off' : 'mic'} label={snapshot.muted ? 'Turn the microphone on (M)' : 'Turn the microphone off (M)'} active={snapshot.muted} onClick={() => muteLive(!snapshot.muted)} />
+      )}
       <Button variant="text" onClick={endLive}>
         End voice
       </Button>

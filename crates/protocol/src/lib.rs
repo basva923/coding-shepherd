@@ -92,9 +92,10 @@ pub struct Event {
 /// streamed to connected clients and never stored.
 pub mod kind {
     // ---- persisted -------------------------------------------------------
-    /// `{text, source: "user"|"voice"|"orchestrator"|"system"|"terminal", mode: "enqueue"|"steer", command?: true}`.
+    /// `{text, source: "user"|"voice"|"orchestrator"|"system"|"terminal"|"routine", mode: "enqueue"|"steer", command?: true, interrupted?: true}`.
     /// `terminal`: typed into the agent's own CLI, outside Shepherd, and
-    /// imported from its transcript.
+    /// imported from its transcript. `routine`: the prompt of a routine.
+    /// `interrupted`: spoken while the agent's reply was still being read aloud.
     pub const USER: &str = "user";
     /// `{id, text, model?}` a complete assistant message.
     pub const ASSISTANT: &str = "assistant";
@@ -479,6 +480,10 @@ pub enum ToWorker {
         mode: Delivery,
         #[serde(default)]
         source: String,
+        /// A spoken message that cut the agent's reply short: the last
+        /// words of that reply the person heard (see [`voice::wire_text`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        heard: Option<String>,
     },
     /// Run one of the agent's own slash commands (see [`Request::Commands`]).
     Command {

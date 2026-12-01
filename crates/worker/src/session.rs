@@ -67,6 +67,8 @@ pub enum Cmd {
         text: String,
         mode: Delivery,
         source: String,
+        /// For a spoken message that cut the reply short: how far it was heard.
+        heard: Option<String>,
     },
     /// Run one of the agent's own slash commands.
     Command {
@@ -554,7 +556,7 @@ impl Actor {
                 Err(message) => self.fail(message),
             },
             Cmd::Sync => self.sync().await,
-            Cmd::Send { text, mode, source } => self.send(text, mode, source).await,
+            Cmd::Send { text, mode, source, heard } => self.send(text, mode, source, heard).await,
             Cmd::Command { name, input, source } => self.command(name, input, source).await,
             Cmd::Aside { id, question } => self.aside(id, question).await,
             Cmd::Refresh => {
@@ -829,13 +831,17 @@ impl Actor {
         }
     }
 
-    async fn send(&mut self, text: String, mode: Delivery, source: String) {
+    async fn send(&mut self, text: String, mode: Delivery, source: String, heard: Option<String>) {
         // A reply to a session that is waiting on a question answers it.
         if let Some(question) = self.questions.first().cloned() {
             self.answer(question, text).await;
             return;
         }
-        self.persist(kind::USER, json!({"text": text, "source": source, "mode": mode}));
+        let mut said = json!({"text": text, "source": source, "mode": mode});
+        if heard.is_some() {
+            said["interrupted"] = json!(true);
+        }
+        self.persist(kind::USER, said);
         if let Err(message) = self.attach().await {
             self.fail(message);
             return;
@@ -844,8 +850,9 @@ impl Actor {
             self.set_state(SessionState::Running, None);
         }
         // The trace keeps what was said; the agent is also told it was spoken,
-        // so it can answer in a way that works when read aloud.
-        let wire_text = shepherd_protocol::voice::wire_text(&text, &source);
+        // so it can answer in a way that works when read aloud — and how
+        // much of its last reply was heard, when this cut it short.
+        let wire_text = shepherd_protocol::voice::wire_text(&text, &source, heard.as_deref());
         let result = match &self.backend {
             Some(backend) => backend.send(&wire_text, mode).await,
             None => Err("no agent attached".into()),
