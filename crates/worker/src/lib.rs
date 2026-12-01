@@ -28,6 +28,7 @@ pub mod session;
 pub mod tls;
 pub mod update;
 mod workspace;
+pub mod worktree;
 
 pub use backend::{BoxFuture, ToolDef, ToolHost, ToolResult};
 
@@ -716,7 +717,7 @@ impl Worker {
                 let mailbox = self.mailbox(&session_id).ok_or("this session is not known on the worker")?;
                 let (reply, result) = oneshot::channel();
                 mailbox.send(Cmd::Diff { mode, reply }).map_err(|_| "the session has ended")?;
-                let diff = result.await.map_err(|_| "the session has ended")?;
+                let diff = result.await.map_err(|_| "the session has ended")??;
                 serde_json::to_value(diff).map_err(|e| e.to_string())
             }
             Request::DiffPatches { session_id, base, files } => value(diff::patches(&self.session_dir(&session_id).await?, &base, files).await?),

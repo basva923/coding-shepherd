@@ -9,7 +9,7 @@
 //! ignores duplicates by `(session, seq)`.
 
 use crate::backend::{BackendEvent, BackendSession};
-use crate::{Shared, external, git};
+use crate::{Shared, external, git, worktree};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use shepherd_protocol::{CommandInfo, Delivery, DiffMode, DiffResult, Event, PermissionMode, SessionSpec, SessionState, ToServer, kind, now_ms};
@@ -70,6 +70,14 @@ pub enum Cmd {
         /// For a spoken message that cut the reply short: how far it was heard.
         heard: Option<String>,
     },
+    /// A message that is in the trace already, because it came while the
+    /// worktree was made: only the agent still has to get it.
+    Deliver {
+        text: String,
+        mode: Delivery,
+        source: String,
+        heard: Option<String>,
+    },
     /// Run one of the agent's own slash commands.
     Command {
         name: String,
@@ -106,7 +114,7 @@ pub enum Cmd {
     Resync(u64),
     Diff {
         mode: DiffMode,
-        reply: oneshot::Sender<DiffResult>,
+        reply: oneshot::Sender<Result<DiffResult, String>>,
     },
     /// The agent's slash commands.
     Commands {
@@ -229,6 +237,39 @@ impl Spool {
     }
 }
 
+/// The session's worktree being made (see [`worktree`]).
+struct Setup {
+    steps: mpsc::Receiver<worktree::Step>,
+    /// Taken to stop it.
+    stop: Option<oneshot::Sender<()>>,
+    order: worktree::Order,
+    /// The directory to work in, inside the worktree.
+    cwd: PathBuf,
+    /// No first message follows (see [`Cmd::Init`]).
+    idle: bool,
+    /// What was printed so far.
+    output: String,
+    /// The line that rewrites itself.
+    status: String,
+    /// When viewers are next told where it is.
+    recap: Instant,
+}
+
+impl Setup {
+    fn stop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+    }
+}
+
+/// The id of the trace's step that makes the worktree: there is one.
+const WORKTREE_STEP: &str = "worktree";
+/// Streamed output is not stored: whoever opens the session while the
+/// worktree is made is told this often what was printed. (An install can
+/// print one line and then nothing for minutes.)
+const RECAP_EVERY: Duration = Duration::from_secs(2);
+
 struct Delta {
     kind: &'static str,
     id: String,
@@ -262,6 +303,9 @@ pub struct Actor {
     imported_ts: i64,
     /// A turn here ended; until then, what the transcript gains is its own.
     settle: Option<Instant>,
+    /// While the worktree is made; commands that need it wait in `deferred`.
+    setup: Option<Setup>,
+    deferred: VecDeque<Cmd>,
 }
 
 /// Start the actor for a session directory and return its mailbox.
@@ -289,6 +333,8 @@ pub fn spawn(shared: Arc<Shared>, id: String, dir: PathBuf, meta: Meta, known_se
         transcript: None,
         imported_ts: 0,
         settle: None,
+        setup: None,
+        deferred: VecDeque::new(),
     };
     tokio::spawn(async move {
         // A turn cannot survive a worker restart: say so instead of leaving
@@ -309,9 +355,18 @@ pub fn spawn(shared: Arc<Shared>, id: String, dir: PathBuf, meta: Meta, known_se
 
 impl Actor {
     async fn run(&mut self, mut commands: mpsc::UnboundedReceiver<Cmd>, mut events: mpsc::UnboundedReceiver<BackendEvent>) {
-        loop {
+        'run: loop {
+            // What waited for the worktree, in order.
+            while self.setup.is_none()
+                && let Some(command) = self.deferred.pop_front()
+            {
+                if !self.on_command(command).await {
+                    break 'run;
+                }
+            }
             let deadline = self.delta.as_ref().map(|d| d.deadline);
             let settle = self.settle;
+            let recap = self.setup.as_ref().map(|setup| setup.recap);
             tokio::select! {
                 command = commands.recv() => {
                     let Some(command) = command else { break };
@@ -319,6 +374,8 @@ impl Actor {
                         break;
                     }
                 }
+                step = async { self.setup.as_mut().unwrap().steps.recv().await }, if self.setup.is_some() => self.on_setup(step).await,
+                _ = async { tokio::time::sleep_until(recap.unwrap()).await }, if recap.is_some() => self.recap(),
                 Some(event) = events.recv() => {
                     self.on_backend(event);
                     self.refresh_when_idle().await;
@@ -541,22 +598,42 @@ impl Actor {
 
     /// Returns false when the actor should stop.
     async fn on_command(&mut self, command: Cmd) -> bool {
-        match command {
-            Cmd::Init { idle } => match self.init().await {
-                Ok(()) => {
-                    // A conversation started elsewhere: bring in what it holds.
-                    if self.meta.spec.resume.is_some() {
-                        self.import().await;
-                    }
-                    if idle {
-                        let ts = if self.imported_ts > 0 { self.imported_ts } else { now_ms() };
-                        self.set_state_at(SessionState::Idle, None, ts);
-                    }
+        let command = match self.setup.as_mut() {
+            None => command,
+            Some(setup) => match command {
+                // What does not need the working directory goes on.
+                Cmd::Ack(_) | Cmd::Resync(_) | Cmd::Cwd { .. } | Cmd::Diff { .. } | Cmd::Sync | Cmd::Refresh => command,
+                Cmd::Abort => {
+                    setup.stop();
+                    return true;
                 }
-                Err(message) => self.fail(message),
+                Cmd::Send { text, mode, source, heard } => {
+                    self.record(&text, mode, &source, heard.is_some());
+                    self.deferred.push_back(Cmd::Deliver { text, mode, source, heard });
+                    return true;
+                }
+                Cmd::Close { .. } => {
+                    // Whatever waited is pointless now.
+                    setup.stop();
+                    self.deferred.clear();
+                    self.deferred.push_back(command);
+                    return true;
+                }
+                _ => {
+                    self.deferred.push_back(command);
+                    return true;
+                }
             },
+        };
+        match command {
+            Cmd::Init { idle } => {
+                if let Err(message) = self.init(idle).await {
+                    self.fail(message);
+                }
+            }
             Cmd::Sync => self.sync().await,
             Cmd::Send { text, mode, source, heard } => self.send(text, mode, source, heard).await,
+            Cmd::Deliver { text, mode, source, heard } => self.deliver(text, mode, source, heard).await,
             Cmd::Command { name, input, source } => self.command(name, input, source).await,
             Cmd::Aside { id, question } => self.aside(id, question).await,
             Cmd::Refresh => {
@@ -618,19 +695,23 @@ impl Actor {
                 let _ = reply.send(cwd);
             }
             Cmd::Diff { mode, reply } => {
+                if !self.meta.initialized {
+                    let _ = reply.send(Err("the session's working directory is not ready".into()));
+                    return true;
+                }
                 // Diffs can be slow on big repositories; never block the actor.
                 let (cwd, start) = (PathBuf::from(&self.meta.cwd), self.meta.start_head.clone());
                 tokio::spawn(async move {
-                    let _ = reply.send(crate::diff::list(&cwd, mode, start.as_deref()).await);
+                    let _ = reply.send(Ok(crate::diff::list(&cwd, mode, start.as_deref()).await));
                 });
             }
         }
         true
     }
 
-    /// Resolve the working directory, create the worktree if asked to, and
-    /// remember where the session started.
-    async fn init(&mut self) -> Result<(), String> {
+    /// Resolve the working directory, and start making the worktree if there
+    /// is to be one: [`Actor::on_setup`] goes on when it is there.
+    async fn init(&mut self, idle: bool) -> Result<(), String> {
         let requested = git::expand_home(&self.meta.spec.cwd, &self.shared.home);
         let requested = tokio::fs::canonicalize(&requested).await.map_err(|e| format!("working directory {} is not usable: {e}", requested.display()))?;
         if !requested.is_dir() {
@@ -638,7 +719,6 @@ impl Actor {
         }
         self.shared.check_project(&requested)?;
 
-        let mut cwd = requested.clone();
         if let Some(wanted) = self.meta.spec.worktree.clone() {
             let root = git::repo_root(&requested)
                 .await
@@ -648,24 +728,106 @@ impl Actor {
             let repo_name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "repo".into());
             let branch = wanted.branch.filter(|b| !b.trim().is_empty()).unwrap_or_else(|| format!("shepherd/{short}"));
             let target = self.shared.state_dir.join("worktrees").join(format!("{repo_name}-{short}"));
-            let worktree = git::add_worktree(&root, &target, &branch, wanted.base.as_deref()).await?;
             // Keep the same sub-directory inside the new checkout.
-            cwd = match requested.strip_prefix(&root) {
-                Ok(relative) => worktree.path.join(relative),
-                Err(_) => worktree.path.clone(),
-            };
-            self.meta.worktree = Some(worktree.path.to_string_lossy().into_owned());
-            self.meta.repo_root = Some(root.to_string_lossy().into_owned());
+            let cwd = requested.strip_prefix(&root).map(|relative| target.join(relative)).unwrap_or_else(|_| target.clone());
+            let order = worktree::Order { root, target, branch, base: wanted.base };
+            // Recorded first, so that deleting the session removes it also
+            // when the worker does not live to see it finished.
+            self.meta.worktree = Some(order.target.to_string_lossy().into_owned());
+            self.meta.repo_root = Some(order.root.to_string_lossy().into_owned());
+            // At work: the worker does not update itself now, and after a
+            // restart the session says that it was interrupted.
+            self.set_state(SessionState::Starting, None);
+            self.save_meta();
             self.persist(
-                kind::INFO,
-                json!({"sub": "worktree", "text": format!("Working in its own worktree on branch {}", worktree.branch), "path": worktree.path, "branch": worktree.branch}),
+                kind::TOOL_START,
+                json!({"id": WORKTREE_STEP, "name": "worktree", "title": format!("Set up the worktree on branch {}", order.branch), "args": {"branch": order.branch}}),
             );
+            let (steps, stop) = worktree::start(order.clone());
+            self.setup =
+                Some(Setup { steps, stop: Some(stop), order, cwd, idle, output: String::new(), status: String::new(), recap: Instant::now() + RECAP_EVERY });
+            return Ok(());
         }
+        self.ready(requested, idle).await;
+        Ok(())
+    }
+
+    /// The worktree being made got somewhere.
+    async fn on_setup(&mut self, step: Option<worktree::Step>) {
+        let Some(setup) = self.setup.as_mut() else { return };
+        let result = match step {
+            Some(worktree::Step::Line(line)) => {
+                worktree::keep(&mut setup.output, &line);
+                let over = !std::mem::take(&mut setup.status).is_empty();
+                self.live(kind::TOOL_DELTA, json!({"id": WORKTREE_STEP, "text": line}));
+                if over {
+                    self.live(kind::INTENT, json!({"text": ""}));
+                }
+                return;
+            }
+            Some(worktree::Step::Status(status)) => {
+                setup.status = status.clone();
+                self.live(kind::INTENT, json!({"text": status}));
+                return;
+            }
+            Some(worktree::Step::Done(result)) => result,
+            None => Err("the worktree could not be made".into()),
+        };
+        let Some(setup) = self.setup.take() else { return };
+        self.live(kind::INTENT, json!({"text": ""}));
+        self.persist(kind::TOOL_END, json!({"id": WORKTREE_STEP, "ok": result.is_ok(), "output": setup.output}));
+        match result {
+            Ok(()) => {
+                let (path, branch) = (setup.order.target, setup.order.branch);
+                self.persist(
+                    kind::INFO,
+                    json!({"sub": "worktree", "text": format!("Working in its own worktree on branch {branch}"), "path": path, "branch": branch}),
+                );
+                self.ready(setup.cwd, setup.idle).await;
+            }
+            Err(message) => {
+                // Nothing of it is left to remove.
+                self.meta.worktree = None;
+                // The error answers the messages that waited.
+                self.deferred.retain(|command| !matches!(command, Cmd::Deliver { .. }));
+                let stopped = setup.stop.is_none();
+                self.fail(if stopped { "stopped while its worktree was being set up".into() } else { message });
+            }
+        }
+    }
+
+    /// Tell whoever started watching what was printed so far.
+    fn recap(&mut self) {
+        let Some(setup) = self.setup.as_mut() else { return };
+        setup.recap = Instant::now() + RECAP_EVERY;
+        let (text, status) = (worktree::recent(&setup.output).to_owned(), setup.status.clone());
+        self.flush_delta();
+        if !text.is_empty() {
+            self.shared.send(ToServer::Live {
+                session_id: self.id.clone(),
+                kind: kind::TOOL_DELTA.into(),
+                data: json!({"id": WORKTREE_STEP, "text": text, "recap": true}),
+            });
+        }
+        if !status.is_empty() {
+            self.live(kind::INTENT, json!({"text": status}));
+        }
+    }
+
+    /// The working directory is there: remember where the session starts.
+    async fn ready(&mut self, cwd: PathBuf, idle: bool) {
         self.meta.start_head = git::head_commit(&cwd).await;
         self.meta.cwd = cwd.to_string_lossy().into_owned();
         self.meta.initialized = true;
         self.save_meta();
-        Ok(())
+        // A conversation started elsewhere: bring in what it holds.
+        if self.meta.spec.resume.is_some() {
+            self.import().await;
+        }
+        if idle {
+            let ts = if self.imported_ts > 0 { self.imported_ts } else { now_ms() };
+            self.set_state_at(SessionState::Idle, None, ts);
+        }
     }
 
     async fn attach(&mut self) -> Result<(), String> {
@@ -837,11 +999,21 @@ impl Actor {
             self.answer(question, text).await;
             return;
         }
+        self.record(&text, mode, &source, heard.is_some());
+        self.deliver(text, mode, source, heard).await;
+    }
+
+    /// Put what was said in the trace.
+    fn record(&mut self, text: &str, mode: Delivery, source: &str, interrupted: bool) {
         let mut said = json!({"text": text, "source": source, "mode": mode});
-        if heard.is_some() {
+        if interrupted {
             said["interrupted"] = json!(true);
         }
         self.persist(kind::USER, said);
+    }
+
+    /// Give it to the agent.
+    async fn deliver(&mut self, text: String, mode: Delivery, source: String, heard: Option<String>) {
         if let Err(message) = self.attach().await {
             self.fail(message);
             return;

@@ -7,7 +7,7 @@ import { loadOlder, useStore, watch } from '../store';
 import type { Session, Worker } from '../types';
 import { Empty, Icon, Spinner } from '../ui';
 import { Composer } from './Composer';
-import { TraceView } from './Trace';
+import { TraceView, workingOn } from './Trace';
 
 function TracePane({ session, full }: { session: Session; full: boolean }) {
   const trace = useStore((s) => s.traces[session.id]);
@@ -55,7 +55,7 @@ function TracePane({ session, full }: { session: Session; full: boolean }) {
       <div className="trace" ref={scroller} onScroll={onScroll}>
         <div className="trace-inner">
           {trace && !trace.complete && <div className="note">{trace.loading ? 'Loading earlier messages…' : 'Scroll up for earlier messages'}</div>}
-          {trace && trace.complete && !trace.loading && !trace.events.some((e) => e.kind === 'user' || e.kind === 'assistant' || e.kind === 'error' || e.kind === 'aside') && (
+          {trace && trace.complete && !trace.loading && session.state !== 'starting' && !trace.events.some((e) => e.kind === 'user' || e.kind === 'assistant' || e.kind === 'error' || e.kind === 'aside') && (
             <Empty icon={shepherd ? 'crook' : 'terminal'} title={shepherd ? 'Talk to Shepherd' : 'No messages yet'}>
               {shepherd
                 ? 'Tell it what you want done. It starts coding sessions on your workers, follows them, steers them and tells you when one finishes or needs you.'
@@ -65,7 +65,7 @@ function TracePane({ session, full }: { session: Session; full: boolean }) {
           {trace && <TraceView session={session} trace={trace} full={full} canSpeak={voiceReady} keys />}
           {working && (
             <div className="working">
-              <Spinner /> <span>{trace?.intent || (session.state === 'starting' ? 'Starting the agent…' : 'Working…')}</span>
+              <Spinner /> <span>{workingOn(session, trace)}</span>
             </div>
           )}
         </div>

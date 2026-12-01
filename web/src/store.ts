@@ -304,7 +304,9 @@ function applyLive(trace: Trace, kind: string, data: Record<string, any>): Trace
   const append = (bucket: 'assistant' | 'reasoning' | 'tool' | 'aside') => {
     const current = trace.streaming[bucket][data.id] ?? '';
     // Cap runaway tool output in memory; the full output arrives with tool_end.
-    const next = (current + (data.text ?? '')).slice(-20000);
+    // A recap repeats what was streamed: only news to a tab that missed it.
+    if (data.recap && current.length >= (data.text ?? '').length) return trace;
+    const next = (data.recap ? data.text : current + (data.text ?? '')).slice(-20000);
     return { ...trace, streaming: { ...trace.streaming, [bucket]: { ...trace.streaming[bucket], [data.id]: next } } };
   };
   switch (kind) {

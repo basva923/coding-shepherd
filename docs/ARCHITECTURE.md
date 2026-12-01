@@ -88,6 +88,22 @@ sequence number. Everything else is derived:
 
 - **One actor per session** (`session.rs`) is the only writer of that
   session's sequence, which gives a total order without locks.
+- **Making a worktree never holds up the actor** (`worktree.rs`). `git
+  worktree add` runs the repository's `post-checkout` hook, which may install
+  packages for minutes. It runs in a task of its own, in its own process
+  group, and reports to the actor, which shows it as an ordinary step of the
+  trace (`tool_start`, `tool_delta`, `tool_end` with the name `worktree`) —
+  so it streams, is stored and is shown everywhere a tool call is, without a
+  new kind of event. A line that rewrites itself (`Updating files: 42%`) is
+  an `intent`: live only, and not part of the output. Because streamed text
+  is not stored, and an install can print a line and then nothing for
+  minutes, the end of the output is repeated every two seconds (`recap`) for
+  a viewer that came later. Meanwhile the actor
+  takes acknowledgements, Stop and Close, and records messages; whatever needs the directory waits
+  in order, and file and diff requests are told that it is not ready. The
+  worktree is recorded before it is made, so deleting the session removes it
+  whatever happened, and the state is stored as `starting`, so an update of
+  the worker waits and a restart is noticed.
 - **Backends behind one seam** (`backend.rs`): `send`, `abort`, `set_model`,
   approvals, answers, `commands`, `aside`. The Copilot backend
   (`copilot.rs`) speaks the Copilot SDK's JSON-RPC protocol to one shared

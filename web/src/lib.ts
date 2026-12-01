@@ -70,6 +70,14 @@ export const stateLabel: Record<SessionState, string> = {
 
 export const isActive = (state: SessionState) => state === 'starting' || state === 'running' || state === 'waiting';
 
+/** How long something takes, as short as it can be said. */
+export function duration(ms: number): string {
+  const seconds = Math.max(0, ms) / 1000;
+  if (seconds < 10) return `${seconds.toFixed(1)}s`;
+  if (seconds < 60) return `${Math.floor(seconds)}s`;
+  return `${Math.floor(seconds / 60)}m ${Math.floor(seconds % 60)}s`;
+}
+
 /** Re-render periodically so relative times stay fresh. */
 export function useNow(intervalMs = 30_000): number {
   const [now, setNow] = useState(Date.now());

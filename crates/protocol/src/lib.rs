@@ -141,7 +141,8 @@ pub mod kind {
     pub const ASSISTANT_DELTA: &str = "assistant_delta";
     /// `{id, text}` streamed reasoning text.
     pub const REASONING_DELTA: &str = "reasoning_delta";
-    /// `{id, text}` streamed tool output.
+    /// `{id, text, recap?: true}` streamed tool output. `recap`: the end of
+    /// what was streamed before, for a viewer that missed it.
     pub const TOOL_DELTA: &str = "tool_delta";
     /// `{id, text}` streamed answer to a side question.
     pub const ASIDE_DELTA: &str = "aside_delta";

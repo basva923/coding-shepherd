@@ -8,7 +8,7 @@ import { costLabel, isActive, sessionPath, setPrefs, stateLabel, timeAgo, useNow
 import { archiveSessions, attempt, useStore, watch } from '../store';
 import type { Session } from '../types';
 import { Button, Empty, IconButton, Spinner, StateDot } from '../ui';
-import { TraceView } from './Trace';
+import { TraceView, workingOn } from './Trace';
 
 function Tile({ session }: { session: Session }) {
   const trace = useStore((s) => s.traces[session.id]);
@@ -51,7 +51,7 @@ function Tile({ session }: { session: Session }) {
         {tail ? <TraceView session={session} trace={tail} full={false} canSpeak={false} /> : <Spinner />}
         {(session.state === 'running' || session.state === 'starting') && (
           <div className="working">
-            <Spinner /> <span>{trace?.intent || 'Working…'}</span>
+            <Spinner /> <span>{workingOn(session, trace)}</span>
           </div>
         )}
       </div>

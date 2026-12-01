@@ -11,6 +11,18 @@ All notable changes to this project are documented here. The format follows
 - **Wrap long lines.** A button in Changes and in Files wraps the lines that
   do not fit, instead of scrolling sideways; also side by side. The choice
   holds for both and is remembered.
+- **See a worktree being set up.** A session in its own worktree shows what
+  git and the repository's `post-checkout` hook (an `npm install`, say) are
+  doing: how far the checkout is, what is printed, and for how long it has
+  been at it. Stop ends it, and so does deleting the session.
+- A tool call that is running shows how long it has been.
+
+### Fixed
+
+- A worktree whose set-up failed was left on the machine. It is removed,
+  with its branch unless that has commits of its own.
+- A worker that restarted while a worktree was set up left the session
+  starting forever, and an update of the worker did not wait for it.
 
 ## [0.9.0] - 2026-12-01
 

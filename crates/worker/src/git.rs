@@ -1,5 +1,5 @@
-//! Git helpers: running git, per-session worktrees and the folder
-//! picker. (Diffs are in [`crate::diff`].) Everything shells out to the `git` binary and never mutates the
+//! Git helpers: running git and the folder picker. (Diffs are in
+//! [`crate::diff`], per-session worktrees in [`crate::worktree`].) Everything shells out to the `git` binary and never mutates the
 //! repository except for explicit worktree add/remove.
 
 use shepherd_protocol::{DirEntry, DirListing};
@@ -62,28 +62,7 @@ pub(crate) async fn branch_base(cwd: &Path) -> Option<String> {
     None
 }
 
-/// Where a session's isolated checkout lives.
-pub struct Worktree {
-    pub path: PathBuf,
-    pub branch: String,
-}
-
-/// Create a worktree of the repository containing `cwd` on a new branch.
-pub async fn add_worktree(cwd: &Path, target: &Path, branch: &str, base: Option<&str>) -> Result<Worktree, String> {
-    let root = repo_root(cwd).await.ok_or_else(|| format!("{} is not inside a git repository", cwd.display()))?;
-    if let Some(parent) = target.parent() {
-        tokio::fs::create_dir_all(parent).await.map_err(|e| e.to_string())?;
-    }
-    let target_text = target.to_string_lossy().into_owned();
-    let mut args = vec!["worktree", "add", "-b", branch, target_text.as_str()];
-    if let Some(base) = base.filter(|b| !b.is_empty()) {
-        args.push(base);
-    }
-    git(&root, &args, &[0]).await.map_err(|e| format!("git worktree add failed: {e}"))?;
-    Ok(Worktree { path: target.to_owned(), branch: branch.to_owned() })
-}
-
-/// Remove a worktree created by [`add_worktree`]. The branch is kept so no
+/// Remove a worktree created by [`crate::worktree`]. The branch is kept so no
 /// committed work is lost.
 pub async fn remove_worktree(repo: &Path, target: &Path) -> Result<(), String> {
     let target_text = target.to_string_lossy().into_owned();
@@ -139,7 +118,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn worktrees_and_folders() {
+    async fn folders() {
         let dir = std::env::temp_dir().join(format!("shepherd-git-test-{}", shepherd_protocol::enc::random_b32(8)));
         std::fs::create_dir_all(&dir).unwrap();
         let run = |args: &[&str]| {
@@ -150,13 +129,6 @@ mod tests {
         std::fs::write(dir.join("a.txt"), "one\n").unwrap();
         run(&["add", "-A"]);
         run(&["-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-qm", "init"]);
-        // Worktree isolation.
-        let target = dir.join("wt-out");
-        let wt = add_worktree(&dir, &target, "shepherd/test", None).await.unwrap();
-        assert!(wt.path.join("a.txt").exists());
-        remove_worktree(&dir, &target).await.unwrap();
-        assert!(!target.exists());
-
         let listing = list_dir(&dir.to_string_lossy(), "/").await.unwrap();
         assert!(listing.is_git && listing.dirs.is_empty());
         std::fs::remove_dir_all(&dir).unwrap();

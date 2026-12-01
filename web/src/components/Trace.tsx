@@ -4,7 +4,7 @@
 
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api';
-import { clock, filePath, isActive, navigate, sessionPath } from '../lib';
+import { clock, duration, filePath, isActive, navigate, sessionPath, useNow } from '../lib';
 import { FileLinks, Markdown } from '../markdown';
 import { parseReference, REVIEW_HEADING } from '../review';
 import { attempt, type Trace as TraceData } from '../store';
@@ -169,6 +169,21 @@ function toolSummary(call: ToolCall): { label: string; detail: string } {
   return { label, detail };
 }
 
+/** How long a running call has been at it: many print nothing for minutes. */
+function Elapsed({ since }: { since: number }) {
+  const ms = useNow(1000) - since;
+  return ms >= 2000 ? <span className="tool-time">{duration(Math.floor(ms / 1000) * 1000).replace('.0', '')}</span> : null;
+}
+
+/** What a session that works is doing, for the line below its trace. */
+export function workingOn(session: Session, trace?: TraceData): string {
+  if (trace?.intent) return trace.intent;
+  if (session.state !== 'starting') return 'Working…';
+  // A session starts with few events: its worktree is among the first.
+  const setup = trace?.events.some((e) => e.kind === 'tool_start' && e.data.name === 'worktree') && !trace.events.some((e) => e.kind === 'tool_end');
+  return setup ? 'Setting up the worktree…' : 'Starting the agent…';
+}
+
 function ToolRow({ call, live, active }: { call: ToolCall; live?: string; active: boolean }) {
   const [open, setOpen] = useState(false);
   const { label, detail } = toolSummary(call);
@@ -178,7 +193,7 @@ function ToolRow({ call, live, active }: { call: ToolCall; live?: string; active
   const interrupted = !call.end && !active;
   const failed = call.end && !call.end.ok;
   const output = call.end ? call.end.error || call.end.output : live;
-  const duration = call.end ? call.end.ts - call.ts : 0;
+  const took = call.end ? call.end.ts - call.ts : 0;
   // Orchestrator tool calls point at sessions; offer to jump there.
   const target = /^(start_session|send_to_session|get_session|stop_session|get_diff|follow_session)$/.test(call.name)
     ? (String(call.args?.session_id ?? '').match(/ses_[a-z0-9]{20}/)?.[0] ?? call.end?.output.match(/ses_[a-z0-9]{20}/)?.[0])
@@ -193,7 +208,8 @@ function ToolRow({ call, live, active }: { call: ToolCall; live?: string; active
         {detail && <code className="tool-detail">{detail}</code>}
         <span className="tool-status">
           {running ? <Spinner /> : interrupted ? <span className="tool-time">interrupted</span> : failed ? <Icon name="x" size={16} /> : <Icon name="check" size={16} />}
-          {duration >= 1000 && <span className="tool-time">{(duration / 1000).toFixed(duration < 10000 ? 1 : 0)}s</span>}
+          {running && <Elapsed since={call.ts} />}
+          {took >= 1000 && <span className="tool-time">{duration(took)}</span>}
         </span>
       </button>
       {open && (

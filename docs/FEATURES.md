@@ -165,6 +165,11 @@ here has an end-to-end test (named in brackets; `smoke` is
   being written stays [changes].
 - Optional per-session git worktree, so several sessions can change one
   repository at once [smoke].
+- While the worktree is set up the session shows it as a step: the progress
+  of the checkout, what the `post-checkout` hook prints, and the time it
+  takes. Stop ends it with everything it started; a set-up that fails says
+  why and leaves nothing behind [worktree, unit tests in `worktree.rs`].
+- A running tool call shows how long it has been at it [worktree].
 - **Review**: comment on lines of the diff (added, unchanged and removed
   ones) and on lines or selections of a file; the comments are collected
   and sent to the agent as one message that names the file and line of
