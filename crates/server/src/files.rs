@@ -37,7 +37,7 @@ fn session_and_path(req: &Request) -> Result<(String, String), ApiError> {
 fn worker_error(message: String) -> ApiError {
     if message.contains("offline") || message.contains("did not answer") || message.contains("disconnected") {
         ApiError::unavailable(message)
-    } else if message.contains("No such file") {
+    } else if message.contains("No such file") || message.contains("is not in the commit") {
         ApiError::not_found(message)
     } else {
         ApiError::bad(message)
@@ -138,20 +138,19 @@ fn attachment(path: &str) -> String {
     format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{encoded}")
 }
 
-/// `GET /api/sessions/{id}/files/raw?path=` — download, any size.
-#[handler]
-pub async fn download_handler(req: &mut Request, res: &mut Response) {
-    let (id, path) = match session_and_path(req) {
-        Ok(found) => found,
-        Err(error) => return crate::http::finish(res, Err(error)),
-    };
+/// How the parts of a file are fetched from its worker: the part at an offset.
+type Parts = Box<dyn Fn(u64) -> std::pin::Pin<Box<dyn Future<Output = Result<shepherd_protocol::FsChunk, String>> + Send>> + Send + Sync>;
+
+/// Answer with a file of a worker as an opaque download, a part at a time:
+/// whatever its size, it takes the memory of one part.
+async fn send(res: &mut Response, name: &str, parts: Parts) {
     // The first part decides between an error page and a download.
-    let first = match app().hub.fs_read(&id, &path, 0, PART as u32).await {
+    let first = match parts(0).await {
         Ok(chunk) => chunk,
         Err(message) => return crate::http::finish(res, Err(worker_error(message))),
     };
     let _ = res.add_header(CONTENT_TYPE, "application/octet-stream", true);
-    let _ = res.add_header(CONTENT_DISPOSITION, attachment(&path), true);
+    let _ = res.add_header(CONTENT_DISPOSITION, attachment(name), true);
     let _ = res.add_header(CACHE_CONTROL, "no-store", true);
     let _ = res.add_header("content-security-policy", "sandbox; default-src 'none'", true);
     let mut out = res.channel();
@@ -160,10 +159,11 @@ pub async fn download_handler(req: &mut Request, res: &mut Response) {
         let mut offset = 0u64;
         while let Some(bytes) = enc::unb64(&chunk.data) {
             offset += bytes.len() as u64;
-            if out.send_data(bytes).await.is_err() || chunk.eof {
+            // An empty part that is not the last would never end.
+            if out.send_data(bytes).await.is_err() || chunk.eof || chunk.data.is_empty() {
                 break; // finished, or the browser went away
             }
-            chunk = match app().hub.fs_read(&id, &path, offset, PART as u32).await {
+            chunk = match parts(offset).await {
                 Ok(next) => next,
                 Err(message) => {
                     // Cut the response short so the browser reports a failed
@@ -174,6 +174,49 @@ pub async fn download_handler(req: &mut Request, res: &mut Response) {
             };
         }
     });
+}
+
+/// `GET /api/sessions/{id}/files/raw?path=` — download, any size.
+#[handler]
+pub async fn download_handler(req: &mut Request, res: &mut Response) {
+    let (id, path) = match session_and_path(req) {
+        Ok(found) => found,
+        Err(error) => return crate::http::finish(res, Err(error)),
+    };
+    let name = path.clone();
+    send(
+        res,
+        &name,
+        Box::new(move |offset| {
+            let (id, path) = (id.clone(), path.clone());
+            Box::pin(async move { app().hub.fs_read(&id, &path, offset, PART as u32).await })
+        }),
+    )
+    .await;
+}
+
+/// `GET /api/sessions/{id}/diff/blob?path=&side=old|new&base=` — a file as
+/// it is on one side of the session's diff: in the commit compared with, or
+/// in the working copy. For the pictures in a diff; an opaque download like
+/// any other file, of which the page makes the preview.
+#[handler]
+pub async fn diff_blob_handler(req: &mut Request, res: &mut Response) {
+    let (id, path) = match session_and_path(req) {
+        Ok(found) => found,
+        Err(error) => return crate::http::finish(res, Err(error)),
+    };
+    let old = req.query::<String>("side").as_deref() == Some("old");
+    let base = req.query::<String>("base").unwrap_or_default();
+    let name = path.clone();
+    send(
+        res,
+        &name,
+        Box::new(move |offset| {
+            let (id, path, base) = (id.clone(), path.clone(), base.clone());
+            Box::pin(async move { app().hub.diff_blob(&id, &base, &path, old, offset, PART as u32).await })
+        }),
+    )
+    .await;
 }
 
 #[cfg(test)]

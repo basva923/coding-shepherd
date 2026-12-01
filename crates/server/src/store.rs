@@ -578,6 +578,7 @@ pub fn session_upsert(conn: &Connection, s: &SessionRow) -> Sql<()> {
 }
 
 pub fn session_delete(conn: &Connection, id: &str) -> Sql<()> {
+    conn.execute("DELETE FROM images WHERE session_id = ?1", [id])?;
     conn.execute("DELETE FROM events_fts WHERE session_id = ?1", [id])?;
     conn.execute("DELETE FROM events WHERE session_id = ?1", [id])?;
     conn.execute("DELETE FROM sessions WHERE id = ?1", [id]).map(drop)
@@ -625,6 +626,33 @@ pub fn events_insert(conn: &Connection, session_id: &str, events: &[Event]) -> S
         }
     }
     Ok(())
+}
+
+/// Store parts of pictures of a trace (see `crate::images`). A part that is
+/// there already is skipped, as an event is.
+pub fn image_parts_insert(conn: &Connection, session_id: &str, parts: &[crate::images::Part]) -> Sql<()> {
+    let mut insert = conn.prepare_cached("INSERT OR IGNORE INTO images (session_id, id, offset, size, data) VALUES (?1, ?2, ?3, ?4, ?5)")?;
+    for part in parts {
+        insert.execute(params![session_id, part.id, part.offset, part.size, part.data])?;
+    }
+    Ok(())
+}
+
+/// A picture of a trace, when all of it is there: its parts follow one
+/// another from the start to the size they say.
+pub fn image(conn: &Connection, session_id: &str, id: &str) -> Sql<Option<Vec<u8>>> {
+    let mut parts = conn.prepare_cached("SELECT offset, size, data FROM images WHERE session_id = ?1 AND id = ?2 ORDER BY offset")?;
+    let mut rows = parts.query(params![session_id, id])?;
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut whole = None;
+    while let Some(row) = rows.next()? {
+        let (offset, size): (u64, u64) = (row.get(0)?, row.get(1)?);
+        if offset != bytes.len() as u64 || *whole.get_or_insert(size) != size {
+            return Ok(None);
+        }
+        bytes.extend_from_slice(row.get_ref(2)?.as_blob().unwrap_or_default());
+    }
+    Ok(whole.filter(|size| *size == bytes.len() as u64).map(|_| bytes))
 }
 
 fn event_from_row(row: &rusqlite::Row<'_>) -> Sql<Event> {

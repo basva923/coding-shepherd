@@ -12,8 +12,8 @@ use crate::backend::{BackendEvent, BackendSession};
 use crate::{Shared, external, git, worktree};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use shepherd_protocol::{CommandInfo, Delivery, DiffMode, DiffResult, Event, PermissionMode, SessionSpec, SessionState, ToServer, kind, now_ms};
-use std::collections::VecDeque;
+use shepherd_protocol::{CommandInfo, Delivery, DiffMode, DiffResult, Event, PermissionMode, SessionSpec, SessionState, ToServer, enc, image, kind, now_ms};
+use std::collections::{HashSet, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -24,13 +24,19 @@ use tokio::time::Instant;
 /// Streamed text is batched for this long before it is forwarded.
 const DELTA_WINDOW: Duration = Duration::from_millis(40);
 const RESEND_BATCH: usize = 200;
-/// Events are resent in messages of about this size at most, and a single
+/// Events are sent in messages of about this size at most, and a single
 /// event is cut down to [`MAX_EVENT`]: the server refuses messages beyond a
 /// few megabytes, and a trace is no place for megabytes of one tool call.
+/// (A part of a picture stays under it: see [`image::PART`].)
 const RESEND_BYTES: usize = 2 * 1024 * 1024;
 const MAX_EVENT: usize = 1024 * 1024;
 /// What is kept of each long text in an event that was too large.
 const KEPT_TEXT: usize = 16 * 1024;
+/// Pictures a session holds for a server that cannot be reached, in base64
+/// characters. Beyond it, the pictures of further events are left out until
+/// the server is back: an agent may work for hours while its worker is cut
+/// off, and everything it does waits in memory.
+const MAX_WAITING_PICTURES: usize = 48 * 1024 * 1024;
 
 /// Shorten every long text in `value` (head and tail are kept).
 fn shrink(value: &mut Value) {
@@ -51,6 +57,40 @@ fn shrink(value: &mut Value) {
         _ => {}
     }
 }
+
+/// The pictures an event came with (`images: [{data}]`, which is how a
+/// backend reports them) are taken out of it: the event only names them, and
+/// their bytes are returned as the parts they travel in (see [`image`]) —
+/// unless the session sent that picture before (`known`). Whatever the
+/// agent, and whether its work is followed live or read from its transcript,
+/// pictures pass here. What is too large, or is not a picture a browser
+/// draws without running anything, is left out: what an agent calls a
+/// picture does not count.
+fn take_pictures(data: &mut Value, known: &mut HashSet<String>) -> Vec<Value> {
+    let Some(found) = data.get_mut("images").map(Value::take) else { return Vec::new() };
+    let (mut parts, mut named) = (Vec::new(), Vec::new());
+    for entry in found.as_array().into_iter().flatten().take(image::MAX_PER_EVENT) {
+        let encoded = entry.get("data").and_then(Value::as_str).filter(|text| text.len() <= image::MAX_BYTES / 3 * 4 + 4);
+        let Some(bytes) = encoded.and_then(enc::unb64).filter(|bytes| bytes.len() <= image::MAX_BYTES) else { continue };
+        let Some(mime) = image::mime(&bytes) else { continue };
+        let id = image::id(&bytes);
+        if known.insert(id.clone()) {
+            for (n, part) in bytes.chunks(image::PART).enumerate() {
+                parts.push(json!({"id": id, "mime": mime, "size": bytes.len(), "offset": n * image::PART, "data": enc::b64(part)}));
+            }
+        }
+        named.push(json!({"id": id, "mime": mime, "size": bytes.len()}));
+    }
+    if let Some(fields) = data.as_object_mut() {
+        if named.is_empty() {
+            fields.remove("images");
+        } else {
+            fields.insert("images".into(), named.into());
+        }
+    }
+    parts
+}
+
 /// Side questions one session answers at a time.
 const MAX_ASIDES: usize = 3;
 /// What the agent writes to its transcript this soon after its turn here
@@ -200,14 +240,26 @@ struct Spool {
     path: PathBuf,
     file: Option<std::fs::File>,
     unacked: VecDeque<Event>,
+    /// How much of it is pictures (see [`MAX_WAITING_PICTURES`]).
+    pictures: usize,
+}
+
+/// What an event weighs as a picture: the bytes of a part of one.
+fn picture_weight(event: &Event) -> usize {
+    if event.kind != kind::IMAGE {
+        return 0;
+    }
+    event.data.get("data").and_then(Value::as_str).map_or(0, str::len)
 }
 
 impl Spool {
     fn open(dir: &Path) -> Spool {
         let path = dir.join("spool.jsonl");
-        let unacked = std::fs::read_to_string(&path).map(|text| text.lines().filter_map(|line| serde_json::from_str(line).ok()).collect()).unwrap_or_default();
+        let unacked: VecDeque<Event> =
+            std::fs::read_to_string(&path).map(|text| text.lines().filter_map(|line| serde_json::from_str(line).ok()).collect()).unwrap_or_default();
         let file = std::fs::OpenOptions::new().create(true).append(true).open(&path).ok();
-        Spool { path, file, unacked }
+        let pictures = unacked.iter().map(picture_weight).sum();
+        Spool { path, file, unacked, pictures }
     }
 
     fn last_seq(&self) -> u64 {
@@ -221,13 +273,15 @@ impl Spool {
             line.push(b'\n');
             let _ = file.write_all(&line);
         }
+        self.pictures += picture_weight(&event);
         self.unacked.push_back(event);
     }
 
     fn ack(&mut self, seq: u64) {
         let before = self.unacked.len();
         while self.unacked.front().is_some_and(|e| e.seq <= seq) {
-            self.unacked.pop_front();
+            let acknowledged = self.unacked.pop_front();
+            self.pictures -= acknowledged.as_ref().map_or(0, picture_weight);
         }
         // Once fully acknowledged the file can simply be emptied; that keeps
         // it from growing without ever rewriting it mid-stream.
@@ -306,6 +360,9 @@ pub struct Actor {
     /// While the worktree is made; commands that need it wait in `deferred`.
     setup: Option<Setup>,
     deferred: VecDeque<Cmd>,
+    /// The pictures of this session that were sent since the actor started:
+    /// one that is shown again is only named again.
+    pictures: HashSet<String>,
 }
 
 /// Start the actor for a session directory and return its mailbox.
@@ -335,6 +392,7 @@ pub fn spawn(shared: Arc<Shared>, id: String, dir: PathBuf, meta: Meta, known_se
         settle: None,
         setup: None,
         deferred: VecDeque::new(),
+        pictures: HashSet::new(),
     };
     tokio::spawn(async move {
         // A turn cannot survive a worker restart: say so instead of leaving
@@ -399,10 +457,29 @@ impl Actor {
         self.persist_at(kind, data, now_ms());
     }
 
-    fn persist_at(&mut self, kind: &str, data: Value, ts: i64) {
+    fn persist_at(&mut self, kind: &str, mut data: Value, ts: i64) {
         self.flush_delta();
+        let mut events = self.pictures(&mut data, ts);
         let event = self.stored(kind, data, ts);
-        self.shared.send(ToServer::Events { session_id: self.id.clone(), events: vec![event] });
+        if events.is_empty() {
+            self.shared.send(ToServer::Events { session_id: self.id.clone(), events: vec![event] });
+        } else {
+            events.push(event);
+            self.send_batched(&events);
+        }
+    }
+
+    /// The bytes of an event's pictures as events of their own, to go first.
+    fn pictures(&mut self, data: &mut Value, ts: i64) -> Vec<Event> {
+        // Events wait in memory until the server has them. While it cannot
+        // be reached, text may pile up; megabytes of pictures may not.
+        if self.spool.pictures > MAX_WAITING_PICTURES
+            && !self.shared.connected.load(std::sync::atomic::Ordering::SeqCst)
+            && let Some(fields) = data.as_object_mut()
+        {
+            fields.remove("images");
+        }
+        take_pictures(data, &mut self.pictures).into_iter().map(|part| self.stored(kind::IMAGE, part, ts)).collect()
     }
 
     /// Number an event and spool it.
@@ -438,13 +515,12 @@ impl Actor {
             }
         }
         self.flush_delta();
-        let events: Vec<Event> = imported
-            .into_iter()
-            .map(|item| {
-                self.imported_ts = self.imported_ts.max(item.ts);
-                self.stored(item.kind, item.data, item.ts)
-            })
-            .collect();
+        let mut events = Vec::with_capacity(imported.len());
+        for mut item in imported {
+            self.imported_ts = self.imported_ts.max(item.ts);
+            events.append(&mut self.pictures(&mut item.data, item.ts));
+            events.push(self.stored(item.kind, item.data, item.ts));
+        }
         self.send_batched(&events);
         self.save_meta();
     }
@@ -1213,5 +1289,61 @@ mod tests {
         assert_eq!(data["list"][0], "short");
         assert!(data["list"][1].as_str().unwrap().len() < 40_000);
         assert!(data.to_string().len() < MAX_EVENT);
+    }
+
+    #[test]
+    fn pictures_leave_an_event_as_parts_and_are_sent_once() {
+        let mut picture = b"\x89PNG\r\n\x1a\n".to_vec();
+        picture.extend((0..image::PART + 1000).map(|n| (n % 251) as u8));
+        let event = || {
+            json!({"id": "c1", "ok": true, "output": "[image]", "images": [
+                {"mime": "text/html", "data": enc::b64_std(&picture)},
+                {"mime": "image/png", "data": enc::b64_std(b"<svg onload=alert(1)>")},
+                {"mime": "image/png", "data": "not base64!"},
+                {"mime": "image/png"},
+            ]})
+        };
+        let (mut data, mut known) = (event(), HashSet::new());
+        let parts = take_pictures(&mut data, &mut known);
+        // Only what is a picture by its bytes is kept, under the type the bytes say.
+        let id = image::id(&picture);
+        assert_eq!(data, json!({"id": "c1", "ok": true, "output": "[image]", "images": [{"id": id, "mime": "image/png", "size": picture.len()}]}));
+        assert_eq!(parts.len(), 2);
+        let mut bytes = Vec::new();
+        for part in &parts {
+            assert_eq!((part["id"].as_str(), part["offset"].as_u64()), (Some(id.as_str()), Some(bytes.len() as u64)));
+            assert!(part.to_string().len() < MAX_EVENT, "a part is never cut short");
+            bytes.extend(enc::unb64(part["data"].as_str().unwrap()).unwrap());
+        }
+        assert_eq!(bytes, picture);
+        // Shown again, it is named again and not sent again.
+        let mut again = event();
+        assert!(take_pictures(&mut again, &mut known).is_empty());
+        assert_eq!(again, data);
+        // Nothing that is a picture: the event says nothing of pictures.
+        let mut none = json!({"id": "c2", "images": [{"data": enc::b64_std(b"plain text")}]});
+        assert!(take_pictures(&mut none, &mut known).is_empty());
+        assert_eq!(none, json!({"id": "c2"}));
+        let mut huge = json!({"images": [{"data": "A".repeat(image::MAX_BYTES * 2)}]});
+        assert!(take_pictures(&mut huge, &mut known).is_empty() && huge.get("images").is_none());
+    }
+
+    #[test]
+    fn the_spool_knows_how_much_of_it_is_pictures() {
+        let dir = std::env::temp_dir().join(format!("shepherd-spool-{}", enc::random_b32(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let event = |seq: u64, kind: &str, data: Value| Event { seq, ts: 1, kind: kind.into(), data };
+        let mut spool = Spool::open(&dir);
+        spool.push(event(1, kind::IMAGE, json!({"id": "a", "data": "A".repeat(1000)})));
+        spool.push(event(2, kind::TOOL_END, json!({"id": "c1", "output": "B".repeat(5000), "data": "not a picture"})));
+        spool.push(event(3, kind::IMAGE, json!({"id": "b", "data": "C".repeat(300)})));
+        assert_eq!(spool.pictures, 1300);
+        // After a restart it is what the file says.
+        assert_eq!(Spool::open(&dir).pictures, 1300);
+        spool.ack(2);
+        assert_eq!(spool.pictures, 300);
+        spool.ack(3);
+        assert_eq!((spool.pictures, spool.unacked.len()), (0, 0));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

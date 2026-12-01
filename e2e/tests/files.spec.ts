@@ -177,6 +177,7 @@ test.describe('files', () => {
     const image = page.locator('.viewer-image img');
     await expect(image).toBeVisible();
     await expect.poll(() => image.evaluate((img: HTMLImageElement) => img.naturalWidth)).toBe(2);
+    await expect(page.locator('.viewer-image .picture-info')).toHaveText('2 × 2 · PNG · 77 B');
     await expect(page.getByRole('button', { name: 'Save' })).toHaveCount(0);
   });
 

@@ -181,6 +181,25 @@ export async function copyText(text: string): Promise<boolean> {
   }
 }
 
+/** The files that are shown as pictures, by what their name ends in. */
+const PICTURE_TYPES: Record<string, string> = {
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  gif: 'image/gif',
+  webp: 'image/webp',
+  avif: 'image/avif',
+  bmp: 'image/bmp',
+  ico: 'image/x-icon',
+  svg: 'image/svg+xml',
+};
+
+/** The type a file is drawn as when it is a picture, going by its name. */
+export function pictureType(path: string): string | undefined {
+  const name = path.slice(path.lastIndexOf('/') + 1);
+  return name.includes('.') ? PICTURE_TYPES[name.slice(name.lastIndexOf('.') + 1).toLowerCase()] : undefined;
+}
+
 export function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0)} kB`;

@@ -959,18 +959,24 @@ impl Mapper {
                         }
                     }
                     Value::Array(blocks) => {
+                        let own = message.get("parent_tool_use_id").is_none_or(Value::is_null);
                         for block in blocks.iter().filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_result")) {
-                            let output = result_text(block.get("content").unwrap_or(&Value::Null));
+                            let content = block.get("content").unwrap_or(&Value::Null);
+                            let output = result_text(content);
                             let failed = block.get("is_error").and_then(Value::as_bool).unwrap_or(false);
-                            out.push(BackendEvent::Persist {
-                                kind: kind::TOOL_END,
-                                data: json!({
-                                    "id": text(block, "tool_use_id"),
-                                    "ok": !failed,
-                                    "output": truncate(&output, MAX_TOOL_OUTPUT),
-                                    "error": if failed { Some(truncate(&output, 4096)) } else { None },
-                                }),
+                            let mut data = json!({
+                                "id": text(block, "tool_use_id"),
+                                "ok": !failed,
+                                "output": truncate(&output, MAX_TOOL_OUTPUT),
+                                "error": if failed { Some(truncate(&output, 4096)) } else { None },
                             });
+                            // What the agent was shown: a picture it read, a screenshot a tool
+                            // took. What a sub-agent was shown stays with it, as what it says does.
+                            let images = if own { pictures(content) } else { Vec::new() };
+                            if !images.is_empty() {
+                                data["images"] = images.into();
+                            }
+                            out.push(BackendEvent::Persist { kind: kind::TOOL_END, data });
                         }
                     }
                     _ => {}
@@ -1087,6 +1093,17 @@ fn result_text(content: &Value) -> String {
             .join("\n"),
         _ => String::new(),
     }
+}
+
+/// The pictures among the blocks of a message or of a tool's result, as the
+/// session actor takes them (`{mime, data}`, see `session::take_pictures`).
+fn pictures(content: &Value) -> Vec<Value> {
+    let blocks = content.as_array().into_iter().flatten();
+    blocks
+        .filter(|block| block.get("type").and_then(Value::as_str) == Some("image"))
+        .filter_map(|block| block.get("source").filter(|source| source.get("type").and_then(Value::as_str) == Some("base64")))
+        .map(|source| json!({"mime": source.get("media_type"), "data": source.get("data")}))
+        .collect()
 }
 
 /// What a local slash command printed, from the tags the CLI wraps it in.
@@ -1402,7 +1419,15 @@ impl Importer {
                 if content.is_array() {
                     mapped(out, &mut self.mapper);
                 }
-                let said = spoken(&text_of(content), ts);
+                let mut said = spoken(&text_of(content), ts);
+                // Pictures pasted into the terminal are part of what was said.
+                let pasted = pictures(content);
+                if !pasted.is_empty() {
+                    let message = said.get_or_insert_with(|| typed(String::new(), false, ts));
+                    if message.kind == kind::USER {
+                        message.data["images"] = pasted.into();
+                    }
+                }
                 // A tool's result may come between the blocks of the model
                 // message that asked for it; something said ends the message.
                 if said.is_some() {
@@ -1587,6 +1612,40 @@ mod tests {
         // A sub-agent's own messages stay with it.
         let inner = json!({"type": "assistant", "parent_tool_use_id": "toolu_9", "message": {"id": "m4", "content": [{"type": "text", "text": "x"}]}});
         assert!(mapper.map(&inner).is_empty());
+    }
+
+    #[test]
+    fn a_picture_the_agent_read_comes_with_the_result() {
+        let mut mapper = Mapper::default();
+        let read = json!({"type": "user", "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "toolu_3", "content": [
+                {"type": "text", "text": "The screenshot:"},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}},
+                {"type": "image", "source": {"type": "url", "url": "https://example.com/x.png"}}]}]}});
+        let end = &persisted(&mapper.map(&read))[0].1;
+        assert_eq!(end["output"], "The screenshot:\n[image]\n[image]");
+        assert_eq!(end["images"], json!([{"mime": "image/png", "data": "iVBORw0KGgo="}]));
+        // What a sub-agent looked at is not shown: its steps are not in the trace.
+        let mut inner = read.clone();
+        inner["parent_tool_use_id"] = json!("toolu_9");
+        assert!(persisted(&mapper.map(&inner))[0].1.get("images").is_none());
+        // A result without one says nothing of pictures.
+        let plain = json!({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_4", "content": "ok"}]}});
+        assert!(persisted(&mapper.map(&plain))[0].1.get("images").is_none());
+
+        // In a transcript, a picture pasted into the terminal is part of what was typed.
+        let mut importer = Importer::default();
+        let mut out = Vec::new();
+        let source = json!({"type": "base64", "media_type": "image/jpeg", "data": "/9j/4AAQ"});
+        for content in [json!([{"type": "text", "text": "what is this?"}, {"type": "image", "source": source}]), json!([{"type": "image", "source": source}])] {
+            importer.entry(&json!({"type": "user", "timestamp": "2026-11-27T10:00:01Z", "message": {"role": "user", "content": content}}), &mut out);
+        }
+        assert_eq!(out.len(), 2);
+        assert_eq!(
+            (out[0].kind, out[0].data["text"].clone(), out[0].data["images"][0]["data"].clone()),
+            (kind::USER, json!("what is this?"), json!("/9j/4AAQ"))
+        );
+        assert_eq!((out[1].kind, out[1].data["text"].clone(), out[1].data["images"][0]["mime"].clone()), (kind::USER, json!(""), json!("image/jpeg")));
     }
 
     #[test]

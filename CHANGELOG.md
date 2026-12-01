@@ -6,8 +6,22 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-01
+
 ### Added
 
+- **Pictures in the conversation.** When an agent reads an image file, or a
+  tool answers with a screenshot, the picture is shown in the conversation,
+  under the step that got it. Click it for the full size, its dimensions
+  and a download. With GitHub Copilot and Claude Code, and for
+  conversations held in a terminal (there also the pictures pasted into a
+  message).
+- A picture an agent names in its answer — `![the page](shots/page.png)` —
+  is shown when it is a file of the session.
+- **Pictures in Changes.** A picture that changed is shown as it was and as
+  it is, next to each other; one that is new or deleted is shown alone.
+- **Pictures in Files.** A picture says how large it is and opens at its
+  own size, and the preview of a Markdown file shows the pictures it names.
 - **Wrap long lines.** A button in Changes and in Files wraps the lines that
   do not fit, instead of scrolling sideways; also side by side. The choice
   holds for both and is remembered.

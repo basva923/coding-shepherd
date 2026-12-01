@@ -2,11 +2,14 @@
 // No HTML is ever parsed or injected, so model output cannot inject markup.
 // Supported: fenced code, headings, lists (nested by indentation), block
 // quotes, tables, horizontal rules, paragraphs; inline code, bold, italic,
-// strikethrough and links (http, https and mailto only).
+// strikethrough and links (http, https and mailto only). A picture is shown
+// when it is a file of the session the text belongs to; one from elsewhere
+// is a link, so that reading a text never fetches anything from anywhere.
 
 import { createContext, memo, useContext, useMemo, useState, type ReactNode } from 'react';
+import { Picture } from './components/Picture';
 import { highlight, languageOf, type Token } from './highlight';
-import { copyText, filePath } from './lib';
+import { copyText, filePath, pictureType } from './lib';
 
 /**
  * The session whose files a text talks about. Inside it, a code span such
@@ -14,10 +17,54 @@ import { copyText, filePath } from './lib';
  */
 export const FileLinks = createContext<string | null>(null);
 
+/**
+ * The folder of that session the text itself is in, which is where its
+ * pictures are looked for: empty for what an agent says (the session's own
+ * folder), `docs` for the preview of `docs/guide.md`.
+ */
+export const FileFolder = createContext('');
+
+/** The file of the session a picture in a text names, or null when it is not one (an address, a way out of the folder). */
+export function embeddedPath(folder: string, src: string): string | null {
+  if (/^[a-z][a-z0-9+.-]*:/i.test(src) || src.startsWith('//')) return null;
+  let path = src.replace(/[?#].*$/, '');
+  try {
+    path = decodeURIComponent(path);
+  } catch {
+    /* a percent sign that is just a percent sign */
+  }
+  // A leading slash is the top of the session's folder, as it is the top of a repository.
+  const parts = path.startsWith('/') ? [] : folder.split('/').filter(Boolean);
+  for (const part of path.split('/')) {
+    if (part === '..') {
+      if (!parts.length) return null;
+      parts.pop();
+    } else if (part && part !== '.') parts.push(part);
+  }
+  return parts.length ? parts.join('/') : null;
+}
+
+/** `![alt](src)`: the picture when it is one of the session's files, else what was written. */
+function Embedded({ alt, src, whole }: { alt: string; src: string; whole: string }) {
+  const session = useContext(FileLinks);
+  const folder = useContext(FileFolder);
+  const url = safeHref(src);
+  if (url)
+    return (
+      <a href={url} target="_blank" rel="noreferrer noopener">
+        {alt || url}
+      </a>
+    );
+  const path = session ? embeddedPath(folder, src) : null;
+  const type = path ? pictureType(path) : undefined;
+  if (!session || !path || !type) return <>{whole}</>;
+  return <Picture src={`/api/sessions/${session}/files/raw?path=${encodeURIComponent(path)}`} type={type} alt={alt || path} className="picture-thumb" />;
+}
+
 /** `path/to/file.ext:12` or `file.ext:12-18`: a file with an extension, and a line. */
 const FILE_REF = /^((?:[\w@.+-]+\/)*[\w@.+-]+\.[A-Za-z0-9]{1,8}):(\d+)(?:-\d+)?$/;
 
-const INLINE = /(`+)([^`]|[^`][\s\S]*?[^`])\1(?!`)|\*\*([^*\n]+?)\*\*|__([^_\n]+?)__|~~([^~\n]+?)~~|\*([^*\s][^*\n]*?)\*|\b_([^_\s][^_\n]*?)_\b|\[([^\]\n]+)\]\(([^)\s]+)\)|(https?:\/\/[^\s<>()]+[^\s<>().,;:!?'"])/g;
+const INLINE = /(`+)([^`]|[^`][\s\S]*?[^`])\1(?!`)|\*\*([^*\n]+?)\*\*|__([^_\n]+?)__|~~([^~\n]+?)~~|\*([^*\s][^*\n]*?)\*|\b_([^_\s][^_\n]*?)_\b|\[([^\]\n]+)\]\(([^)\s]+)\)|(https?:\/\/[^\s<>()]+[^\s<>().,;:!?'"])|!\[([^\]\n]*)\]\(([^)\s]+)(?:\s+"[^"\n]*")?\)/g;
 
 const safeHref = (href: string) => (/^(https?:|mailto:)/i.test(href) ? href : undefined);
 
@@ -29,7 +76,7 @@ function inline(text: string, keyPrefix = '', session: string | null = null): Re
     const start = match.index ?? 0;
     if (start > last) out.push(text.slice(last, start));
     const key = `${keyPrefix}${index++}`;
-    const [whole, , code, bold1, bold2, strike, em1, em2, label, href, bare] = match;
+    const [whole, , code, bold1, bold2, strike, em1, em2, label, href, bare, alt, src] = match;
     const ref = code !== undefined && session ? FILE_REF.exec(code) : null;
     if (ref)
       out.push(
@@ -52,6 +99,8 @@ function inline(text: string, keyPrefix = '', session: string | null = null): Re
           whole
         ),
       );
+    } else if (src) {
+      out.push(<Embedded key={key} alt={alt ?? ''} src={src} whole={whole} />);
     } else if (bare) {
       out.push(
         <a key={key} href={bare} target="_blank" rel="noreferrer noopener">

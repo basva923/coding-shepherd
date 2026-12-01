@@ -10,12 +10,13 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { api, errorMessage } from '../api';
 import { blockAt, blockInView, carryOver, folderPaths, folderTree, foldedAtFirst, inTreeOrder, layOut, place, PatchLoader, rowAt, rowHeight, rowTop, type Block, type Layout, type Line, type Side } from '../diff';
-import { filePath, setPrefs, usePrefs } from '../lib';
+import { filePath, pictureType, setPrefs, usePrefs } from '../lib';
 import { removeComment, saveComment, useReview, type ReviewComment } from '../review';
 import type { DiffFile, DiffMode, DiffResult, Session } from '../types';
 import { Banner, Button, Empty, Icon, IconButton, Segmented } from '../ui';
 import { breaks } from '../wrap';
 import { DiffIndex } from './DiffIndex';
+import { Picture } from './Picture';
 import { CommentBox, CommentNote, ReviewButton } from './Review';
 
 const MODES: { id: DiffMode; label: string; hint: string }[] = [
@@ -173,6 +174,8 @@ function Notes({ sessionId, path, line, top, comments, editing, draft, onDraft, 
 interface FileBlockProps {
   block: Block;
   sessionId: string;
+  /** The commit the diff compares with; empty when there is none. */
+  base: string;
   /** The part of the column that is drawn. */
   from: number;
   to: number;
@@ -191,7 +194,7 @@ interface FileBlockProps {
 }
 
 /** The lines of a file that are on screen: all of them in one column, or those of one side. */
-function Lines({ block, sessionId, side, first, last, columns, comments, editing, drafts, onEdit, onHeight, onRetry }: Omit<FileBlockProps, 'from' | 'to' | 'split' | 'onFold'> & { side?: Side; first: number; last: number }) {
+function Lines({ block, sessionId, side, first, last, columns, comments, editing, drafts, onEdit, onHeight, onRetry }: Omit<FileBlockProps, 'from' | 'to' | 'split' | 'onFold' | 'base'> & { side?: Side; first: number; last: number }) {
   const { file, notes } = block;
   const { error } = block.state;
   const patch = block.state.patch!;
@@ -268,14 +271,48 @@ function Sides({ height, old, now }: { height: number; old: ReactNode; now: Reac
   );
 }
 
-function FileBlock({ from, to, split, onFold, ...shared }: FileBlockProps) {
+/**
+ * A picture that changed: as it was in the commit compared with, and as it
+ * is in the working copy. Both are fetched as the files they are, when they
+ * come on screen.
+ */
+function PictureChange({ sessionId, base, file, height }: { sessionId: string; base: string; file: DiffFile; height: number }) {
+  const side = (old: boolean) => {
+    const path = old ? (file.old_path ?? file.path) : file.path;
+    const type = pictureType(path) ?? pictureType(file.path)!;
+    // The old side never changes; the new one is another picture whenever the file is.
+    const which = old ? `side=old&base=${base}` : `side=new&v=${encodeURIComponent(file.version)}`;
+    return <Picture src={`/api/sessions/${sessionId}/diff/blob?${which}&path=${encodeURIComponent(path)}`} type={type} alt={old ? `${path} before` : path} className="picture-fit" info />;
+  };
+  // Without a commit to compare with, everything is new.
+  const added = file.status === 'A' || !base;
+  const removed = file.status === 'D';
+  return (
+    <div className="diff-pictures" style={{ height }}>
+      {!added && (
+        <figure className="diff-picture diff-picture-old">
+          <figcaption>{removed ? 'Deleted' : 'Before'}</figcaption>
+          {side(true)}
+        </figure>
+      )}
+      {!removed && (
+        <figure className="diff-picture diff-picture-new">
+          <figcaption>{added ? 'Added' : 'After'}</figcaption>
+          {side(false)}
+        </figure>
+      )}
+    </div>
+  );
+}
+
+function FileBlock({ from, to, split, onFold, base, ...shared }: FileBlockProps) {
   const { block, sessionId, comments, onRetry } = shared;
   const { file, state, open } = block;
   const rows = state.patch?.rows(split) ?? 0;
   const bodyTop = block.top + (block.height - block.body);
   const first = rowAt(block, from - bodyTop);
   const last = Math.min(rows, rowAt(block, to - bodyTop) + 1);
-  const failed = !!state.error && (state.stale || !rows);
+  const failed = !block.picture && !!state.error && (state.stale || !rows);
   const message = block.full ? (
     'So many lines are open that there is no room for these. Fold files above to see them.'
   ) : failed ? (
@@ -285,7 +322,7 @@ function FileBlock({ from, to, split, onFold, ...shared }: FileBlockProps) {
         Try again
       </Button>
     </>
-  ) : rows ? null : state.stale ? (
+  ) : rows || block.picture ? null : state.stale ? (
     'Loading…'
   ) : (
     'There is nothing to show for this file.'
@@ -318,6 +355,8 @@ function FileBlock({ from, to, split, onFold, ...shared }: FileBlockProps) {
         <div className="diff-lines" style={{ height: block.body }}>
           <div className="diff-note">{message}</div>
         </div>
+      ) : block.picture ? (
+        <PictureChange sessionId={sessionId} base={base} file={file} height={block.body} />
       ) : split ? (
         <Sides height={block.body} old={<Lines {...shared} side="old" first={first} last={last} />} now={<Lines {...shared} side="new" first={first} last={last} />} />
       ) : (
@@ -333,6 +372,8 @@ const NOBODY: ReviewComment[] = [];
 
 interface BodyProps {
   session: Session;
+  /** The commit the diff compares with. */
+  base: string;
   files: DiffFile[];
   loader: PatchLoader;
   /** Counts up whenever the loader has something new. */
@@ -346,7 +387,7 @@ interface BodyProps {
   onRoom: (enough: boolean) => void;
 }
 
-function DiffBody({ session, files, loader, loaded, tree, collapsed, onToggle, sideBySide, wrap, onRoom }: BodyProps) {
+function DiffBody({ session, base, files, loader, loaded, tree, collapsed, onToggle, sideBySide, wrap, onRoom }: BodyProps) {
   const content = useRef<HTMLDivElement>(null);
   const probe = useRef<HTMLDivElement>(null);
   const comments = useReview(session.id);
@@ -508,7 +549,8 @@ function DiffBody({ session, files, loader, loaded, tree, collapsed, onToggle, s
     const end = all ? layout.height : view.top + view.height + AHEAD;
     for (let i = blockAt(layout, start); i < layout.blocks.length && layout.blocks[i]!.top < end; i++) {
       const block = layout.blocks[i]!;
-      if (!block.open || block.full) continue;
+      // A picture has no patch to fetch.
+      if (!block.open || block.full || block.picture) continue;
       const rows = Math.min(block.rows, rowAt(block, end - block.top) + 1);
       (block.top + block.height < view.top ? above : wanted).push({ path: block.file.path, more: rows > (block.state.patch?.rows(split) ?? 0) });
     }
@@ -528,6 +570,7 @@ function DiffBody({ session, files, loader, loaded, tree, collapsed, onToggle, s
               key={block.file.path}
               block={block}
               sessionId={session.id}
+              base={base}
               from={from}
               to={to}
               split={split}
@@ -662,7 +705,7 @@ export function DiffView({ session }: { session: Session }) {
         </Empty>
       )}
       {shown && shown.files.length > 0 && (
-        <DiffBody key={shown.of} session={session} files={shown.files} loader={shown.loader} loaded={loaded} tree={tree} collapsed={collapsed} onToggle={toggle} sideBySide={prefs.diffSplit} wrap={prefs.wrapLines} onRoom={setRoomy} />
+        <DiffBody key={shown.of} session={session} base={shown.diff.base_id ?? ''} files={shown.files} loader={shown.loader} loaded={loaded} tree={tree} collapsed={collapsed} onToggle={toggle} sideBySide={prefs.diffSplit} wrap={prefs.wrapLines} onRoom={setRoomy} />
       )}
     </div>
   );

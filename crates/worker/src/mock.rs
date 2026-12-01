@@ -9,7 +9,9 @@
 //! is the message exactly as it arrived, a mark in front included), `story`
 //! (a long reply of many sentences — with `slow`, written slowly — and
 //! whatever is said to it meanwhile is answered after it, as a real agent
-//! finishes the message it is writing before it reads on).
+//! finishes the message it is writing before it reads on), `picture` (looks
+//! at a picture, as an agent that reads an image file does; with `large` it
+//! is megabytes, and with `twice` it looks at the same one again).
 //!
 //! As an orchestrator it follows simple instructions by calling the real
 //! orchestration tools, so the whole chain can be tested end to end:
@@ -425,6 +427,19 @@ impl Shared {
             let ok = std::fs::write(&path, format!("written by the mock agent for: {prompt}\n")).is_ok();
             self.tool("write", &format!("create {name}"), if ok { "file created" } else { "could not write" }, ok).await;
         }
+        if has("picture") {
+            let (width, height) = if has("large") { (1200, 800) } else { (240, 160) };
+            let picture = shepherd_protocol::enc::b64_std(&png(width, height));
+            for _ in 0..if has("twice") { 2 } else { 1 } {
+                let id = self.next_id("call");
+                self.persist(kind::TOOL_START, json!({"id": id, "name": "view", "title": "View a picture", "args": {"path": "screenshot.png"}}));
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                self.persist(
+                    kind::TOOL_END,
+                    json!({"id": id, "ok": true, "output": "Viewed image file successfully.", "images": [{"mime": "image/png", "data": picture}]}),
+                );
+            }
+        }
         if has("story") {
             self.say(STORY, Duration::from_millis(if has("slow") { 120 } else { 15 })).await;
             let steering: Vec<String> = std::mem::take(&mut *self.steering.lock().unwrap());
@@ -455,9 +470,65 @@ impl Shared {
     }
 }
 
+/// A picture to look at: a PNG of `width` by `height` pixels, a gradient
+/// with a frame. It is not compressed (deflate's stored blocks), so a
+/// larger one is megabytes — enough to travel in several parts.
+fn png(width: u32, height: u32) -> Vec<u8> {
+    let mut pixels = Vec::with_capacity((height * (1 + width * 3)) as usize);
+    for y in 0..height {
+        pixels.push(0); // no filter
+        for x in 0..width {
+            let edge = x < 4 || y < 4 || x >= width - 4 || y >= height - 4;
+            let colour = if edge { [26, 86, 219] } else { [(x * 255 / width) as u8, (y * 255 / height) as u8, 160] };
+            pixels.extend_from_slice(&colour);
+        }
+    }
+    let mut data = vec![0x78, 0x01];
+    let mut blocks = pixels.chunks(0xffff).peekable();
+    while let Some(block) = blocks.next() {
+        data.push(u8::from(blocks.peek().is_none()));
+        data.extend_from_slice(&(block.len() as u16).to_le_bytes());
+        data.extend_from_slice(&(!(block.len() as u16)).to_le_bytes());
+        data.extend_from_slice(block);
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for byte in &pixels {
+        a = (a + u32::from(*byte)) % 65521;
+        b = (b + a) % 65521;
+    }
+    data.extend_from_slice(&(b << 16 | a).to_be_bytes());
+
+    let crc = |bytes: &[u8]| {
+        !bytes.iter().fold(!0u32, |crc, byte| (0..8).fold(crc ^ u32::from(*byte), |crc, _| if crc & 1 == 1 { crc >> 1 ^ 0xedb8_8320 } else { crc >> 1 }))
+    };
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut chunk = |name: &[u8; 4], body: &[u8]| {
+        out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        let named = [name.as_slice(), body].concat();
+        out.extend_from_slice(&named);
+        out.extend_from_slice(&crc(&named).to_be_bytes());
+    };
+    let mut header = [width.to_be_bytes(), height.to_be_bytes()].concat();
+    header.extend_from_slice(&[8, 2, 0, 0, 0]); // 8 bits a channel, RGB
+    chunk(b"IHDR", &header);
+    chunk(b"IDAT", &data);
+    chunk(b"IEND", &[]);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_picture_is_a_picture() {
+        let small = png(240, 160);
+        assert_eq!(shepherd_protocol::image::mime(&small), Some("image/png"));
+        assert_eq!(&small[16..24], [0, 0, 0, 240, 0, 0, 0, 160]);
+        // The checksum of the header chunk, as every PNG reader computes it.
+        assert_eq!(&small[29..33], [0xbd, 0xb9, 0x76, 0x32].as_slice(), "{:x?}", &small[29..33]);
+        assert!(png(1200, 800).len() > 4 * shepherd_protocol::image::PART);
+    }
 
     #[test]
     fn orchestrator_instructions() {

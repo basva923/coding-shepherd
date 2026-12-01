@@ -9,8 +9,9 @@ this file in the same commit.
 ```
  browser ──HTTPS──▶ shepherd (server)
    REST + event stream     ├─ web UI (embedded), REST API, live event stream
-                           ├─ SQLite: projects, sessions, events, full-text index,
-                           │          audit log, settings, skills, routines
+                           ├─ SQLite: projects, sessions, events and their pictures,
+                           │          full-text index, audit log, settings, skills,
+                           │          routines
                            ├─ hub: live state of workers, projects and sessions
                            ├─ routines: sessions started on a schedule
                            ├─ voice: speech-to-text / text-to-speech on CPU, and
@@ -83,6 +84,60 @@ sequence number. Everything else is derived:
   larger than a megabyte keeps only the ends of its long texts.
 - Streamed text (`*_delta`), context size and intent are *live* events:
   pushed to viewers, never stored.
+
+## Pictures
+
+An agent that reads an image file, or calls a tool that answers with a
+screenshot, is shown a picture, and the conversation shows it too. A picture
+is megabytes where the rest of a trace is text, and a session that tests a
+web page looks at a hundred of them. So a picture is *named* by the event
+that shows it and *kept* beside the trace (`protocol/image.rs`):
+
+- **The event names it.** A `tool_end` (or a `user` message with pasted
+  pictures) carries `images: [{id, mime, size}]`. The id is a hash of the
+  bytes, so a picture a session looks at twice is one picture.
+- **The bytes travel as events**, of kind `image`, in parts of half a
+  megabyte that come before the event that names them. Being events is the
+  point: the spool, the order, the acknowledgement and the replay after a
+  disconnect hold for them without a second mechanism, and a picture is on
+  the server whenever the event that shows it is. Parts keep a message on
+  the worker link small, so other sessions' events are not held up.
+- **One place on the worker** makes them (`session.rs`, `take_pictures`). A
+  backend only says "this result came with these pictures" as its agent
+  gave them — Claude Code as image blocks, Copilot as `binaryResultsForLlm`
+  or the blocks of an MCP result — live and when a transcript is imported
+  (Copilot's log holds the bytes once, as `session.binary_asset`, and
+  results name them; the importer puts them back). What the agent calls
+  the type does not count: the bytes must start as a PNG, JPEG, GIF or
+  WebP — formats a browser draws without running anything — and be at most
+  8 MB.
+- **The server takes the bytes out as events arrive** (`images.rs`), before
+  the events are folded, pushed to browsers, indexed or stored, and writes
+  them to a table of their own in the same transaction as the events. The
+  trace keeps that a part arrived (`{id, mime, size, offset, bytes}`), so it
+  has no gaps and stays text: a page of it costs the same with or without
+  pictures. A worker is not trusted here either — ids, types, sizes and
+  where a part says it belongs are checked, and what does not fit is
+  dropped.
+- **A page fetches a picture when it comes on screen**
+  (`components/Picture.tsx`), from `GET /api/sessions/{id}/images/{image}`.
+  Like every file, it is handed out as an opaque download under a `sandbox`
+  policy and drawn in the page from the bytes, as one of the four types. In
+  a conversation a picture has a fixed height, so nothing moves when it
+  arrives.
+- **A worker that is cut off does not fill up.** Events wait in memory
+  until the server has them. Text may pile up for hours; once the pictures
+  that wait pass 48 MB, further events come without theirs until the server
+  is back.
+- A picture is deleted with its session. Nothing else removes it: traces
+  are stored for good, and a picture is part of what happened.
+
+The same component draws the pictures of the file browser, of a Markdown
+text and of the diff. A picture in a text (`![…](path)`, in an agent's
+answer or in the preview of a Markdown file) is shown when it is a file of
+the session, fetched through the file API with its confinement; an address
+elsewhere becomes a link. Reading a conversation never makes the browser
+ask another server for anything.
 
 ## The worker
 
@@ -925,6 +980,14 @@ in the worker, not a message on the link, not the page.
 - **A comment being written** is drawn also when it is scrolled away from,
   and its text is kept outside the box: it is not lost to windowing, nor to
   switching between the two kinds of rows.
+- **A picture that changed has no lines**, so its file takes a fixed number
+  of rows — the layout stays a calculation — and shows the picture as it
+  was and as it is. `Request::DiffBlob` reads one side of a file in parts:
+  the old one from git's objects (`git cat-file`, by commit id and path, so
+  no filter of the repository runs), the new one from the working copy,
+  held to the repository the way the file browser is held to its folder. It
+  is a request of its own, not the file API, because a diff is of the whole
+  repository while a session may work in a folder of it.
 
 The list beside it (`DiffIndex.tsx`, windowed as well) is flat or a tree of
 folders, and the diff is in the order of the tree either way, so that reading
@@ -1177,3 +1240,25 @@ restores.
 - **Reviews as a server feature.** Stored review threads, statuses and
   resolutions would be a second source of truth next to the trace. A review
   is a message; the trace already keeps messages.
+- **Pictures inside the events that show them.** The shortest way: the
+  result of a tool call is an event, and the picture is in the result. Every
+  page of a trace would then carry megabytes of base64 to a browser that
+  may never scroll to it, the search index and the summaries would wade
+  through it, and the limit on an event's size would cut pictures in half.
+- **Showing the file the agent read instead of what it was shown.** No
+  storage at all: the trace has the path, the file browser can fetch it.
+  But the file changes or is deleted the next minute, a screenshot from a
+  tool is no file, most screenshots are written outside the session's
+  folder, and a worker that is offline shows nothing. The trace is what
+  happened; what the agent saw is part of it.
+- **Keeping pictures on the worker and fetching them when asked for.**
+  Nothing to store on the server and nothing sent that nobody looks at —
+  and a conversation whose pictures disappear when a laptop is closed or a
+  dev container is rebuilt. Workers come and go; the server is where a
+  trace lives.
+- **Serving pictures with their own type, for `<img src>`.** The browser
+  would fetch, cache and scroll them by itself. It would also make this
+  origin serve bytes from a repository or an agent as something other than
+  a download, on the strength of a check of their first bytes. Files have
+  one rule here — opaque, sandboxed, drawn by the page — and pictures
+  follow it.

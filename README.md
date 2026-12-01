@@ -39,6 +39,8 @@ UI.
   every weekday at nine, every hour — in your time zone.
 - **Full trace, live.** Every message, reasoning block, tool call, approval,
   model switch and usage record is stored in SQLite and streamed live.
+  The pictures an agent looks at — an image it reads, a screenshot a tool
+  takes — are in the conversation.
 - **Steer while it works.** Reply, queue a follow-up, inject a correction
   into the running turn, stop it, change the model, approve or deny tool
   requests, answer the agent's questions.
@@ -51,8 +53,9 @@ UI.
 - **Files.** Browse a session's folder, edit text with syntax colours, view
   pictures, upload and download.
 - **Changes and reviews.** Uncommitted diff, diff since the session started,
-  and branch versus base; optional per-session git worktrees. Comment on
-  lines of the diff or of a file and send the comments as one review.
+  and branch versus base, with pictures shown before and after; optional
+  per-session git worktrees. Comment on lines of the diff or of a file and
+  send the comments as one review.
 - **Voice.** Dictate messages, have replies read aloud, or hold a hands-free
   conversation with Shepherd that you can interrupt as you would a person.
   Speech runs on the server's own CPU.

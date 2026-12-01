@@ -11,6 +11,7 @@ import { attempt, type Trace as TraceData } from '../store';
 import type { Session, TraceEvent } from '../types';
 import { Button, Icon, IconButton, Spinner, type IconName } from '../ui';
 import { speak } from '../voice';
+import { namedPictures, Picture, tracePicture, type NamedPicture } from './Picture';
 
 /**
  * The keys of a card that waits for a decision: `onKey` sees what is pressed
@@ -42,7 +43,7 @@ interface ToolCall {
   intent?: string;
   args: any;
   ts: number;
-  end?: { ok: boolean; output: string; error?: string; exit_code?: number | null; ts: number };
+  end?: { ok: boolean; output: string; error?: string; exit_code?: number | null; ts: number; pictures: NamedPicture[] };
 }
 
 type Item =
@@ -59,7 +60,7 @@ type Item =
   | { type: 'raw'; key: string; event: TraceEvent };
 
 /** Kinds that only matter when inspecting the full trace. */
-const BOOKKEEPING = new Set(['usage', 'cost', 'state', 'title', 'model', 'raw', 'permission_done', 'question_done', 'aside_done']);
+const BOOKKEEPING = new Set(['usage', 'cost', 'state', 'title', 'model', 'raw', 'permission_done', 'question_done', 'aside_done', 'image']);
 
 function buildItems(trace: TraceData, full: boolean): Item[] {
   const items: Item[] = [];
@@ -86,7 +87,7 @@ function buildItems(trace: TraceData, full: boolean): Item[] {
       }
       case 'tool_end': {
         const call = calls.get(d.id);
-        if (call) call.end = { ok: d.ok, output: d.output ?? '', error: d.error ?? undefined, exit_code: d.exit_code, ts: event.ts };
+        if (call) call.end = { ok: d.ok, output: d.output ?? '', error: d.error ?? undefined, exit_code: d.exit_code, ts: event.ts, pictures: namedPictures(d.images) };
         break;
       }
       case 'user':
@@ -184,7 +185,19 @@ export function workingOn(session: Session, trace?: TraceData): string {
   return setup ? 'Setting up the worktree…' : 'Starting the agent…';
 }
 
-function ToolRow({ call, live, active }: { call: ToolCall; live?: string; active: boolean }) {
+/** The pictures an event names: what the agent was shown, or what came with a message. */
+function Pictures({ sessionId, pictures, what }: { sessionId: string; pictures: NamedPicture[]; what: string }) {
+  if (!pictures.length) return null;
+  return (
+    <div className="trace-pictures">
+      {pictures.map((picture, index) => (
+        <Picture key={`${picture.id}${index}`} src={tracePicture(sessionId, picture.id)} type={picture.mime} alt={pictures.length > 1 ? `${what} (${index + 1})` : what} className="picture-thumb" />
+      ))}
+    </div>
+  );
+}
+
+function ToolRow({ call, live, active, sessionId }: { call: ToolCall; live?: string; active: boolean; sessionId: string }) {
   const [open, setOpen] = useState(false);
   const { label, detail } = toolSummary(call);
   // A call without a result is only still running while its turn is: a
@@ -231,27 +244,32 @@ function ToolRow({ call, live, active }: { call: ToolCall; live?: string; active
         </div>
       )}
       {!open && running && live && <pre className="tool-live">{live.slice(-400)}</pre>}
+      {/* What the agent saw is what its reader wants to see: shown without opening the step. */}
+      {call.end && <Pictures sessionId={sessionId} pictures={call.end.pictures} what={detail ? detail.slice(detail.lastIndexOf('/') + 1) : `Picture from ${call.name}`} />}
     </div>
   );
 }
 
-function ToolGroup({ calls, streaming, active }: { calls: ToolCall[]; streaming: Record<string, string>; active: boolean }) {
+function ToolGroup({ calls, streaming, active, sessionId }: { calls: ToolCall[]; streaming: Record<string, string>; active: boolean; sessionId: string }) {
   // Long finished runs collapse to a summary; whatever is running stays visible.
   const COLLAPSE_AT = 6;
   const [expanded, setExpanded] = useState(false);
   const failures = calls.filter((c) => c.end && !c.end.ok).length;
   const collapsed = !expanded && calls.length > COLLAPSE_AT;
   const visible = collapsed ? calls.slice(-3) : calls;
+  // What is folded away may be what the reader is looking for.
+  const hidden = collapsed ? calls.slice(0, -3).reduce((sum, call) => sum + (call.end?.pictures.length ?? 0), 0) : 0;
   return (
     <div className="tools">
       {collapsed && (
         <button type="button" className="tools-more" onClick={() => setExpanded(true)}>
           <Icon name="chevron" size={14} />
           {calls.length - visible.length} earlier steps{failures > 0 ? ` · ${failures} failed` : ''}
+          {hidden > 0 ? ` · ${hidden} picture${hidden === 1 ? '' : 's'}` : ''}
         </button>
       )}
       {visible.map((call) => (
-        <ToolRow key={call.id || call.ts} call={call} live={streaming[call.id]} active={active} />
+        <ToolRow key={call.id || call.ts} call={call} live={streaming[call.id]} active={active} sessionId={sessionId} />
       ))}
     </div>
   );
@@ -328,6 +346,7 @@ function UserMessage({ event, sessionId }: { event: TraceEvent; sessionId: strin
     <div className={`msg msg-user ${source === 'orchestrator' ? 'msg-orchestrator' : ''} ${command ? 'msg-command' : ''} ${review ? 'msg-review' : ''}`}>
       <div className="bubble">
         {review ? <ReviewText text={text} sessionId={sessionId} /> : text}
+        <Pictures sessionId={sessionId} pictures={namedPictures(event.data.images)} what="Picture with this message" />
         <div className="msg-meta">
           {source === 'voice' && <Icon name="mic" size={12} />}
           {source === 'terminal' && <Icon name="terminal" size={12} />}
@@ -475,6 +494,10 @@ function RawRow({ event }: { event: TraceEvent }) {
         ? `${event.data.state}${event.data.reason ? ` — ${event.data.reason}` : ''}`
         : event.kind === 'model'
           ? event.data.model
+          : event.kind === 'image'
+            ? event.data.refused
+              ? 'refused'
+              : `${event.data.mime} · ${event.data.offset + event.data.bytes} of ${event.data.size} bytes`
           : event.kind === 'title'
             ? event.data.title
             : '';
@@ -514,7 +537,7 @@ export const TraceView = memo(function TraceView({ session, trace, full, canSpea
           case 'reasoning':
             return <Reasoning key={item.key} text={item.text} streaming={item.streaming} />;
           case 'tools':
-            return <ToolGroup key={item.key} calls={item.calls} streaming={trace.streaming.tool} active={isActive(session.state)} />;
+            return <ToolGroup key={item.key} calls={item.calls} streaming={trace.streaming.tool} active={isActive(session.state)} sessionId={session.id} />;
           case 'permission':
             return <Permission key={item.key} session={session} event={item.event} decision={item.decision} keys={keys} />;
           case 'question':

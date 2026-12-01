@@ -9,30 +9,19 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ApiError, api, errorMessage } from '../api';
 import { languageOf } from '../highlight';
-import { formatBytes, setPrefs, usePrefs, type FileTarget } from '../lib';
-import { Markdown } from '../markdown';
+import { formatBytes, pictureType, setPrefs, usePrefs, type FileTarget } from '../lib';
+import { FileFolder, FileLinks, Markdown } from '../markdown';
 import { removeComment, saveComment, useReview } from '../review';
 import { attempt, notify } from '../store';
 import type { FsEntry, FsListing, Session } from '../types';
 import { Banner, Button, Dialog, Empty, Field, Icon, IconButton, Spinner } from '../ui';
 import { Editor } from './Editor';
+import { Picture } from './Picture';
 import { CommentBox, ReviewButton } from './Review';
 
-const IMAGE_TYPES: Record<string, string> = {
-  png: 'image/png',
-  jpg: 'image/jpeg',
-  jpeg: 'image/jpeg',
-  gif: 'image/gif',
-  webp: 'image/webp',
-  avif: 'image/avif',
-  bmp: 'image/bmp',
-  ico: 'image/x-icon',
-  svg: 'image/svg+xml',
-};
 /** Pictures larger than this are offered for download instead of shown. */
 const MAX_IMAGE = 12 * 1024 * 1024;
 
-const extension = (path: string) => (path.includes('.') ? path.slice(path.lastIndexOf('.') + 1).toLowerCase() : '');
 const parentOf = (path: string) => (path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '');
 const join = (dir: string, name: string) => (dir ? `${dir}/${name}` : name);
 
@@ -40,7 +29,7 @@ const join = (dir: string, name: string) => (dir ? `${dir}/${name}` : name);
 type Doc =
   | { kind: 'loading'; path: string }
   | { kind: 'text'; path: string; text: string; saved: string; mtime: number }
-  | { kind: 'image'; path: string; url: string }
+  | { kind: 'image'; path: string; type: string; mtime: number }
   | { kind: 'closed'; path: string; reason: string };
 
 /** What the browser remembers per session while the app is open. */
@@ -114,8 +103,6 @@ export function Files({ session, online, target }: { session: Session; online: b
 
   const setDoc = useCallback(
     (next: Doc | null) => {
-      const previous = docRef.current;
-      if (previous?.kind === 'image' && (next?.kind !== 'image' || next.url !== previous.url)) URL.revokeObjectURL(previous.url);
       memory.doc = next;
       setDocState(next);
     },
@@ -146,15 +133,14 @@ export function Files({ session, online, target }: { session: Session; online: b
       setConflict(false);
       setPreview(false);
       setCommenting(null);
-      const type = IMAGE_TYPES[extension(path)];
+      const type = pictureType(path);
+      if (type) {
+        // The picture fetches itself; it is another one when the file changed.
+        if (entry && entry.size > MAX_IMAGE) return setDoc({ kind: 'closed', path, reason: `This picture is too large to show here (${formatBytes(entry.size)}).` });
+        return setDoc({ kind: 'image', path, type, mtime: entry?.mtime ?? Date.now() });
+      }
       setDoc({ kind: 'loading', path });
       try {
-        if (type) {
-          if (entry && entry.size > MAX_IMAGE) return setDoc({ kind: 'closed', path, reason: `This picture is too large to show here (${formatBytes(entry.size)}).` });
-          const blob = await api.blob(`${base}/raw?path=${encodeURIComponent(path)}`, type);
-          if (docRef.current?.path === path) setDoc({ kind: 'image', path, url: URL.createObjectURL(blob) });
-          return;
-        }
         const file = await api.get<{ text: string; mtime: number }>(`${base}/text?path=${encodeURIComponent(path)}`);
         if (docRef.current?.path === path) setDoc({ kind: 'text', path, text: file.text, saved: file.text, mtime: file.mtime });
       } catch (error) {
@@ -179,6 +165,7 @@ export function Files({ session, online, target }: { session: Session; online: b
     refresh();
     const current = docRef.current;
     if (current?.kind === 'text' && current.text === current.saved) void open(current.path);
+    if (current?.kind === 'image') void open(current.path);
   }, [session.id, idle, online, refresh, open]);
 
   // A link to a file (and line) — from a review, or from what the agent wrote.
@@ -291,7 +278,7 @@ export function Files({ session, online, target }: { session: Session; online: b
                 onClick={() => (entry.dir ? toggle(full) : select(full, entry))}
               >
                 <span className={`tree-caret ${isOpen ? 'open' : ''}`}>{entry.dir && <Icon name="chevron" size={14} />}</span>
-                <Icon name={entry.dir ? 'folder' : IMAGE_TYPES[extension(entry.name)] ? 'image' : 'file'} size={16} />
+                <Icon name={entry.dir ? 'folder' : pictureType(entry.name) ? 'image' : 'file'} size={16} />
                 <span className="tree-name">{entry.name}</span>
               </button>
               {entry.dir && isOpen && rows(full, depth + 1)}
@@ -431,13 +418,18 @@ export function Files({ session, online, target }: { session: Session; online: b
               )}
               {doc.kind === 'image' && (
                 <div className="viewer-image">
-                  <img src={doc.url} alt={doc.path} />
+                  <Picture key={doc.mtime} src={rawUrl} type={doc.type} alt={doc.path} className="picture-fit" info />
                 </div>
               )}
               {doc.kind === 'text' &&
                 (preview ? (
                   <div className="viewer-scroll">
-                    <Markdown text={doc.text} />
+                    {/* The pictures and files a document names are those next to it. */}
+                    <FileLinks.Provider value={session.id}>
+                      <FileFolder.Provider value={parentOf(doc.path)}>
+                        <Markdown text={doc.text} />
+                      </FileFolder.Provider>
+                    </FileLinks.Provider>
                   </div>
                 ) : (
                   <Editor

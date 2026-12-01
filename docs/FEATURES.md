@@ -62,6 +62,17 @@ here has an end-to-end test (named in brackets; `smoke` is
 - Live trace: messages, reasoning, tool calls with output, approvals,
   questions, errors, notes; long runs of tool calls fold; a full-trace mode
   shows every stored event [session].
+- **Pictures the agent looks at are in the conversation**: an image file it
+  reads, a screenshot a tool takes. Each is shown under the step that got
+  it, without opening the step, and opens at full size with its dimensions
+  and a download. With Copilot, Claude Code and conversations taken over
+  from a terminal — there also the pictures pasted into a message. Pictures
+  are fetched when they are scrolled to, a picture of megabytes arrives in
+  parts, and one looked at twice is kept once [pictures, claude, terminal,
+  smoke; Copilot's format: unit tests in `copilot.rs`].
+- A picture an agent names in its answer (`![the page](shots/page.png)`) is
+  shown when it is a file of the session; one from elsewhere is a link and
+  is never fetched [pictures].
 - Reply, queue a message for after the turn, steer the running turn, stop
   it [session, smoke].
 - Approve or deny tool requests; answer the agent's questions by button,
@@ -134,7 +145,10 @@ here has an end-to-end test (named in brackets; `smoke` is
   [files].
 - Save with Ctrl+S; a file that changed on disk since it was opened is not
   overwritten without asking [files, smoke].
-- Pictures (PNG, JPEG, GIF, WebP, AVIF, BMP, ICO, SVG) are shown [files].
+- Pictures (PNG, JPEG, GIF, WebP, AVIF, BMP, ICO, SVG) are shown, with
+  their dimensions and size, and open at their own size [files, pictures].
+- The preview of a Markdown file shows the pictures it names, found from
+  where the file is, and its `file:line` references are links [pictures].
 - Files over 1 MB and binary files are not opened, only offered for
   download [files, smoke].
 - Upload (button or drag and drop), download, create and delete files
@@ -157,6 +171,10 @@ here has an end-to-end test (named in brackets; `smoke` is
   is remembered, and where there is no room the diff is inline [changes].
 - Long lines can be wrapped, inline and side by side; what is copied has no
   extra line breaks [wrap].
+- **A picture that changed is shown** as it was and as it is, next to each
+  other, each with its dimensions; one that is new or gone is shown alone.
+  Also for files outside the folder the session works in, which the diff of
+  its repository lists [pictures, unit tests in `diff.rs`].
 - The file list is flat or a tree with collapsible folders and their totals;
   the choice is remembered [changes].
 - The file list marks the file being read and follows it while the diff is

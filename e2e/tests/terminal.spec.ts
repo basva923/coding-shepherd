@@ -7,7 +7,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { FAKE_CLAUDE, TMP } from '../playwright.config';
-import { api, joinWorker, makeRepo, openSession, send, stopWorkers, workerDir } from '../support';
+import { api, joinWorker, makeRepo, openSession, png, send, stopWorkers, workerDir } from '../support';
 
 /** A conversation as Claude Code keeps it: one JSON entry per line. */
 function conversation(claudeDir: string, cwd: string, id = crypto.randomUUID()) {
@@ -88,6 +88,23 @@ test.describe('conversations from the terminal', () => {
     const asked = page.locator('.msg-user').filter({ hasText: 'add a health check endpoint' });
     await expect(asked).toContainText('in the terminal');
     await expect(page.locator('.msg-assistant').filter({ hasText: 'Added a /health endpoint.' })).toBeVisible();
+  });
+
+  test('the pictures of a conversation come along: what was pasted, and what the agent looked at', async ({ page, request }) => {
+    const looked = conversation(claudeDir, repo);
+    const image = (picture: Buffer) => ({ type: 'image', source: { type: 'base64', media_type: 'image/png', data: picture.toString('base64') } });
+    looked.write(4, [
+      { type: 'user', message: { role: 'user', content: [{ type: 'text', text: 'why is this page empty?' }, image(png(120, 90))] } },
+      { type: 'assistant', message: { id: 'msg_look', model: 'claude-sonnet-5-5', role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_look', name: 'Read', input: { file_path: 'shots/page.png' } }], usage: { input_tokens: 5, output_tokens: 9 } } },
+      { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_look', content: [image(png(300, 200, [200, 60, 60]))] }] } },
+      { type: 'assistant', message: { id: 'msg_seen', model: 'claude-sonnet-5-5', role: 'assistant', content: [{ type: 'text', text: 'The list is hidden.' }], usage: { input_tokens: 5, output_tokens: 9 } } },
+    ]);
+    await expect.poll(async () => (await sessionsOf(request)).some((s) => s.spec.resume === looked.id), { timeout: 30_000 }).toBe(true);
+    await openSession(page, (await sessionsOf(request)).find((s) => s.spec.resume === looked.id)!.id);
+    await expect(page.locator('.msg-assistant').filter({ hasText: 'The list is hidden.' })).toBeVisible();
+    const size = (image: import('@playwright/test').Locator) => image.evaluate((img: HTMLImageElement) => `${img.naturalWidth}x${img.naturalHeight}`);
+    await expect.poll(() => size(page.locator('.msg-user').filter({ hasText: 'why is this page empty?' }).locator('img'))).toBe('120x90');
+    await expect.poll(() => size(page.locator('.tool').filter({ hasText: 'shots/page.png' }).locator('.trace-pictures img'))).toBe('300x200');
   });
 
   test('a message typed while the agent was working is part of the conversation', async ({ page, request }) => {

@@ -14,6 +14,7 @@
 //!   is kept verbatim as [`kind::RAW`] so the trace stays complete.
 
 pub mod enc;
+pub mod image;
 pub mod log;
 pub mod proxy;
 pub mod sign;
@@ -92,10 +93,11 @@ pub struct Event {
 /// streamed to connected clients and never stored.
 pub mod kind {
     // ---- persisted -------------------------------------------------------
-    /// `{text, source: "user"|"voice"|"orchestrator"|"system"|"terminal"|"routine", mode: "enqueue"|"steer", command?: true, interrupted?: true}`.
+    /// `{text, source: "user"|"voice"|"orchestrator"|"system"|"terminal"|"routine", mode: "enqueue"|"steer", command?: true, interrupted?: true, images?}`.
     /// `terminal`: typed into the agent's own CLI, outside Shepherd, and
     /// imported from its transcript. `routine`: the prompt of a routine.
     /// `interrupted`: spoken while the agent's reply was still being read aloud.
+    /// `images`: pictures that came with it, as on [`TOOL_END`].
     pub const USER: &str = "user";
     /// `{id, text, model?}` a complete assistant message.
     pub const ASSISTANT: &str = "assistant";
@@ -103,7 +105,8 @@ pub mod kind {
     pub const REASONING: &str = "reasoning";
     /// `{id, name, title?, intent?, args}`
     pub const TOOL_START: &str = "tool_start";
-    /// `{id, ok, output, error?, exit_code?}`
+    /// `{id, ok, output, error?, exit_code?, images?: [{id, mime, size}]}`.
+    /// `images`: the pictures the result held (see [`super::image`]).
     pub const TOOL_END: &str = "tool_end";
     /// `{id, kind, title, detail, tool_id?}` the agent wants approval.
     pub const PERMISSION: &str = "permission";
@@ -135,6 +138,11 @@ pub mod kind {
     pub const ASIDE: &str = "aside";
     /// `{id, text}` or `{id, error}` the answer to a side question.
     pub const ASIDE_DONE: &str = "aside_done";
+    /// `{id, mime, size, offset, data}` a part of a picture that an event
+    /// after it shows: `size` bytes in all, these (base64) from `offset` on.
+    /// The server keeps the bytes beside the trace and stores the event
+    /// without them, as `{id, mime, size, offset, bytes}` (see [`super::image`]).
+    pub const IMAGE: &str = "image";
 
     // ---- live only ---------------------------------------------------------
     /// `{id, text}` streamed assistant text.
@@ -644,6 +652,19 @@ pub enum Request {
     FsDelete {
         session_id: String,
         path: String,
+    },
+    /// Part of a file as it is on one side of a diff, for showing a picture
+    /// that changed: in the commit compared with ([`DiffResult::base_id`]),
+    /// or in the working copy. `path` is as [`DiffFile`] names it, relative
+    /// to the repository. Answer: [`FsChunk`].
+    DiffBlob {
+        session_id: String,
+        /// The commit of the old side; not looked at for the new one.
+        base: String,
+        path: String,
+        old: bool,
+        offset: u64,
+        len: u32,
     },
 }
 

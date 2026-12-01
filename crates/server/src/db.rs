@@ -232,6 +232,19 @@ const SCHEMA: &[&str] = &[
     );
     ALTER TABLE sessions ADD COLUMN routine_id TEXT;
     ",
+    // v7: the pictures of a trace (what an agent was shown), beside the
+    // events and in the parts they arrive in. `id` is a hash of the bytes,
+    // so a picture a session shows twice is stored once.
+    "
+    CREATE TABLE images (
+        session_id TEXT NOT NULL,
+        id TEXT NOT NULL,
+        offset INTEGER NOT NULL,
+        size INTEGER NOT NULL,
+        data BLOB NOT NULL,
+        PRIMARY KEY (session_id, id, offset)
+    );
+    ",
 ];
 
 pub struct Db {
@@ -544,6 +557,37 @@ mod tests {
         let db = Db::open(&path).unwrap();
         let count: i64 = db.read(|c| c.query_row("SELECT count(*) FROM audit", [], |r| r.get(0))).await.unwrap();
         assert_eq!(count, 300);
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn a_picture_is_stored_in_parts_and_read_whole() {
+        use crate::images::Part;
+        use crate::store;
+        let (db, path) = temp_db();
+        let picture: Vec<u8> = (0..2500u32).map(|n| n as u8).collect();
+        let part = |id: &str, offset: usize, end: usize| Part {
+            id: id.into(),
+            offset: offset as u64,
+            size: picture.len() as u64,
+            data: picture[offset..end].to_vec(),
+        };
+        let read = |session: &'static str, id: &'static str| db.read(move |c| store::image(c, session, id));
+        // Until the last part is there, there is no picture.
+        let first = vec![part("aa", 0, 1000), part("aa", 1000, 2000)];
+        db.write(move |c| store::image_parts_insert(c, "s1", &first)).await.unwrap();
+        assert_eq!(read("s1", "aa").await.unwrap(), None);
+        // Parts that come again (a worker replays what was not acknowledged) change nothing.
+        let rest = vec![part("aa", 1000, 2000), part("aa", 2000, 2500), part("bb", 1000, 2000)];
+        db.write(move |c| store::image_parts_insert(c, "s1", &rest)).await.unwrap();
+        assert_eq!(read("s1", "aa").await.unwrap().as_deref(), Some(picture.as_slice()));
+        // A picture with a hole, one of another session, one that never was.
+        assert_eq!(read("s1", "bb").await.unwrap(), None);
+        assert_eq!(read("s2", "aa").await.unwrap(), None);
+        assert_eq!(read("s1", "cc").await.unwrap(), None);
+        // It goes with its session.
+        db.write(|c| store::session_delete(c, "s1")).await.unwrap();
+        assert_eq!(read("s1", "aa").await.unwrap(), None);
         cleanup(&path);
     }
 

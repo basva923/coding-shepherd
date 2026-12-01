@@ -798,6 +798,7 @@ impl Hub {
     fn ingest(&self, worker_id: &str, session_id: &str, events: Vec<Event>) {
         let Some(highest) = events.iter().map(|e| e.seq).max() else { return };
         let mut became: Option<(String, u64)> = None;
+        let mut pictures = Vec::new();
         let (fresh, snapshot) = {
             let mut sessions = self.sessions.write().unwrap();
             let Some(session) = sessions.get_mut(session_id).filter(|s| s.worker_id == worker_id) else {
@@ -807,9 +808,15 @@ impl Hub {
                 return;
             };
             let mut fresh = Vec::with_capacity(events.len());
-            for event in events {
+            for mut event in events {
                 if event.seq <= session.last_seq {
                     continue; // replay of something already stored
+                }
+                // The bytes of a picture are kept beside the trace, not in it.
+                if event.kind == kind::IMAGE {
+                    pictures.extend(crate::images::detach(&mut event));
+                } else {
+                    crate::images::check_named(&mut event);
                 }
                 if let Some(state) = reduce(session, &event) {
                     became = Some((state, event.seq));
@@ -849,6 +856,7 @@ impl Hub {
         self.db.write_behind(
             move |c| {
                 store::events_insert(c, &owned_id, &fresh)?;
+                store::image_parts_insert(c, &owned_id, &pictures)?;
                 store::session_upsert(c, &snapshot)
             },
             move |result| match (result, ack) {
@@ -916,6 +924,14 @@ impl Hub {
         self.db.flush().await;
         let id = session_id.to_owned();
         self.db.read(move |c| store::events_before(c, &id, before, limit)).await
+    }
+
+    /// A picture of a session's trace, when all of it has arrived.
+    pub async fn image(&self, session_id: &str, id: &str) -> Result<Option<Vec<u8>>, String> {
+        // A page asks for a picture the moment it sees the event that names it.
+        self.db.flush().await;
+        let (session, id) = (session_id.to_owned(), id.to_owned());
+        self.db.read(move |c| store::image(c, &session, &id)).await
     }
 
     pub async fn search(&self, query: &str, session_id: Option<String>, limit: u32) -> Result<Vec<store::SearchHit>, String> {
@@ -1322,6 +1338,12 @@ impl Hub {
             done,
             expect_mtime,
         };
+        self.session_request(session_id, request, Duration::from_secs(60)).await
+    }
+
+    /// Part of a file as it is on one side of a session's diff.
+    pub async fn diff_blob(&self, session_id: &str, base: &str, path: &str, old: bool, offset: u64, len: u32) -> Result<FsChunk, String> {
+        let request = Request::DiffBlob { session_id: session_id.to_owned(), base: base.to_owned(), path: path.to_owned(), old, offset, len };
         self.session_request(session_id, request, Duration::from_secs(60)).await
     }
 

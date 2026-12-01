@@ -39,6 +39,21 @@ test.describe('Claude Code', () => {
     await expect(panel).toContainText('$0.01');
   });
 
+  test('a picture it reads is shown in the conversation', async ({ page, request }) => {
+    const session = await startSession(request, { backend: 'claude', cwd: repo, prompt: 'look at the picture', title: 'Claude looks' });
+    await openSession(page, session.id);
+    await expect(page.locator('.msg-assistant').last()).toContainText('Claude heard: look at the picture');
+    const picture = page.locator('.tool').filter({ hasText: 'logo.png' }).locator('.trace-pictures img');
+    await expect(picture).toBeVisible();
+    await expect.poll(() => picture.evaluate((img: HTMLImageElement) => img.naturalWidth)).toBe(2);
+    // The trace keeps what the result said, and names the picture.
+    const stored = JSON.parse(await events(request, session.id)) as { kind: string; data: any }[];
+    const end = stored.find((event) => event.kind === 'tool_end' && event.data.images)!;
+    expect(end.data.output).toBe('[image]');
+    expect(end.data.images).toEqual([{ id: expect.any(String), mime: 'image/png', size: 77 }]);
+    expect(JSON.stringify(stored)).not.toContain('iVBORw0KGgo');
+  });
+
   test('tool requests wait for approval, and questions are answered', async ({ page, request }) => {
     const session = await startSession(request, { backend: 'claude', cwd: repo, permission_mode: 'ask', prompt: 'this needs permission', title: 'Claude asks' });
     await openSession(page, session.id);

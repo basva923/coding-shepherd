@@ -7,7 +7,7 @@
 // on the size of the diff.
 
 import { api, errorMessage } from './api';
-import { cells } from './lib';
+import { cells, pictureType } from './lib';
 import type { DiffFile, FilePatch } from './types';
 import { rowCount } from './wrap';
 
@@ -415,6 +415,14 @@ const GAP = 12;
 const TOP = 12;
 const BOTTOM = 32;
 
+/** The rows a picture that changed gets: it has no lines, and is drawn as large as fits in these. */
+export const PICTURE_ROWS = 12;
+
+/** A file whose change is shown as pictures: git has no lines for it, and its name says what it is. */
+export function isPicture(file: DiffFile): boolean {
+  return !!file.uncounted && pictureType(file.path) !== undefined;
+}
+
 /** A file with more changed lines starts folded, and so do the files after this many lines together. */
 const OPEN_FILE = 10_000;
 const OPEN_ALL = 200_000;
@@ -454,6 +462,8 @@ export interface Block {
   open: boolean;
   /** Opened, but there is no room to show it. */
   full: boolean;
+  /** Shown as pictures, before and after, instead of as lines. */
+  picture: boolean;
   notes: Note[];
   /** The room the notes take, per row: those on the two sides share it. */
   gaps: { row: number; height: number }[];
@@ -484,6 +494,7 @@ interface LayoutInput {
 
 function rowsOf(state: FileState, split: boolean): number {
   const { file, patch, next, stale } = state;
+  if (isPicture(file)) return PICTURE_ROWS;
   // Until it is there: the changed lines, with a hunk's header and context.
   const expected = file.uncounted ? 1 : (split ? Math.max(file.added, file.removed) : file.added + file.removed) + (file.status === 'M' ? 7 : 2);
   if (state.error && (!patch || stale)) return 2;
@@ -502,7 +513,9 @@ export function layOut({ files, loader, split, columns, folded, notes, bar }: La
     if (!state) continue;
     const open = !folded(file.path);
     let rows = open ? rowsOf(state, split) : 0;
-    const { patch } = state;
+    const picture = isPicture(file);
+    // A picture has no patch: nothing to wrap, no line to comment on.
+    const patch = picture ? null : state.patch;
     // Where a message takes the place of the lines there is nothing to wrap.
     let tops = open && columns && patch?.lines.length && !(state.error && state.stale) ? patch.tops(split, columns) : null;
     let high = screenRows(tops, rows);
@@ -530,7 +543,7 @@ export function layOut({ files, loader, split, columns, folded, notes, bar }: La
       body += bar(patch.widest);
     }
     const height = HEAD + BORDER + body;
-    blocks.push({ file, state, top, height, body, rows, tops, open, full, notes: placed, gaps });
+    blocks.push({ file, state, top, height, body, rows, tops, open, full, picture, notes: placed, gaps });
     top += height + GAP;
   }
   return { blocks, height: top - GAP + BOTTOM, rows: total, split, columns };

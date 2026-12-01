@@ -721,6 +721,9 @@ impl Worker {
                 serde_json::to_value(diff).map_err(|e| e.to_string())
             }
             Request::DiffPatches { session_id, base, files } => value(diff::patches(&self.session_dir(&session_id).await?, &base, files).await?),
+            Request::DiffBlob { session_id, base, path, old, offset, len } => {
+                value(diff::blob(&self.session_dir(&session_id).await?, &base, &path, old, offset, len).await?)
+            }
             Request::ListDir { path } => {
                 // A worker limited to folders opens its picker in the first.
                 let start = match self.shared.allowed_roots.first() {

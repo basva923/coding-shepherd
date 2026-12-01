@@ -184,6 +184,11 @@ async function turn(text) {
       if (lower.includes('show instructions')) await say(`Instructions: ${instructions}`);
       if (lower.includes('show version')) await say(`Running ${version}. `);
       if (lower.includes('permission')) await tool('Bash', { command: 'rm -rf build', description: 'Clean the build directory' }, '');
+      // Reading an image file: the result is the picture itself.
+      if (lower.includes('picture')) {
+        const data = 'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAFElEQVR4nGP8z8Dwn4GBgYGJAQoAHxcCAr7cO2QAAAAASUVORK5CYII=';
+        await tool('Read', { file_path: 'logo.png' }, [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data } }]);
+      }
       if (lower.includes('question')) {
         const input = { questions: [{ question: 'Which approach do you prefer?', header: 'Approach', options: [{ label: 'Quick fix', description: 'small' }, { label: 'Proper refactor', description: 'big' }], multiSelect: false }] };
         const decision = await tool('AskUserQuestion', input, 'answered');

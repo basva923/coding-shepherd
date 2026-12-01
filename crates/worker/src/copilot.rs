@@ -1054,16 +1054,19 @@ pub fn map_event(name: &str, data: &Value, ephemeral: bool) -> Vec<BackendEvent>
             let result = data.get("result");
             let output = result.and_then(|r| r.get("detailedContent").or_else(|| r.get("content"))).and_then(Value::as_str).unwrap_or_default();
             let error = data.get("error").and_then(|e| e.get("message").or(Some(e))).and_then(Value::as_str);
-            persist(
-                kind::TOOL_END,
-                json!({
-                    "id": text("toolCallId"),
-                    "ok": data.get("success").and_then(Value::as_bool).unwrap_or(error.is_none()),
-                    "output": truncate(output, MAX_TOOL_OUTPUT),
-                    "error": error,
-                    "exit_code": data.get("shellExecution").and_then(|s| s.get("exitCode")),
-                }),
-            )
+            let mut end = json!({
+                "id": text("toolCallId"),
+                "ok": data.get("success").and_then(Value::as_bool).unwrap_or(error.is_none()),
+                "output": truncate(output, MAX_TOOL_OUTPUT),
+                "error": error,
+                "exit_code": data.get("shellExecution").and_then(|s| s.get("exitCode")),
+            });
+            // What the agent was shown: a picture it viewed, a screenshot a tool took.
+            let images = result.map(pictures).unwrap_or_default();
+            if !images.is_empty() {
+                end["images"] = images.into();
+            }
+            persist(kind::TOOL_END, end)
         }
         "permission.completed" => Vec::new(), // recorded by the session actor when it decides
         "assistant.usage" => {
@@ -1132,6 +1135,8 @@ pub fn map_event(name: &str, data: &Value, ephemeral: bool) -> Vec<BackendEvent>
         | "session.mcp_server_tools_loaded"
         | "session.resume"
         | "session.tool_baseline"
+        // The bytes of a picture, which the result that shows it has itself.
+        | "session.binary_asset"
         // The durable copy of `assistant.usage`, which is mapped above.
         | "session.usage_record" => Vec::new(),
         // Per-call transport telemetry; large and redundant with `usage`.
@@ -1276,11 +1281,34 @@ pub(crate) fn holders(native_id: &str) -> Vec<u32> {
         .collect()
 }
 
+/// The pictures in a tool's result, as the session actor takes them
+/// (`{mime, data}`, see `session::take_pictures`): what the model was given
+/// (`binaryResultsForLlm`), else the pictures among the result's own blocks.
+fn pictures(result: &Value) -> Vec<Value> {
+    let of = |key: &str| {
+        let blocks = result.get(key).and_then(Value::as_array).into_iter().flatten();
+        blocks
+            .filter(|block| block.get("type").and_then(Value::as_str) == Some("image") && block.get("data").is_some_and(Value::is_string))
+            .map(|block| json!({"mime": block.get("mimeType"), "data": block.get("data")}))
+            .collect::<Vec<_>>()
+    };
+    let shown = of("binaryResultsForLlm");
+    if shown.is_empty() { of("contents") } else { shown }
+}
+
+/// What an importer keeps of the pictures in a log, in base64 characters.
+const KEPT_ASSETS: usize = 24 * 1024 * 1024;
+
 /// Imports an event log: the same events the CLI streams, one per line.
 #[derive(Default)]
 pub struct Importer {
     last_reasoning: String,
     last_ts: i64,
+    /// The pictures the log held so far, `(asset id, bytes in base64)`. The
+    /// CLI streams a result with its pictures in it, but writes the bytes
+    /// to the log once (`session.binary_asset`) and has results name them.
+    /// The latest are kept, up to [`KEPT_ASSETS`].
+    assets: std::collections::VecDeque<(String, String)>,
 }
 
 impl Importer {
@@ -1292,9 +1320,22 @@ impl Importer {
         let ts = entry.get("timestamp").and_then(Value::as_str).and_then(crate::external::parse_time).unwrap_or(self.last_ts);
         self.last_ts = ts;
         let name = entry.get("type").and_then(Value::as_str).unwrap_or_default();
-        let data = entry.get("data").cloned().unwrap_or(Value::Null);
+        let mut data = entry.get("data").cloned().unwrap_or(Value::Null);
+        if name == "tool.execution_complete" {
+            self.with_pictures(&mut data);
+        }
         let text = |key: &str| data.get(key).and_then(Value::as_str).unwrap_or_default().to_owned();
         match name {
+            "session.binary_asset" => {
+                let id = text("assetId");
+                if let Some(Value::String(bytes)) = data.get_mut("data").map(Value::take).filter(|_| !id.is_empty()) {
+                    self.assets.retain(|(known, _)| *known != id);
+                    self.assets.push_back((id, bytes));
+                    while self.assets.len() > 1 && self.assets.iter().map(|(_, bytes)| bytes.len()).sum::<usize>() > KEPT_ASSETS {
+                        self.assets.pop_front();
+                    }
+                }
+            }
             "user.message" if !text("content").trim().is_empty() => {
                 out.push(Imported { ts, kind: kind::USER, data: json!({"text": text("content"), "source": "terminal", "mode": Delivery::Enqueue}) })
             }
@@ -1322,6 +1363,19 @@ impl Importer {
                     }
                     out.push(Imported { ts, kind, data });
                 }
+            }
+        }
+    }
+}
+
+impl Importer {
+    /// Give a result the bytes of the pictures it names, as a streamed one has them.
+    fn with_pictures(&self, data: &mut Value) {
+        let Some(shown) = data.pointer_mut("/result/binaryResultsForLlm").and_then(Value::as_array_mut) else { return };
+        for picture in shown.iter_mut().filter(|picture| picture.get("data").is_none()) {
+            let named = picture.get("assetId").and_then(Value::as_str);
+            if let Some((_, bytes)) = named.and_then(|id| self.assets.iter().find(|(known, _)| known == id)) {
+                picture["data"] = json!(bytes);
             }
         }
     }
@@ -1563,6 +1617,56 @@ mod tests {
         assert_eq!(out[6].ts, crate::external::parse_time(&at(8)).unwrap());
         // Live, the durable usage receipt repeats `assistant.usage`.
         assert!(map_event("session.usage_record", &lines[9]["data"], false).is_empty());
+    }
+
+    #[test]
+    fn a_picture_the_agent_viewed_comes_with_the_result() {
+        // As the CLI 1.0.118 streams a `view` of a picture…
+        let streamed = json!({"toolCallId": "t1", "success": true, "result": {"content": "Viewed image file successfully.",
+            "binaryResultsForLlm": [{"type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png", "description": "Image file at path /w/shot.png"}]}});
+        let BackendEvent::Persist { data: end, .. } = &map_event("tool.execution_complete", &streamed, false)[0] else { panic!() };
+        assert_eq!(end["images"], json!([{"mime": "image/png", "data": "iVBORw0KGgo="}]));
+        // …and what a tool of an MCP server answers with.
+        let blocks = json!({"toolCallId": "t2", "result": {"content": "", "contents": [
+            {"type": "text", "text": "done"}, {"type": "image", "data": "/9j/4AAQ", "mimeType": "image/jpeg"}, {"type": "audio", "data": "AAAA", "mimeType": "audio/wav"}]}});
+        let BackendEvent::Persist { data: end, .. } = &map_event("tool.execution_complete", &blocks, false)[0] else { panic!() };
+        assert_eq!(end["images"], json!([{"mime": "image/jpeg", "data": "/9j/4AAQ"}]));
+        let BackendEvent::Persist { data: plain, .. } =
+            &map_event("tool.execution_complete", &json!({"toolCallId": "t3", "result": {"content": "ok"}}), false)[0]
+        else {
+            panic!()
+        };
+        assert!(plain.get("images").is_none());
+        // The bytes themselves are no event of the trace.
+        assert!(map_event("session.binary_asset", &json!({"assetId": "sha256:aa", "type": "image", "data": "iVBORw0KGgo="}), false).is_empty());
+
+        // In its log the CLI writes the bytes once, and results name them.
+        let asset =
+            |id: &str, data: &str| json!({"type": "session.binary_asset", "data": {"assetId": id, "type": "image", "mimeType": "image/png", "data": data}});
+        let named = |call: &str, id: &str| {
+            json!({"type": "tool.execution_complete", "data": {"toolCallId": call, "success": true, "result": {"content": "Viewed image file successfully.",
+                "binaryResultsForLlm": [{"type": "image", "assetId": id, "mimeType": "image/png", "byteLength": 8}]}}})
+        };
+        let mut importer = Importer::default();
+        let mut out = Vec::new();
+        for line in [
+            asset("sha256:aa", "iVBORw0KGgo="),
+            named("t1", "sha256:aa"),
+            asset("sha256:bb", "iVBORw0KGgp4"),
+            named("t2", "sha256:aa"),
+            named("t3", "sha256:cc"),
+        ] {
+            importer.entry(&line, &mut out);
+        }
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].data["images"], json!([{"mime": "image/png", "data": "iVBORw0KGgo="}]));
+        assert_eq!(out[1].data["images"], out[0].data["images"], "a picture viewed again is the one written before");
+        assert!(out[2].data.get("images").is_none(), "a picture the log does not hold is left out");
+        // What is kept of them is bounded.
+        for n in 0..8 {
+            importer.entry(&asset(&format!("sha256:big{n}"), &"A".repeat(KEPT_ASSETS / 4)), &mut out);
+        }
+        assert!(importer.assets.len() <= 4 && importer.assets.back().unwrap().0 == "sha256:big7");
     }
 
     #[test]

@@ -811,6 +811,20 @@ if (!WORKER_BIN) {
   run = await eventsUntil(s5, (ev) => lastState(ev) === 'idle' && ev.some((e) => e.kind === 'assistant' && e.data.text.includes('continue after restart')));
   check(true, 'the session continues after the worker restart');
 
+  // A picture of megabytes crosses the worker link as events, in parts.
+  res = await api('POST', '/api/sessions', { backend: 'mock', project_id: remoteProject.id, prompt: 'look at the large picture twice' });
+  const s6 = res.json.id;
+  run = await eventsUntil(s6, reached('idle'));
+  const shown = run.events.filter((e) => e.kind === 'tool_end' && e.data.images);
+  const picture = shown[0]?.data.images[0];
+  const parts = run.events.filter((e) => e.kind === 'image');
+  check(shown.length === 2 && picture?.size > 2_800_000 && shown[1].data.images[0].id === picture.id, 'the trace names the picture an agent looked at', JSON.stringify(shown));
+  check(parts.length === Math.ceil(picture.size / (512 * 1024)) && parts.every((e) => e.data.bytes <= 512 * 1024 && e.data.data === undefined), 'its bytes came in parts, once, and are not in the trace', JSON.stringify(parts));
+  check(run.events.every((e, i) => e.seq === i + 1) && JSON.stringify(run.events).length < 50_000, 'the trace stays small');
+  const bytes = Buffer.from(await (await fetch(`${URL_BASE}/api/sessions/${s6}/images/${picture.id}`, { headers: { cookie } })).arrayBuffer());
+  check(bytes.length === picture.size && bytes.subarray(1, 4).toString() === 'PNG' && bytes.subarray(-8, -4).toString() === 'IEND', 'the server has all of it', `${bytes.length}`);
+  check((await fetch(`${URL_BASE}/api/sessions/${s6}/images/${picture.id}`)).status === 401, 'a picture is for who is signed in');
+
   console.log('uninstalling a worker from the server');
   const stopped = new Promise((resolve) => worker.on('exit', resolve));
   res = await api('DELETE', `/api/workers/${workerId}`);

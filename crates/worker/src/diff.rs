@@ -5,7 +5,7 @@
 
 use crate::git::{branch_base, command, git_line, repo_root};
 use futures_util::{StreamExt, stream};
-use shepherd_protocol::{DiffFile, DiffMode, DiffResult, FilePatch, PatchRequest};
+use shepherd_protocol::{DiffFile, DiffMode, DiffResult, FilePatch, FsChunk, PatchRequest, enc};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::Path;
@@ -34,6 +34,9 @@ const MAX_LINE: usize = 4096;
 const MAX_REQUEST: usize = 100;
 const MAX_PATH: usize = 4096;
 const TIME_LIMIT: Duration = Duration::from_secs(40);
+/// A file larger than this is not handed out whole (see [`blob`]): it is no
+/// picture anybody looks at in a diff.
+const MAX_BLOB: u64 = 32 * 1024 * 1024;
 /// Git processes that make diffs at the same time on this worker.
 static RUNNING: Semaphore = Semaphore::const_new(8);
 
@@ -447,16 +450,72 @@ async fn together(root: &Path, base: &str, files: &[&PatchRequest]) -> Option<Ha
     Some(patches.collect())
 }
 
+/// A path as git lists it: something, of a length, without a NUL.
+fn sound(path: &str) -> bool {
+    !path.is_empty() && path.len() <= MAX_PATH && !path.contains('\0')
+}
+
+/// Only ever a commit id, never anything git could take for an option.
+fn is_commit(base: &str) -> bool {
+    matches!(base.len(), 40 | 64) && base.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Part of a file as it is on one side of a diff: in the commit `base`
+/// (`old`), or in the working copy. This is for the pictures in a diff,
+/// which have no lines to show. The old side is read from git's objects as
+/// they are — no filter of the repository runs — and the new side is held
+/// to the repository as the file browser is held to its folder.
+pub async fn blob(cwd: &Path, base: &str, path: &str, old: bool, offset: u64, len: u32) -> Result<FsChunk, String> {
+    if !sound(path) {
+        return Err("invalid path".into());
+    }
+    let root = repo_root(cwd).await.ok_or("this is not a git repository")?;
+    let too_large = |size: u64| format!("this file is too large to show here ({size} bytes)");
+    if !old {
+        let chunk = crate::fs::Root::open(&root).await?.read(path, offset, len).await?;
+        return if chunk.size > MAX_BLOB { Err(too_large(chunk.size)) } else { Ok(chunk) };
+    }
+    if !is_commit(base) {
+        return Err("the commit to compare with is not a commit id".into());
+    }
+    // `<commit>:<path>` names the file in that commit: the path is taken as
+    // it is, and can lead nowhere but into the commit's tree.
+    let object = format!("{base}:{path}");
+    let work = async {
+        let _permit = RUNNING.acquire().await.map_err(|e| e.to_string())?;
+        let size: u64 =
+            git_line(&root, &["cat-file", "-s", &object]).await.and_then(|size| size.parse().ok()).ok_or("this file is not in the commit compared with")?;
+        if size > MAX_BLOB {
+            return Err(too_large(size));
+        }
+        let want = u64::from(len).min(crate::fs::MAX_CHUNK as u64).min(size.saturating_sub(offset));
+        let mut data = Vec::with_capacity(want as usize);
+        if want > 0 {
+            let mut child = command(&root, &["cat-file", "blob", &object])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .map_err(|e| e.to_string())?;
+            let mut stdout = child.stdout.take().ok_or("no output")?;
+            tokio::io::copy(&mut (&mut stdout).take(offset), &mut tokio::io::sink()).await.map_err(|e| e.to_string())?;
+            stdout.take(want).read_to_end(&mut data).await.map_err(|e| e.to_string())?;
+            if data.len() as u64 != want {
+                return Err("git could not read this file".into());
+            }
+        }
+        Ok(FsChunk { data: enc::b64(&data), size, mtime: 0, eof: offset + want >= size })
+    };
+    tokio::time::timeout(TIME_LIMIT, work).await.map_err(|_| "git took too long to read this file")?
+}
+
 /// The changes in some files of a diff against the commit `base`, as many as
 /// fit one answer.
 pub async fn patches(cwd: &Path, base: &str, files: Vec<PatchRequest>) -> Result<Vec<FilePatch>, String> {
-    let sound = |path: &str| !path.is_empty() && path.len() <= MAX_PATH && !path.contains('\0');
     if files.is_empty() || files.len() > MAX_REQUEST || !files.iter().all(|f| sound(&f.path) && f.old_path.as_deref().is_none_or(sound)) {
         return Err(format!("name between 1 and {MAX_REQUEST} files"));
     }
-    // Only ever a commit id, never anything git could take for an option.
-    let is_commit = matches!(base.len(), 40 | 64) && base.bytes().all(|b| b.is_ascii_hexdigit());
-    if !is_commit && (!base.is_empty() || files.iter().any(|f| !f.untracked)) {
+    if !is_commit(base) && (!base.is_empty() || files.iter().any(|f| !f.untracked)) {
         return Err("the commit to compare with is not a commit id".into());
     }
     let root = repo_root(cwd).await.ok_or("this is not a git repository")?;
@@ -673,6 +732,47 @@ mod tests {
         }
         assert!(patches(&repo.0, &base, Vec::new()).await.is_err());
         assert!(patches(&repo.0, &base, vec![request_for("a\0b", false)]).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn both_sides_of_a_changed_file_can_be_read_whole() {
+        let repo = Repo::new();
+        let before: Vec<u8> = (0..300_000u32).map(|n| (n % 251) as u8).collect();
+        let after: Vec<u8> = before.iter().rev().copied().collect();
+        repo.write("art/logo.png", &before);
+        repo.write(".gitignore", "secret.png\n");
+        repo.commit();
+        let base = head_commit(&repo.0).await.unwrap();
+        repo.write("art/logo.png", &after);
+        repo.write("secret.png", "x");
+        std::os::unix::fs::symlink("/etc/hostname", repo.0.join("link.png")).unwrap();
+        // From a folder inside the repository as well: paths are the repository's.
+        let cwd = repo.0.join("art");
+        for (old, expected) in [(true, &before), (false, &after)] {
+            let (mut bytes, mut offset) = (Vec::new(), 0);
+            loop {
+                let chunk = blob(&cwd, &base, "art/logo.png", old, offset, 100_000).await.unwrap();
+                assert_eq!(chunk.size, expected.len() as u64);
+                bytes.extend(enc::unb64(&chunk.data).unwrap());
+                offset = bytes.len() as u64;
+                if chunk.eof {
+                    break;
+                }
+            }
+            assert!(&bytes == expected, "old: {old}");
+        }
+        // Beyond the end there is nothing, and that is the end.
+        let end = blob(&repo.0, &base, "art/logo.png", true, 400_000, 10).await.unwrap();
+        assert!(end.eof && end.data.is_empty());
+        // Nothing but files of the commit and of the repository.
+        for path in ["missing.png", "../x", "/etc/hostname", "art", ".git/config", "a\0b", ""] {
+            assert!(blob(&repo.0, &base, path, true, 0, 10).await.is_err(), "old {path:?}");
+            assert!(blob(&repo.0, &base, path, false, 0, 10).await.is_err(), "new {path:?}");
+        }
+        assert!(blob(&repo.0, &base, "link.png", false, 0, 10).await.is_err(), "a link that leads outside");
+        for base in ["", "HEAD", "--batch", "main"] {
+            assert!(blob(&repo.0, base, "art/logo.png", true, 0, 10).await.is_err(), "{base}");
+        }
     }
 
     #[tokio::test]
