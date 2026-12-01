@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Wrap long lines.** A button in Changes and in Files wraps the lines that
+  do not fit, instead of scrolling sideways; also side by side. The choice
+  holds for both and is remembered.
+
 ## [0.9.0] - 2026-12-01
 
 ### Added

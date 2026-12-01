@@ -9,11 +9,12 @@
 
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { api, errorMessage } from '../api';
-import { blockAt, blockInView, carryOver, folderPaths, folderTree, foldedAtFirst, inTreeOrder, layOut, place, PatchLoader, ROW, rowTop, type Block, type Layout, type Line, type Side } from '../diff';
+import { blockAt, blockInView, carryOver, folderPaths, folderTree, foldedAtFirst, inTreeOrder, layOut, place, PatchLoader, rowAt, rowHeight, rowTop, type Block, type Layout, type Line, type Side } from '../diff';
 import { filePath, setPrefs, usePrefs } from '../lib';
 import { removeComment, saveComment, useReview, type ReviewComment } from '../review';
 import type { DiffFile, DiffMode, DiffResult, Session } from '../types';
 import { Banner, Button, Empty, Icon, IconButton, Segmented } from '../ui';
+import { breaks } from '../wrap';
 import { DiffIndex } from './DiffIndex';
 import { CommentBox, CommentNote, ReviewButton } from './Review';
 
@@ -38,6 +39,8 @@ const GUTTER = 104;
 const GUTTER_SPLIT = 62;
 /** Narrower than this there is no room for two columns. */
 const SPLIT_MIN = 480;
+/** Lines are not wrapped narrower than this: then they are scrolled sideways after all. */
+const MIN_COLUMNS = 8;
 
 /** The least width of a column of lines: its longest line fits. */
 const lineRoom = (split: boolean) => (split ? GUTTER_SPLIT : GUTTER) + 12;
@@ -48,18 +51,32 @@ interface DiffRowProps {
   line?: Line;
   side?: Side;
   top: number;
+  height: number;
+  /** Wrapped at this many character cells; 0 when it is not. */
+  columns: number;
   commented: boolean;
   onComment: (path: string, spot: string) => void;
 }
 
-const DiffRow = memo(function DiffRow({ path, line, side, top, commented, onComment }: DiffRowProps) {
-  if (!line) return <div className="diff-line diff-none" style={{ top }} />;
+/** A line in the rows it is wrapped in. The breaks are the stylesheet's, so they are not in what is copied. */
+function wrapped(text: string, columns: number): ReactNode {
+  const starts = columns ? breaks(text, columns) : [];
+  if (!starts.length) return text;
+  return [0, ...starts].map((start, n) => (
+    <span key={start} className={n < starts.length ? 'diff-row' : undefined}>
+      {text.slice(start, starts[n])}
+    </span>
+  ));
+}
+
+const DiffRow = memo(function DiffRow({ path, line, side, top, height, columns, commented, onComment }: DiffRowProps) {
+  if (!line) return <div className="diff-line diff-none" style={{ top, height }} />;
   const at = place(line);
   // Unchanged lines are on both sides; they are commented on where they are now.
   const here = at && (!side || at.side === side) ? at : null;
   const spanning = line.kind === 'hunk' || (line.kind === 'meta' && !line.text.startsWith('\\'));
   return (
-    <div className={`diff-line diff-${line.kind} ${commented ? 'diff-commented' : ''}`} style={{ top }}>
+    <div className={`diff-line diff-${line.kind} ${commented ? 'diff-commented' : ''}`} style={{ top, height }}>
       <span className="diff-gutter">
         {here && (
           <button type="button" className="diff-comment" aria-label={`Comment on ${placeLabel(path, here)}`} title="Comment on this line" onClick={() => onComment(path, `${here.side}:${here.line}`)}>
@@ -71,7 +88,7 @@ const DiffRow = memo(function DiffRow({ path, line, side, top, commented, onComm
       </span>
       <span className="diff-text">
         {line.kind === 'hunk' || line.kind === 'meta' ? '' : line.kind === 'add' ? '+' : line.kind === 'del' ? '−' : ' '}
-        {spanning && side === 'new' ? '' : line.text}
+        {spanning && side === 'new' ? '' : wrapped(line.text, columns)}
       </span>
     </div>
   );
@@ -161,6 +178,8 @@ interface FileBlockProps {
   to: number;
   /** Side by side. */
   split: boolean;
+  /** Lines are wrapped at this many character cells; 0 when they are not. */
+  columns: number;
   comments: ReviewComment[];
   editing: string;
   /** What was typed in comments that are not saved yet. */
@@ -172,7 +191,7 @@ interface FileBlockProps {
 }
 
 /** The lines of a file that are on screen: all of them in one column, or those of one side. */
-function Lines({ block, sessionId, side, first, last, comments, editing, drafts, onEdit, onHeight, onRetry }: Omit<FileBlockProps, 'from' | 'to' | 'split' | 'onFold'> & { side?: Side; first: number; last: number }) {
+function Lines({ block, sessionId, side, first, last, columns, comments, editing, drafts, onEdit, onHeight, onRetry }: Omit<FileBlockProps, 'from' | 'to' | 'split' | 'onFold'> & { side?: Side; first: number; last: number }) {
   const { file, notes } = block;
   const { error } = block.state;
   const patch = block.state.patch!;
@@ -183,10 +202,10 @@ function Lines({ block, sessionId, side, first, last, comments, editing, drafts,
     const index = patch.lineAt(row, side);
     const line = patch.lines[index];
     const mine = line && (!side || place(line)?.side === side);
-    drawn.push(<DiffRow key={row} path={file.path} line={line} side={side} top={rowTop(block, row)} commented={!!mine && noted.has(index)} onComment={onEdit} />);
+    drawn.push(<DiffRow key={row} path={file.path} line={line} side={side} top={rowTop(block, row)} height={rowHeight(block, row)} columns={columns} commented={!!mine && noted.has(index)} onComment={onEdit} />);
   }
   return (
-    <div className="diff-sizer" style={{ height: rowTop(block, block.rows), minWidth: `calc(${lineRoom(side !== undefined)}px + ${patch.widest + 1}ch)` }}>
+    <div className="diff-sizer" style={{ height: rowTop(block, block.rows), minWidth: `calc(${lineRoom(side !== undefined)}px + ${(columns || patch.widest) + 1}ch)` }}>
       {drawn}
       {last === rows && rows < block.rows && side !== 'new' && (
         <div className="diff-more" style={{ top: rowTop(block, rows) }}>
@@ -216,7 +235,7 @@ function Lines({ block, sessionId, side, first, last, comments, editing, drafts,
             sessionId={sessionId}
             path={file.path}
             line={line}
-            top={rowTop(block, note.row) + ROW}
+            top={rowTop(block, note.row) + rowHeight(block, note.row)}
             comments={here}
             editing={editing}
             draft={written ? drafts.get(`${file.path}\n${editing}`) : undefined}
@@ -254,9 +273,8 @@ function FileBlock({ from, to, split, onFold, ...shared }: FileBlockProps) {
   const { file, state, open } = block;
   const rows = state.patch?.rows(split) ?? 0;
   const bodyTop = block.top + (block.height - block.body);
-  const noted = block.gaps.reduce((sum, gap) => sum + gap.height, 0);
-  const first = Math.max(0, Math.floor((from - bodyTop - noted) / ROW));
-  const last = Math.min(rows, Math.ceil((to - bodyTop) / ROW));
+  const first = rowAt(block, from - bodyTop);
+  const last = Math.min(rows, rowAt(block, to - bodyTop) + 1);
   const failed = !!state.error && (state.stale || !rows);
   const message = block.full ? (
     'So many lines are open that there is no room for these. Fold files above to see them.'
@@ -324,10 +342,11 @@ interface BodyProps {
   onToggle: (folder: string) => void;
   /** Side by side is asked for; it is done when there is room. */
   sideBySide: boolean;
+  wrap: boolean;
   onRoom: (enough: boolean) => void;
 }
 
-function DiffBody({ session, files, loader, loaded, tree, collapsed, onToggle, sideBySide, onRoom }: BodyProps) {
+function DiffBody({ session, files, loader, loaded, tree, collapsed, onToggle, sideBySide, wrap, onRoom }: BodyProps) {
   const content = useRef<HTMLDivElement>(null);
   const probe = useRef<HTMLDivElement>(null);
   const comments = useReview(session.id);
@@ -348,6 +367,8 @@ function DiffBody({ session, files, loader, loaded, tree, collapsed, onToggle, s
   useEffect(() => onRoom(roomy), [roomy, onRoom]);
   /** The width a column of lines has on screen. */
   const column = split ? Math.floor((view.width - 35) / 2) : view.width - 34;
+  /** The character cells a line has there, after its sign. */
+  const columns = wrap && view.width ? Math.max(MIN_COLUMNS, Math.floor((column - lineRoom(split)) / metrics.cell) - 1) : 0;
 
   const initial = useMemo(() => foldedAtFirst(files), [files]);
   const byFile = useMemo(() => {
@@ -363,9 +384,9 @@ function DiffBody({ session, files, loader, loaded, tree, collapsed, onToggle, s
       if (open?.includes(':')) spots.add(open);
       return spots.size ? [...spots].map((spot) => ({ spot, height: heights.current.get(`${path}\n${spot}`) ?? NOTE })) : undefined;
     };
-    const bar = (widest: number) => (lineRoom(split) + (widest + 1) * metrics.cell > column ? metrics.bar : 0);
-    return layOut({ files, loader, split, folded: (path) => folds.get(path) ?? initial.has(path), notes, bar });
-  }, [files, loader, loaded, folds, initial, byFile, editing, measured, metrics, split, column]);
+    const bar = (widest: number) => (lineRoom(split) + ((columns || widest) + 1) * metrics.cell > column ? metrics.bar : 0);
+    return layOut({ files, loader, split, columns, folded: (path) => folds.get(path) ?? initial.has(path), notes, bar });
+  }, [files, loader, loaded, folds, initial, byFile, editing, measured, metrics, split, column, columns]);
 
   // What is at the top edge stays there when what is above it changes size.
   const anchor = useRef<{ path: string; offset: number } | null>(null);
@@ -417,10 +438,10 @@ function DiffBody({ session, files, loader, loaded, tree, collapsed, onToggle, s
       const end = content.current ? content.current.scrollHeight - content.current.clientHeight : 0;
       if (settled.current <= end) follow();
       const at = anchor.current;
-      if (at && shown.current.split !== layout.split) {
-        // The other kind of rows: stay at the same line.
+      if (at && (shown.current.split !== layout.split || shown.current.columns !== layout.columns)) {
+        // Other rows: stay at the same line.
         const [before, now] = [shown.current, layout].map((l) => l.blocks.find((block) => block.file.path === at.path));
-        if (before && now) anchor.current = { path: at.path, offset: carryOver(at.offset, before, now, layout.split) };
+        if (before && now) anchor.current = { path: at.path, offset: carryOver(at.offset, before, now, shown.current, layout) };
       }
       shown.current = layout;
       settle();
@@ -488,7 +509,7 @@ function DiffBody({ session, files, loader, loaded, tree, collapsed, onToggle, s
     for (let i = blockAt(layout, start); i < layout.blocks.length && layout.blocks[i]!.top < end; i++) {
       const block = layout.blocks[i]!;
       if (!block.open || block.full) continue;
-      const rows = Math.min(block.rows, Math.ceil((end - block.top) / ROW));
+      const rows = Math.min(block.rows, rowAt(block, end - block.top) + 1);
       (block.top + block.height < view.top ? above : wanted).push({ path: block.file.path, more: rows > (block.state.patch?.rows(split) ?? 0) });
     }
     loader.want([...wanted, ...above.reverse()]);
@@ -497,7 +518,7 @@ function DiffBody({ session, files, loader, loaded, tree, collapsed, onToggle, s
   return (
     <div className="diff-body">
       <DiffIndex files={files} tree={tree} collapsed={collapsed} onToggle={onToggle} current={view.current} onPick={pick} />
-      <div className="diff-content" ref={content} onScroll={look} style={{ '--diff-column': `${column}px` } as CSSProperties}>
+      <div className={`diff-content ${columns ? 'diff-wrap' : ''}`} ref={content} onScroll={look} style={{ '--diff-column': `${column}px` } as CSSProperties}>
         <div className="diff-probe diff-lines" ref={probe} aria-hidden="true">
           <span>{'0'.repeat(100)}</span>
         </div>
@@ -510,6 +531,7 @@ function DiffBody({ session, files, loader, loaded, tree, collapsed, onToggle, s
               from={from}
               to={to}
               split={split}
+              columns={columns}
               comments={byFile.get(block.file.path) ?? NOBODY}
               editing={editing.get(block.file.path) ?? ''}
               drafts={drafts.current}
@@ -619,6 +641,7 @@ export function DiffView({ session }: { session: Session }) {
             onClick={() => setPrefs({ diffSplit: !prefs.diffSplit })}
           />
         )}
+        {files && files.length > 0 && <IconButton icon="wrap" label="Wrap long lines" size={18} active={prefs.wrapLines} onClick={() => setPrefs({ wrapLines: !prefs.wrapLines })} />}
         <ReviewButton session={session} />
         <IconButton icon="refresh" label="Refresh" onClick={load} busy={loading} />
       </div>
@@ -639,7 +662,7 @@ export function DiffView({ session }: { session: Session }) {
         </Empty>
       )}
       {shown && shown.files.length > 0 && (
-        <DiffBody key={shown.of} session={session} files={shown.files} loader={shown.loader} loaded={loaded} tree={tree} collapsed={collapsed} onToggle={toggle} sideBySide={prefs.diffSplit} onRoom={setRoomy} />
+        <DiffBody key={shown.of} session={session} files={shown.files} loader={shown.loader} loaded={loaded} tree={tree} collapsed={collapsed} onToggle={toggle} sideBySide={prefs.diffSplit} wrap={prefs.wrapLines} onRoom={setRoomy} />
       )}
     </div>
   );

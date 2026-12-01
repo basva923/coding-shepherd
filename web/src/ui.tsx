@@ -53,6 +53,7 @@ const paths: Record<string, ReactNode> = {
   ),
   folder: <path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />,
   columns: <path d="M5 4.5h14a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-13a1 1 0 0 1 1-1zM12 4.5v15" />,
+  wrap: <path d="M4 5h16M4 12h12.5a3.5 3.5 0 0 1 0 7H12m2.5-2.5L12 19l2.5 2.5M4 19h4" />,
   tree: <path d="M5 4v14.5h5M5 9h5M13.5 9H20M13.5 18.5H20M5 4h8" />,
   fold: <path d="m7 4 5 5 5-5M7 20l5-5 5 5" />,
   unfold: <path d="m7 9 5-5 5 5M7 15l5 5 5-5" />,

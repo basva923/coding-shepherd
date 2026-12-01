@@ -9,6 +9,7 @@
 import { api, errorMessage } from './api';
 import { cells } from './lib';
 import type { DiffFile, FilePatch } from './types';
+import { rowCount } from './wrap';
 
 // ---- patches ---------------------------------------------------------------------------
 
@@ -115,6 +116,26 @@ export class Patch {
   /** The rows there are: one per line, or per pair of lines side by side. */
   rows(split: boolean): number {
     return split ? this.pairing().pairs.length : this.lines.length;
+  }
+
+  /** How many rows high the lines are when they are wrapped at `columns`; the rest is added as it arrives. */
+  private wrapped: { columns: number; counts: number[] } = { columns: 0, counts: [] };
+  private stacked: { split: boolean; columns: number; tops: number[]; lines: number } | null = null;
+
+  /** The screen rows before every row, and after the last one, with lines wrapped at `columns`. */
+  tops(split: boolean, columns: number): number[] {
+    const last = this.stacked;
+    if (last && last.split === split && last.columns === columns && last.lines === this.lines.length) return last.tops;
+    if (this.wrapped.columns !== columns) this.wrapped = { columns, counts: [] };
+    const { counts } = this.wrapped;
+    for (let i = counts.length; i < this.lines.length; i++) counts.push(rowCount(this.lines[i]!.text, columns));
+    const tops = [0];
+    let top = 0;
+    // The two sides of a row are as high as the higher one.
+    if (split) for (const { left, right } of this.pairing().pairs) tops.push((top += Math.max(counts[left] ?? 1, counts[right] ?? 1)));
+    else for (const count of counts) tops.push((top += count));
+    this.stacked = { split, columns, tops, lines: this.lines.length };
+    return tops;
   }
 
   /** The line in a row (of one side), or -1. */
@@ -428,6 +449,8 @@ export interface Block {
   /** Height of the part below the head; 0 when folded. */
   body: number;
   rows: number;
+  /** The screen rows before every row of the patch, and after the last one; null when every row is one. */
+  tops: number[] | null;
   open: boolean;
   /** Opened, but there is no room to show it. */
   full: boolean;
@@ -439,16 +462,19 @@ export interface Block {
 export interface Layout {
   blocks: Block[];
   height: number;
-  /** Rows of all open files. */
+  /** Screen rows of all open files. */
   rows: number;
   /** Side by side. */
   split: boolean;
+  /** Lines are wrapped at this many character cells; 0 when they are not. */
+  columns: number;
 }
 
 interface LayoutInput {
   files: DiffFile[];
   loader: PatchLoader;
   split: boolean;
+  columns: number;
   folded: (path: string) => boolean;
   /** The spots with notes in a file that has any, with their heights. */
   notes: (path: string) => { spot: string; height: number }[] | undefined;
@@ -467,7 +493,7 @@ function rowsOf(state: FileState, split: boolean): number {
 }
 
 /** Where every file is. Linear in the files, whatever is in them. */
-export function layOut({ files, loader, split, folded, notes, bar }: LayoutInput): Layout {
+export function layOut({ files, loader, split, columns, folded, notes, bar }: LayoutInput): Layout {
   const blocks: Block[] = [];
   let top = TOP;
   let total = 0;
@@ -476,16 +502,23 @@ export function layOut({ files, loader, split, folded, notes, bar }: LayoutInput
     if (!state) continue;
     const open = !folded(file.path);
     let rows = open ? rowsOf(state, split) : 0;
-    const full = open && total + rows > MAX_ROWS;
-    if (full) rows = 2;
-    total += rows;
+    const { patch } = state;
+    // Where a message takes the place of the lines there is nothing to wrap.
+    let tops = open && columns && patch?.lines.length && !(state.error && state.stale) ? patch.tops(split, columns) : null;
+    let high = screenRows(tops, rows);
+    const full = open && total + high > MAX_ROWS;
+    if (full) {
+      rows = high = 2;
+      tops = null;
+    }
+    total += high;
     const placed: Note[] = [];
     const gaps: Block['gaps'] = [];
-    let body = rows * ROW;
-    if (open && !full && state.patch) {
+    let body = high * ROW;
+    if (open && !full && patch) {
       for (const { spot, height } of notes(file.path) ?? []) {
-        const line = state.patch.find(spot);
-        if (line >= 0) placed.push({ line, row: state.patch.rowOf(line, split), spot, height });
+        const line = patch.find(spot);
+        if (line >= 0) placed.push({ line, row: patch.rowOf(line, split), spot, height });
       }
       placed.sort((a, b) => a.row - b.row);
       for (const { row, height } of placed) {
@@ -494,18 +527,25 @@ export function layOut({ files, loader, split, folded, notes, bar }: LayoutInput
         else gaps.push({ row, height });
       }
       body += gaps.reduce((sum, gap) => sum + gap.height, 0);
-      body += bar(state.patch.widest);
+      body += bar(patch.widest);
     }
     const height = HEAD + BORDER + body;
-    blocks.push({ file, state, top, height, body, rows, open, full, notes: placed, gaps });
+    blocks.push({ file, state, top, height, body, rows, tops, open, full, notes: placed, gaps });
     top += height + GAP;
   }
-  return { blocks, height: top - GAP + BOTTOM, rows: total, split };
+  return { blocks, height: top - GAP + BOTTOM, rows: total, split, columns };
+}
+
+/** The screen rows before a row: those after the end of the patch are still to come, and count as one. */
+function screenRows(tops: number[] | null, row: number): number {
+  if (!tops) return row;
+  const known = Math.min(row, tops.length - 1);
+  return tops[known]! + row - known;
 }
 
 /** Where a row of a block starts, from the top of its lines. */
 export function rowTop(block: Block, row: number): number {
-  let top = row * ROW;
+  let top = screenRows(block.tops, row) * ROW;
   for (const gap of block.gaps) {
     if (gap.row >= row) break;
     top += gap.height;
@@ -513,16 +553,31 @@ export function rowTop(block: Block, row: number): number {
   return top;
 }
 
-/** The same place in a block of a layout with the other kind of rows. */
-export function carryOver(offset: number, before: Block, now: Block, split: boolean): number {
+/** How high a row is, without the comments below it. */
+export function rowHeight(block: Block, row: number): number {
+  return (screenRows(block.tops, row + 1) - screenRows(block.tops, row)) * ROW;
+}
+
+/** The row at a height: the last one that starts at or above it. */
+export function rowAt(block: Block, y: number): number {
+  let low = 0;
+  let high = Math.max(0, block.rows - 1);
+  while (low < high) {
+    const middle = (low + high + 1) >> 1;
+    if (rowTop(block, middle) <= y) low = middle;
+    else high = middle - 1;
+  }
+  return low;
+}
+
+/** The same place in a block of a layout with other rows: of the other kind, or wrapped otherwise. */
+export function carryOver(offset: number, before: Block, now: Block, was: Layout, is: Layout): number {
   const patch = before.state.patch;
   const within = offset - (before.height - before.body);
   if (!patch || within <= 0 || !before.open || patch !== now.state.patch) return offset;
-  // The row at that height: the last one that starts at or above it.
-  let row = Math.min(patch.rows(!split) - 1, Math.floor(within / ROW));
-  while (row > 0 && rowTop(before, row) > within) row--;
-  const line = split ? row : Math.max(patch.lineAt(row, 'old'), patch.lineAt(row, 'new'));
-  return line < 0 ? offset : now.height - now.body + rowTop(now, patch.rowOf(line, split));
+  const row = Math.min(patch.rows(was.split) - 1, rowAt(before, within));
+  const line = was.split ? Math.max(patch.lineAt(row, 'old'), patch.lineAt(row, 'new')) : row;
+  return line < 0 ? offset : now.height - now.body + rowTop(now, patch.rowOf(line, is.split));
 }
 
 /** The first block that ends below `y`. */

@@ -2585,6 +2585,22 @@ button.live-orb {
   padding-right: 12px;
   white-space: pre;
 }
+/* Long lines wrapped: where is decided in web/src/wrap.ts. The rows after the
+   first line up with the text, below the sign that starts it. */
+.diff-wrap .diff-line {
+  width: 100%;
+}
+.diff-wrap .diff-text {
+  min-width: 0;
+  padding-left: 1ch;
+  text-indent: -1ch;
+}
+.diff-wrap :is(.diff-hunk, .diff-meta) .diff-text {
+  text-indent: 0;
+}
+.diff-row::after {
+  content: '\A';
+}
 .diff-line.diff-add {
   background: var(--diff-add);
   color: inherit;
@@ -2780,10 +2796,35 @@ button.live-orb {
   min-width: 100%;
   min-height: 100%;
 }
+/* What is only there to be measured: it takes no room and is not scrolled to. */
+.editor-gauges {
+  position: absolute;
+  width: 0;
+  height: 0;
+  overflow: hidden;
+  visibility: hidden;
+}
 .editor-probe {
   position: absolute;
-  visibility: hidden;
   white-space: pre;
+}
+/* Wrapped lines: the textarea, its copy and the ruler break them alike. */
+.editor-ruler {
+  position: absolute;
+  top: 0;
+  left: 0;
+  contain: layout;
+}
+.editor-ruler > div {
+  min-height: 20px;
+}
+.editor-ruler,
+.editor-wrap .editor-code,
+.editor-wrap .editor-sizer > textarea {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: normal;
+  letter-spacing: normal;
 }
 .editor-gutter {
   position: absolute;
@@ -2814,7 +2855,10 @@ button.live-orb {
   z-index: 2;
 }
 .editor-gutter-active .editor-line {
-  display: block;
+  /* The number is level with the first row of a wrapped line. */
+  display: flex;
+  align-items: flex-start;
+  justify-content: flex-end;
   width: 100%;
   padding: 0;
   border: 0;

@@ -139,6 +139,8 @@ here has an end-to-end test (named in brackets; `smoke` is
   download [files, smoke].
 - Upload (button or drag and drop), download, create and delete files
   [files, smoke].
+- Long lines can be wrapped, while editing too; the choice is shared with the
+  Changes view and remembered [wrap].
 - Large files stay fast: only the visible lines are drawn [files].
 - A `file:line` in a message is a link that opens the file at that line
   [review].
@@ -153,6 +155,8 @@ here has an end-to-end test (named in brackets; `smoke` is
   you get to them [changes, smoke].
 - Inline or side by side, with the two sides scrolling together; the choice
   is remembered, and where there is no room the diff is inline [changes].
+- Long lines can be wrapped, inline and side by side; what is copied has no
+  extra line breaks [wrap].
 - The file list is flat or a tree with collapsible folders and their totals;
   the choice is remembered [changes].
 - The file list marks the file being read and follows it while the diff is

@@ -9,7 +9,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ApiError, api, errorMessage } from '../api';
 import { languageOf } from '../highlight';
-import { formatBytes, type FileTarget } from '../lib';
+import { formatBytes, setPrefs, usePrefs, type FileTarget } from '../lib';
 import { Markdown } from '../markdown';
 import { removeComment, saveComment, useReview } from '../review';
 import { attempt, notify } from '../store';
@@ -107,6 +107,7 @@ export function Files({ session, online, target }: { session: Session; online: b
   const [commenting, setCommenting] = useState<{ line: number; endLine: number } | null>(null);
   const [reveal, setReveal] = useState<{ line: number; nonce: number } | undefined>();
   const comments = useReview(session.id);
+  const { wrapLines } = usePrefs();
   const picker = useRef<HTMLInputElement>(null);
   const docRef = useRef(doc);
   docRef.current = doc;
@@ -390,6 +391,7 @@ export function Files({ session, online, target }: { session: Session; online: b
                 {dirty && <span className="viewer-dirty" title="Unsaved changes" />}
               </div>
               {markdown && <IconButton icon="eye" label={preview ? 'Edit' : 'Preview'} active={preview} onClick={() => setPreview(!preview)} />}
+              {doc.kind === 'text' && !preview && <IconButton icon="wrap" label="Wrap long lines" active={wrapLines} onClick={() => setPrefs({ wrapLines: !wrapLines })} />}
               {doc.kind === 'text' && (
                 <Button variant={dirty ? 'filled' : 'text'} icon="save" busy={saving} disabled={!dirty || !online} onClick={() => void save()} title="Save (Ctrl+S)">
                   Save
@@ -444,6 +446,7 @@ export function Files({ session, online, target }: { session: Session; online: b
                     onChange={(text) => setDoc({ ...doc, text })}
                     onSave={() => void save()}
                     readOnly={!online}
+                    wrap={wrapLines}
                     marks={marks}
                     onComment={(line, endLine) => setCommenting({ line, endLine })}
                     widget={widget}

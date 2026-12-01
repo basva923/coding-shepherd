@@ -205,10 +205,12 @@ export interface Prefs {
   diffTree: boolean;
   /** Diffs show old and new side by side. */
   diffSplit: boolean;
+  /** Long lines are wrapped, in diffs and in files. */
+  wrapLines: boolean;
 }
 
 const PREFS_KEY = 'shepherd.prefs';
-const defaults: Prefs = { theme: 'system', enterSends: true, navCollapsed: false, panelCollapsed: window.innerWidth < 1280, project: '', diffTree: false, diffSplit: false };
+const defaults: Prefs = { theme: 'system', enterSends: true, navCollapsed: false, panelCollapsed: window.innerWidth < 1280, project: '', diffTree: false, diffSplit: false, wrapLines: false };
 
 function readPrefs(): Prefs {
   try {
