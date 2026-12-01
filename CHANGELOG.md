@@ -6,6 +6,22 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Security
+
+- **Nobody can keep you from signing in.** Starting many sign-ins no longer
+  ends one that is under way, and wrong registration tokens — however many
+  — no longer block the right one.
+- **Ending a sign-in ends everything it started.** Adding a passkey can
+  only be finished by the sign-in that began it; one that was signed out
+  can no longer complete it.
+- **Requests that stall are ended.** A request whose body never arrives no
+  longer keeps its connection: it has a deadline, and when many such
+  requests wait at once the oldest make room. Connections are bounded
+  below what the server may open, so they cannot take the files it needs
+  for its own work.
+- **Idle sockets no longer keep workers out.** On the worker link a socket
+  that has not said who it is makes room when a newcomer needs its place.
+
 ## [0.8.0] - 2026-11-30
 
 ### Added

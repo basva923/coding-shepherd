@@ -480,6 +480,72 @@ it running; the navigation shows it then and leads back. It ends when the
 user ends it, when it is moved to another session, and with its session or
 the sign-in.
 
+## Sign-in, and what a stranger can hold
+
+The port is open to everyone who can reach it, and everything that arrives
+is a stranger until it proves otherwise. Two things follow: proving it has
+to be sound, and a stranger must not be able to *keep* anything of the
+server's — a connection, a place in a queue, a line in a log — until there
+is none left for the owner and the workers.
+
+**Sign-in** (`auth.rs`, `webauthn.rs`) is by passkey only, with user
+verification. The first passkey needs the registration token the server
+prints; `shepherd token` makes one later, for a new device. A sign-in is a
+random token in an `HttpOnly`, `SameSite=Strict` cookie of which only the
+hash is stored, and every request that changes something must carry this
+site's `Origin`.
+
+**A ceremony in progress is kept by the browser, not by the server.**
+Between the start of a sign-in and its finish the server would have to
+remember a challenge. Anyone can start sign-ins, so a table of them has to
+be bounded, and whatever bounds it — dropping the oldest, refusing the
+newest — is something a stranger can trigger to end the owner's sign-in.
+So there is no table: the flow that is handed out *is* the state (the
+challenge, when it expires, what it is for), sealed with a key this process
+makes at start-up (HMAC-SHA-256), and it comes back with the answer. What
+is remembered is each flow that *succeeded*, until it would have expired,
+so that none works twice; only someone with a valid passkey or token can
+add to that. A flow says what it is for, and each endpoint finishes only
+its own kind: signing in, registering with a token, or adding a passkey.
+The last one names the sign-in that asked and is finished by that sign-in
+alone — when a sign-in is ended, so is what it started.
+
+**No limit that strangers share.** The registration token has 80 random
+bits and every token is checked, however many wrong ones came before: a
+budget of attempts would be one a stranger can use up, exactly when the
+owner needs to add a device. What has a budget is what gets *written
+down* about rejected attempts.
+
+**What a stranger can hold is bounded in one place** (`guard.rs`):
+
+- Nothing waits for a stranger without a deadline: the head of a request
+  (which is also how long a connection may idle between requests), a JSON
+  body as a whole, the gaps in a larger body, and an answer nobody reads.
+  A connection is not timed while a request is being answered — asking a
+  worker something takes as long as it takes.
+- Connections are counted, and at most half of the files the process may
+  open are connections: a flood can never take the descriptors the
+  database, the workers and the agents need. The installer's unit raises
+  the limit; whatever it is, the server takes its half and no more.
+- Where the server waits for a stranger, the stranger waits in one of a
+  bounded number of places (`Places`), and when all are taken a newcomer
+  gets the place of whoever waited longest. There are two such waits: for
+  the body of a request from someone who is not signed in (decided where
+  bodies are read, `http.rs`, so that no endpoint can forget it), and for
+  the first word of a socket on the worker link. Turning the newcomer away
+  instead would let anyone keep everyone out by taking all places and
+  doing nothing; this way a place is worth something only until someone
+  else needs it. An honest client never notices: its body arrives with its
+  request, and a worker answers the challenge within a round trip.
+- The two kinds of places together are fewer than the connections served,
+  whatever the limits are. Behind the proxy, which only passes on requests
+  whose head is complete, waiting in a place is all a stranger can do to
+  hold a connection — so holding cannot fill the server up.
+
+All of this bounds what is held, not how much arrives: a flood of requests
+is still a flood. Telling one client from another, and slowing one down,
+is left to the TLS proxy in front (see *Decisions that said no*).
+
 ## Speech models
 
 `crates/voice` runs a recogniser and a synthesiser on the CPU through ONNX
@@ -565,10 +631,11 @@ machine unless told `--insecure`.
 
 The link itself is hardened for an endpoint anyone can reach: a browser is
 turned away (a page always sends `Origin`; workers never do), the
-handshake has one deadline and a bounded number of takers, its first
-message is small, rejected attempts are logged at a limited rate, and
-messages after it are capped — workers batch their events by size to stay
-under the cap.
+handshake has one deadline, sockets that have not spoken yet make room for
+newcomers (see *Sign-in, and what a stranger can hold*), the first message
+is small, rejected attempts are logged at a limited rate, and messages
+after it are capped — workers batch their events by size to stay under the
+cap.
 
 ## Proxies
 
@@ -798,6 +865,25 @@ restores.
 
 ## Decisions that said no
 
+- **Limits per client address.** The obvious defence against someone
+  hammering the port. But the server is reached through a TLS proxy
+  (passkeys need HTTPS), so every connection comes from the proxy's
+  address; trusting a forwarded address means trusting a header anyone can
+  send unless the proxy is configured just so. The proxy knows the clients
+  and is where such limits belong. The server bounds what any stranger can
+  hold instead, which needs no addresses.
+- **A limit on registration attempts.** There was one (ten a minute, for
+  everyone together), and one request every six seconds from anywhere kept
+  the owner from using a valid token. The token is long enough not to need
+  it.
+- **A table of sign-ins in progress.** For the same reason: whoever can
+  fill it decides whose sign-in survives.
+- **Asking for the passkey again before adding or removing one.** It would
+  make a stolen sign-in worth less — if a sign-in were not already a shell:
+  it can start an agent on the server's own worker, and that agent can run
+  `shepherd token`. A prompt that guards a door next to an open one is
+  only a prompt. What does matter is that ending a sign-in ends it
+  completely, including what it had started.
 - **Central sign-in for agents.** Storing a GitHub token on the server and
   handing it to workers would make every worker — and every holder of a join
   key — a way to obtain that token. Instead the sign-in happens per machine:

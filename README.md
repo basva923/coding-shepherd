@@ -434,8 +434,18 @@ the browser's microphone access needs HTTPS (or localhost). Build with
   their SHA-256 is stored. State-changing requests must carry the server's
   own `Origin`.
 - **First account:** needs the registration token from the server's terminal
-  (single use, rate limited). The system has one owner; later tokens add
-  passkeys to that owner.
+  (single use, 80 random bits). The system has one owner; later tokens add
+  passkeys to that owner. Adding a passkey while signed in can only be
+  finished by the sign-in that began it.
+- **Strangers:** the port is open to anyone who can reach it, so nothing
+  waits for a stranger without a deadline, connections are bounded well
+  below what the process may open, and neither wrong tokens nor started
+  sign-ins nor idle sockets on the worker link use anything up that the
+  owner or a worker then lacks. This bounds what can be held, not how much
+  is sent: limits per client address belong in the TLS proxy, which is
+  where the clients' addresses are known. The proxy's own connections to
+  clients are also the proxy's to time out — when the server ends a request
+  that stalled, the proxy may still keep the client that sent it.
 - **Workers:** join with a single-use, 15-minute code, or with a join key you
   created, and their own Ed25519 key pair. Every connection is a mutual
   challenge–response: the server verifies the worker's key, and the worker

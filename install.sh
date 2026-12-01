@@ -370,6 +370,8 @@ ExecStart=$libdir/shepherd serve
 Restart=on-failure
 RestartSec=3
 NoNewPrivileges=true
+# Half of these are for connections, the rest for the server's own work.
+LimitNOFILE=65536
 
 [Install]
 WantedBy=$wanted

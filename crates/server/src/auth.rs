@@ -9,15 +9,21 @@
 //!   cookie; only its SHA-256 is stored.
 //! - State-changing requests must carry this site's `Origin`, which blocks
 //!   cross-site request forgery independently of the cookie policy.
+//! - A ceremony in progress is kept by the browser, not by the server
+//!   ([`Flows`]): anyone may start a sign-in, so nothing is remembered for
+//!   one until it has succeeded. There is nothing a stranger can fill up or
+//!   use up to keep the owner out.
 
 use crate::app::app;
+use crate::guard::PerMinute;
 use crate::http::{Api, ApiError, body, finish, param};
 use crate::store::{self, Login, Passkey, User};
 use crate::webauthn::{self, RelyingParty};
+use ring::hmac;
 use salvo::http::Method;
 use salvo::http::cookie::{Cookie, SameSite};
 use salvo::prelude::*;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use shepherd_protocol::{enc, now_ms};
 use std::collections::HashMap;
@@ -26,23 +32,111 @@ use std::sync::{Mutex, RwLock};
 const LOGIN_TTL_MS: i64 = 30 * 24 * 3600 * 1000;
 const FLOW_TTL_MS: i64 = 5 * 60 * 1000;
 const TOKEN_KEY: &str = "registration_token";
-/// Registration attempts allowed per minute, across all clients.
-const TOKEN_ATTEMPTS_PER_MINUTE: u32 = 10;
+/// Wrong registration tokens written to the security log per minute. The
+/// token itself needs no limit on guesses: it has 80 random bits.
+const LOGGED_REJECTIONS_PER_MINUTE: u32 = 10;
 
-enum FlowKind {
-    /// Creating a passkey for `user`; `new_user` when the account itself is new.
-    Register {
-        user: User,
-        new_user: bool,
-        needs_token: bool,
-    },
+/// What a ceremony is for. Each endpoint that finishes one accepts exactly
+/// its own kind.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "for", rename_all = "snake_case")]
+enum Purpose {
+    /// Signing in with a passkey.
     Login,
+    /// Creating a passkey for `user` with a registration token; `new_user`
+    /// when the account itself is new.
+    Register { user: User, new_user: bool },
+    /// Adding a passkey to the account of `user`, asked for by the sign-in
+    /// named `login` and only to be finished by it: when that sign-in ends,
+    /// so does what it started.
+    AddPasskey { user: User, login: String },
 }
 
+/// A ceremony in progress: what the server would have to remember between
+/// its start and its finish.
+#[derive(Serialize, Deserialize)]
 struct Flow {
-    challenge: [u8; 32],
-    kind: FlowKind,
+    /// base64url, 32 bytes.
+    challenge: String,
     expires_at: i64,
+    purpose: Purpose,
+}
+
+/// A flow that was opened: it is ours, in time and not used yet.
+#[derive(Debug)]
+struct OpenFlow {
+    challenge: [u8; 32],
+    expires_at: i64,
+    purpose: Purpose,
+}
+
+/// The ceremonies in progress — which the server does not keep. The flow
+/// handed to the browser *is* the state, sealed with a key only this
+/// process has, and comes back with the answer.
+///
+/// Anyone can ask to start a sign-in, any number of times. A table of
+/// started ceremonies therefore has to be bounded, and whatever bounds it
+/// (dropping the oldest, refusing the newest) is something a stranger can
+/// trigger to end the owner's sign-in. Remembering nothing leaves nothing
+/// to trigger. What *is* remembered is each flow that succeeded, until it
+/// would have expired, so that none can be used twice; only someone with a
+/// valid passkey or registration token can add to that.
+struct Flows {
+    /// Made at start-up: a restart ends the ceremonies in progress, as it
+    /// always did.
+    key: hmac::Key,
+    /// Challenges of the flows that were used, with when they expire.
+    spent: Mutex<HashMap<[u8; 32], i64>>,
+}
+
+impl Flows {
+    fn new() -> Flows {
+        Flows { key: hmac::Key::new(hmac::HMAC_SHA256, &enc::random::<32>()), spent: Mutex::new(HashMap::new()) }
+    }
+
+    /// Begin a ceremony: the flow to hand out and its challenge.
+    fn start(&self, purpose: Purpose) -> (String, [u8; 32]) {
+        self.start_until(purpose, now_ms() + FLOW_TTL_MS)
+    }
+
+    fn start_until(&self, purpose: Purpose, expires_at: i64) -> (String, [u8; 32]) {
+        let challenge = enc::random::<32>();
+        let flow = serde_json::to_vec(&Flow { challenge: enc::b64(&challenge), expires_at, purpose }).expect("a flow is plain data");
+        let seal = hmac::sign(&self.key, &flow);
+        (format!("{}.{}", enc::b64(&flow), enc::b64(seal.as_ref())), challenge)
+    }
+
+    /// Whatever is wrong with a flow, the answer is to start again.
+    fn expired() -> ApiError {
+        ApiError::bad("this sign-in attempt expired; please try again")
+    }
+
+    /// Read a flow that came back. Nothing in it is trusted before its seal
+    /// has been checked.
+    fn open(&self, sealed: &str) -> Result<OpenFlow, ApiError> {
+        let (flow, seal) = sealed.split_once('.').ok_or_else(Self::expired)?;
+        let (flow, seal) = (enc::unb64(flow).ok_or_else(Self::expired)?, enc::unb64(seal).ok_or_else(Self::expired)?);
+        hmac::verify(&self.key, &flow, &seal).map_err(|_| Self::expired())?;
+        let flow: Flow = serde_json::from_slice(&flow).map_err(|_| Self::expired())?;
+        let challenge: [u8; 32] = enc::unb64(&flow.challenge).and_then(|c| c.try_into().ok()).ok_or_else(Self::expired)?;
+        if flow.expires_at < now_ms() || self.spent.lock().unwrap().contains_key(&challenge) {
+            return Err(Self::expired());
+        }
+        Ok(OpenFlow { challenge, expires_at: flow.expires_at, purpose: flow.purpose })
+    }
+
+    /// Use a flow up, once what it was for has been verified and before
+    /// that takes effect. Fails when it was used already — also by a
+    /// request that is being handled at this very moment.
+    fn spend(&self, flow: &OpenFlow) -> Result<(), ApiError> {
+        let now = now_ms();
+        let mut spent = self.spent.lock().unwrap();
+        spent.retain(|_, expires_at| *expires_at >= now);
+        match spent.insert(flow.challenge, flow.expires_at) {
+            None => Ok(()),
+            Some(_) => Err(Self::expired()),
+        }
+    }
 }
 
 pub struct Auth {
@@ -52,9 +146,9 @@ pub struct Auth {
     /// Signals that logins were ended, to the long-lived responses that
     /// were opened with one (see [`Auth::ended`]).
     revoked: tokio::sync::watch::Sender<()>,
-    flows: Mutex<HashMap<String, Flow>>,
-    /// `(window start, attempts)` for the registration token.
-    attempts: Mutex<(i64, u32)>,
+    flows: Flows,
+    /// Budget for writing down wrong registration tokens.
+    rejections: PerMinute,
 }
 
 impl Auth {
@@ -64,8 +158,8 @@ impl Auth {
             secure,
             logins: RwLock::new(logins.into_iter().map(|l| (l.token_hash, l)).collect()),
             revoked: tokio::sync::watch::channel(()).0,
-            flows: Mutex::new(HashMap::new()),
-            attempts: Mutex::new((0, 0)),
+            flows: Flows::new(),
+            rejections: PerMinute::new(LOGGED_REJECTIONS_PER_MINUTE),
         }
     }
 
@@ -85,6 +179,12 @@ impl Auth {
     fn login(&self, req: &Request) -> Option<Login> {
         let login = self.logins.read().unwrap().get(&self.login_id(req)?).cloned()?;
         (login.expires_at >= now_ms()).then_some(login)
+    }
+
+    /// Whether a request is made with a valid login. Only looks: it does
+    /// not count as using the login.
+    pub fn signed_in(&self, req: &Request) -> bool {
+        self.login(req).is_some()
     }
 
     /// End every login `keep` does not want, here and now: requests with
@@ -133,41 +233,6 @@ impl Auth {
             app().hub.db.write_behind(move |c| store::login_touch(c, &hash, expires_at), |_| {});
         }
         Some(login.user_id)
-    }
-
-    fn start_flow(&self, kind: FlowKind) -> (String, [u8; 32]) {
-        let (id, challenge) = (enc::b64(&enc::random::<16>()), enc::random::<32>());
-        let now = now_ms();
-        let mut flows = self.flows.lock().unwrap();
-        flows.retain(|_, flow| flow.expires_at > now);
-        // Bound memory even if someone hammers the start endpoints — by
-        // dropping the oldest attempts, so that hammering cannot wipe out
-        // the sign-in a real person started a moment ago.
-        while flows.len() >= 1000 {
-            let Some(oldest) = flows.iter().min_by_key(|(_, flow)| flow.expires_at).map(|(id, _)| id.clone()) else { break };
-            flows.remove(&oldest);
-        }
-        flows.insert(id.clone(), Flow { challenge, kind, expires_at: now + FLOW_TTL_MS });
-        (id, challenge)
-    }
-
-    /// Flows are single use: taking one removes it.
-    fn take_flow(&self, id: &str) -> Result<Flow, ApiError> {
-        let flow = self.flows.lock().unwrap().remove(id).ok_or_else(|| ApiError::bad("this sign-in attempt expired; please try again"))?;
-        if flow.expires_at < now_ms() {
-            return Err(ApiError::bad("this sign-in attempt expired; please try again"));
-        }
-        Ok(flow)
-    }
-
-    fn allow_token_attempt(&self) -> bool {
-        let now = now_ms();
-        let mut attempts = self.attempts.lock().unwrap();
-        if now - attempts.0 > 60_000 {
-            *attempts = (now, 0);
-        }
-        attempts.1 += 1;
-        attempts.1 <= TOKEN_ATTEMPTS_PER_MINUTE
     }
 
     async fn sign_in(&self, res: &mut Response, user_id: &str, credential_id: &[u8], user_agent: &str) -> Result<(), ApiError> {
@@ -307,13 +372,14 @@ struct RegisterStart {
 async fn register_start(req: &mut Request) -> Api {
     let app = app();
     let input: RegisterStart = body(req).await?;
-    if !app.auth.allow_token_attempt() {
-        return Err(ApiError::too_many("too many attempts; wait a minute and try again"));
-    }
+    // Every token is checked, however many wrong ones came before: a limit
+    // on attempts would be one that a stranger can use up for the owner.
     let token = input.token.clone();
     let (valid, owner) = app.hub.db.read(move |c| Ok((token_matches(c, &token)?, store::owner(c)?))).await.map_err(ApiError::internal)?;
     if !valid {
-        app.hub.db.write_behind(|c| store::audit(c, "anonymous", "registration.rejected", "wrong or expired token"), |_| {});
+        if app.auth.rejections.allow() {
+            app.hub.db.write_behind(|c| store::audit(c, "anonymous", "registration.rejected", "wrong or expired token"), |_| {});
+        }
         return Err(ApiError::forbidden(
             "that registration token is not valid. It is printed in the server's terminal at start-up; `shepherd token` creates a new one.",
         ));
@@ -329,7 +395,7 @@ async fn register_start(req: &mut Request) -> Api {
     let user_id = user.id.clone();
     let exclude = app.hub.db.read(move |c| store::passkey_ids(c, &user_id)).await.map_err(ApiError::internal)?;
     let options_user = user.clone();
-    let (flow, challenge) = app.auth.start_flow(FlowKind::Register { user, new_user, needs_token: true });
+    let (flow, challenge) = app.auth.flows.start(Purpose::Register { user, new_user });
     Ok(json!({"flow": flow, "options": creation_options(&app.auth.rp, &options_user, &challenge, &exclude)}))
 }
 crate::endpoint!(register_start_handler => register_start);
@@ -345,16 +411,24 @@ struct RegisterFinish {
     label: String,
 }
 
-async fn finish_registration(req: &mut Request, res: &mut Response, sign_in: bool) -> Result<Value, ApiError> {
+/// Finish creating a passkey. Without `adding` this is a registration with
+/// a token, which also signs the new passkey's browser in; with it, the
+/// sign-in named by `adding` is adding a passkey to its account.
+async fn finish_registration(req: &mut Request, res: &mut Response, adding: Option<[u8; 32]>) -> Result<Value, ApiError> {
     let app = app();
     let input: RegisterFinish = body(req).await?;
-    let flow = app.auth.take_flow(&input.flow)?;
-    let FlowKind::Register { user, new_user, needs_token } = flow.kind else {
-        return Err(ApiError::bad("wrong kind of request"));
+    let flow = app.auth.flows.open(&input.flow)?;
+    let (user, new_user) = match (&flow.purpose, adding) {
+        (Purpose::Register { user, new_user }, None) => (user.clone(), *new_user),
+        // Only the sign-in that asked may finish, and it does so signed in.
+        (Purpose::AddPasskey { user, login }, Some(current)) if *login == enc::b64(&current) => (user.clone(), false),
+        _ => return Err(ApiError::bad("wrong kind of request")),
     };
+    let needs_token = adding.is_none();
     let client_data = enc::unb64(&input.client_data).ok_or("malformed client data")?;
     let attestation = enc::unb64(&input.attestation).ok_or("malformed attestation")?;
     let credential = webauthn::verify_registration(&app.auth.rp, &flow.challenge, &client_data, &attestation).map_err(ApiError::bad)?;
+    app.auth.flows.spend(&flow)?;
 
     let credential_id = credential.credential_id.clone();
     let passkey = Passkey {
@@ -393,7 +467,7 @@ async fn finish_registration(req: &mut Request, res: &mut Response, sign_in: boo
     if !stored {
         return Err(ApiError::forbidden("the registration token was already used or expired"));
     }
-    if sign_in {
+    if adding.is_none() {
         let agent = req.header::<String>("user-agent").unwrap_or_default();
         app.auth.sign_in(res, &user.id, &credential_id, &agent).await?;
     }
@@ -402,14 +476,15 @@ async fn finish_registration(req: &mut Request, res: &mut Response, sign_in: boo
 
 #[handler]
 pub async fn register_finish_handler(req: &mut Request, res: &mut Response) {
-    let result = finish_registration(req, res, true).await;
+    let result = finish_registration(req, res, None).await;
     finish(res, result);
 }
 
-/// Begin signing in. Uses discoverable credentials, so no username is needed.
+/// Begin signing in. Uses discoverable credentials, so no username is
+/// needed. Open to anyone, and so it stores nothing (see [`Flows`]).
 async fn login_start(_req: &mut Request) -> Api {
     let app = app();
-    let (flow, challenge) = app.auth.start_flow(FlowKind::Login);
+    let (flow, challenge) = app.auth.flows.start(Purpose::Login);
     Ok(json!({
         "flow": flow,
         "options": {
@@ -442,8 +517,8 @@ pub async fn login_finish_handler(req: &mut Request, res: &mut Response) {
 async fn login_finish(req: &mut Request, res: &mut Response) -> Api {
     let app = app();
     let input: LoginFinish = body(req).await?;
-    let flow = app.auth.take_flow(&input.flow)?;
-    if !matches!(flow.kind, FlowKind::Login) {
+    let flow = app.auth.flows.open(&input.flow)?;
+    if !matches!(flow.purpose, Purpose::Login) {
         return Err(ApiError::bad("wrong kind of request"));
     }
     let decode = |text: &str, what: &str| enc::unb64(text).ok_or_else(|| ApiError::bad(format!("malformed {what}")));
@@ -465,6 +540,8 @@ async fn login_finish(req: &mut Request, res: &mut Response) -> Api {
         // Configuration problems are worth showing; forgeries get no detail.
         if reason.contains("configured for") { ApiError::bad(reason) } else { denied() }
     })?;
+    // The assertion is good; it signs in once.
+    app.auth.flows.spend(&flow)?;
     let (user_id, used) = (passkey.user_id.clone(), credential_id.clone());
     app.hub
         .db
@@ -509,19 +586,22 @@ crate::endpoint!(passkeys_handler => passkeys);
 async fn passkey_add_start(req: &mut Request) -> Api {
     let app = app();
     let user_id = current_user(req)?;
+    let login = app.auth.login_id(req).ok_or_else(|| ApiError::unauthorized("sign in required"))?;
     let (owner, exclude) = app.hub.db.read(move |c| Ok((store::owner(c)?, store::passkey_ids(c, &user_id)?))).await.map_err(ApiError::internal)?;
     let user = owner.ok_or_else(|| ApiError::internal("no account"))?;
     let options_user = user.clone();
-    let (flow, challenge) = app.auth.start_flow(FlowKind::Register { user, new_user: false, needs_token: false });
+    let (flow, challenge) = app.auth.flows.start(Purpose::AddPasskey { user, login: enc::b64(&login) });
     Ok(json!({"flow": flow, "options": creation_options(&app.auth.rp, &options_user, &challenge, &exclude)}))
 }
 crate::endpoint!(passkey_add_start_handler => passkey_add_start);
 
 #[handler]
 pub async fn passkey_add_finish_handler(req: &mut Request, res: &mut Response) {
-    let result = match current_user(req) {
-        Ok(_) => finish_registration(req, res, false).await,
-        Err(e) => Err(e),
+    // The sign-in this request is made with, which has to be a valid one.
+    let login = app().auth.login(req).map(|login| login.token_hash);
+    let result = match login {
+        Some(login) => finish_registration(req, res, Some(login)).await,
+        None => Err(ApiError::unauthorized("sign in required")),
     };
     finish(res, result);
 }
@@ -586,6 +666,65 @@ mod tests {
     #[test]
     fn token_normalisation_forgives_typing() {
         assert_eq!(normalize_token(" ab1o-il0u  9zzz-0000 "), "AB10110V9ZZZ0000");
+    }
+
+    fn owner() -> User {
+        User { id: "usr_1".into(), name: "owner".into() }
+    }
+
+    #[test]
+    fn a_flow_is_kept_by_the_browser_and_only_ours_opens() {
+        let flows = Flows::new();
+        let (sealed, challenge) = flows.start(Purpose::AddPasskey { user: owner(), login: "abc".into() });
+        let flow = flows.open(&sealed).unwrap();
+        assert_eq!(flow.challenge, challenge);
+        assert!(matches!(&flow.purpose, Purpose::AddPasskey { user, login } if *user == owner() && login == "abc"));
+
+        // Another server's flow (or ours from before a restart) is not ours.
+        assert!(Flows::new().open(&sealed).is_err());
+        // Neither is one that was changed: here a sign-in is made into a registration.
+        let (login, _) = flows.start(Purpose::Login);
+        let (body, seal) = login.split_once('.').unwrap();
+        let forged = String::from_utf8(enc::unb64(body).unwrap())
+            .unwrap()
+            .replace(r#"{"for":"login"}"#, r#"{"for":"register","user":{"id":"usr_1","name":"x"},"new_user":true}"#);
+        assert!(forged.contains("register"), "{forged}");
+        assert!(flows.open(&format!("{}.{seal}", enc::b64(forged.as_bytes()))).is_err());
+        assert!(flows.open(&format!("{body}.{}", enc::b64(&[0; 32]))).is_err());
+        for garbage in ["", ".", "abc", "a.b.c", "!!.!!", &format!("{body}.")] {
+            assert!(flows.open(garbage).is_err(), "{garbage:?}");
+        }
+        // And one that is too old.
+        let (old, _) = flows.start_until(Purpose::Login, now_ms() - 1);
+        assert!(flows.open(&old).is_err());
+    }
+
+    #[test]
+    fn a_flow_is_used_once_and_starting_them_stores_nothing() {
+        let flows = Flows::new();
+        let (mine, _) = flows.start(Purpose::Login);
+        // Someone hammers the start of a sign-in while a real one is under way.
+        for _ in 0..5_000 {
+            flows.start(Purpose::Login);
+        }
+        assert!(flows.spent.lock().unwrap().is_empty(), "nothing is remembered for a ceremony that only started");
+        let flow = flows.open(&mine).expect("the real sign-in is still good");
+
+        // Opened twice before either is finished (two requests at once): one wins.
+        let again = flows.open(&mine).unwrap();
+        assert!(flows.spend(&flow).is_ok());
+        assert!(flows.spend(&again).is_err());
+        assert!(flows.open(&mine).is_err(), "and afterwards it does not even open");
+
+        // What is remembered goes when it would have expired anyway.
+        let (short, _) = flows.start_until(Purpose::Login, now_ms());
+        let short = flows.open(&short).unwrap();
+        flows.spend(&short).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let (next, _) = flows.start(Purpose::Login);
+        flows.spend(&flows.open(&next).unwrap()).unwrap();
+        let spent = flows.spent.lock().unwrap();
+        assert!(!spent.contains_key(&short.challenge) && spent.len() == 2, "{}", spent.len());
     }
 
     #[test]

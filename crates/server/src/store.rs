@@ -67,7 +67,7 @@ pub fn audit_recent(conn: &Connection, limit: u32) -> Sql<Vec<AuditRow>> {
 // users, passkeys, logins
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
 pub struct User {
     pub id: String,
     pub name: String,

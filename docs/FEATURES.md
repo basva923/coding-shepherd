@@ -294,7 +294,13 @@ here has an end-to-end test (named in brackets; `smoke` is
   this browser signed in with is marked [auth, settings, smoke].
 - Sign out every other browser at once [settings, smoke].
 - A sign-in that ends — here or from another browser — takes its open live
-  updates and voice conversation with it [auth, smoke].
+  updates and voice conversation with it, and adding a passkey it had begun
+  [auth, smoke].
+- Nobody who has not signed in can keep the owner or the workers out: wrong
+  registration tokens and started sign-ins use nothing up, requests that
+  stall are ended, connections are bounded below what the process may
+  open, and idle sockets on the worker link make room for newcomers
+  [smoke].
 - Security log of sign-ins, rejected attempts, passkeys, enrollments, join
   keys, workers removed and uninstalled, agent sign-ins and updates, settings, skills
   and updates [settings, smoke].

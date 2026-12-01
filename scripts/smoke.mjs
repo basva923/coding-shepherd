@@ -104,6 +104,46 @@ async function startIn(dir, body, workerId) {
   return api('POST', '/api/sessions', { backend: 'mock', project_id: project.id, ...body });
 }
 
+/**
+ * Open the worker link the way a program does (no Origin) and say nothing.
+ * `said()` is what the server sent so far; `closed` whether it hung up.
+ */
+function silentWorkerSocket() {
+  return new Promise((resolve) => {
+    const state = { text: '', closed: false, socket: null, said: () => state.text, end: () => state.socket?.destroy() };
+    const req = http.get(`${URL_BASE}/api/worker/ws`, { headers: { connection: 'Upgrade', upgrade: 'websocket', 'sec-websocket-version': '13', 'sec-websocket-key': crypto.randomBytes(16).toString('base64') } });
+    req.on('upgrade', (_res, socket, head) => {
+      state.socket = socket;
+      state.text += head.toString('latin1');
+      socket.on('data', (data) => { state.text += data.toString('latin1'); });
+      socket.on('close', () => { state.closed = true; });
+      socket.on('error', () => { state.closed = true; });
+      resolve(state);
+    });
+    req.on('response', () => { state.closed = true; resolve(state); });
+    req.on('error', () => { state.closed = true; resolve(state); });
+  });
+}
+
+/**
+ * A request to a sign-in endpoint that announces a body and never sends it.
+ * Resolves with the status line and how long the server kept the connection.
+ */
+function stalledRequest(give = 40_000) {
+  return new Promise((resolve) => {
+    const started = Date.now();
+    const { hostname, port } = new URL(URL_BASE);
+    const socket = net.connect(Number(port), hostname);
+    let answer = '';
+    const done = (open) => resolve({ status: Number(answer.split(' ')[1] || 0), seconds: (Date.now() - started) / 1000, open });
+    socket.on('connect', () => socket.write(`POST /api/auth/login/finish HTTP/1.1\r\nHost: ${hostname}\r\nOrigin: ${origin}\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n{`));
+    socket.on('data', (data) => { answer += data.toString('latin1'); });
+    socket.on('close', () => done(false));
+    socket.on('error', () => done(false));
+    setTimeout(() => { done(true); socket.destroy(); }, give);
+  });
+}
+
 /** A request with a raw body (uploads) or a raw answer (downloads). */
 async function raw(method, pathname, body) {
   const headers = { origin, cookie };
@@ -197,21 +237,36 @@ check(!res.headers.get('strict-transport-security'), 'plain HTTP on localhost do
   check(status === 403, 'a browser cannot open the worker link', String(status));
 }
 
+// Sent now, looked at in "sign-ins" below: the server has to end it by itself.
+const stalled = stalledRequest();
+
 const passkey = new Passkey();
 if (res.json.setup_needed) {
   check(TOKEN !== '', 'SHEPHERD_TOKEN provided for first registration');
   check((await api('POST', '/api/auth/register/start', { token: 'AAAA-AAAA-AAAA-AAAA', name: 'x' })).status === 403, 'a wrong registration token is refused');
+  // Anyone can send wrong tokens; that must not use up the owner's chance to send the right one.
+  const wrong = await Promise.all(Array.from({ length: 40 }, () => api('POST', '/api/auth/register/start', { token: 'BBBB-BBBB-BBBB-BBBB', name: 'x' })));
+  check(wrong.every((r) => r.status === 403), 'and so is every further one', wrong.map((r) => r.status).join(' '));
   check((await api('POST', '/api/auth/register/start', { token: TOKEN, name: 'smoke' }, { origin: 'https://evil.example' })).status === 403, 'cross-site POST is refused');
 
   res = await api('POST', '/api/auth/register/start', { token: TOKEN, name: 'Smoke Tester' });
-  check(res.status === 200 && res.json.options.rp.id === rpId, 'registration ceremony starts with the right token');
+  check(res.status === 200 && res.json.options.rp.id === rpId, 'registration ceremony starts with the right token, however many wrong ones came before', JSON.stringify(res.json));
   const phished = await api('POST', '/api/auth/register/finish', { flow: res.json.flow, token: TOKEN, ...passkey.create(res.json.options, 'https://evil.example'), label: 'x' });
   check(phished.status === 400 && /evil\.example/.test(phished.json.error), 'a credential created on another origin is refused');
-  check((await api('POST', '/api/auth/register/finish', { flow: res.json.flow, token: TOKEN, ...passkey.create(res.json.options), label: 'x' })).status === 400, 'a ceremony cannot be replayed');
+  {
+    // A ceremony belongs to this server and is what the server made it.
+    const [flowBody, seal] = res.json.flow.split('.');
+    const edited = b64(Buffer.from(flowBody, 'base64url').toString().replace('"new_user":true', '"new_user":false'));
+    const changed = await api('POST', '/api/auth/register/finish', { flow: `${edited}.${seal}`, token: TOKEN, ...passkey.create(res.json.options), label: 'x' });
+    check(edited !== flowBody && changed.status === 400 && /expired/.test(changed.json.error), 'a ceremony that was tampered with is refused', JSON.stringify(changed.json));
+    const login = await api('POST', '/api/auth/login/start', {});
+    check((await api('POST', '/api/auth/register/finish', { flow: login.json.flow, token: TOKEN, ...passkey.create(login.json.options), label: 'x' })).status === 400, 'a sign-in ceremony cannot register a passkey');
+  }
 
-  res = await api('POST', '/api/auth/register/start', { token: TOKEN, name: 'Smoke Tester' });
-  res = await api('POST', '/api/auth/register/finish', { flow: res.json.flow, token: TOKEN, ...passkey.create(res.json.options), label: 'software key' });
+  const registration = { flow: res.json.flow, token: TOKEN, ...passkey.create(res.json.options), label: 'software key' };
+  res = await api('POST', '/api/auth/register/finish', registration);
   check(res.status === 200 && cookie.includes('shepherd_session='), 'passkey registered and signed in', JSON.stringify(res.json));
+  check((await api('POST', '/api/auth/register/finish', registration, { keepCookie: true })).status === 400, 'a ceremony cannot be replayed');
   check((await api('POST', '/api/auth/register/start', { token: TOKEN, name: 'again' })).status === 403, 'the registration token is single use');
 
   await api('POST', '/api/auth/logout');
@@ -226,8 +281,12 @@ if (res.json.setup_needed) {
   const forged = { ...assertion, signature: b64(crypto.randomBytes(70)) };
   check((await api('POST', '/api/auth/login/finish', { flow: res.json.flow, ...forged })).status === 401, 'a forged signature cannot sign in');
   res = await api('POST', '/api/auth/login/start', {});
-  res = await api('POST', '/api/auth/login/finish', { flow: res.json.flow, ...passkey.get(res.json.options) });
-  check(res.status === 200 && cookie !== '', 'the passkey signs in');
+  // Anyone may start sign-ins, as many as they like. That must not end this one.
+  for (let i = 0; i < 6; i++) await Promise.all(Array.from({ length: 250 }, () => api('POST', '/api/auth/login/start', {})));
+  const signIn = { flow: res.json.flow, ...passkey.get(res.json.options) };
+  res = await api('POST', '/api/auth/login/finish', signIn);
+  check(res.status === 200 && cookie !== '', 'the passkey signs in, whatever number of sign-ins strangers started meanwhile', JSON.stringify(res.json));
+  check((await api('POST', '/api/auth/login/finish', signIn, { keepCookie: true })).status === 400, 'a sign-in cannot be replayed');
 } else {
   console.log('  (an account already exists; set SHEPHERD_COOKIE to reuse a login)');
   cookie = process.env.SHEPHERD_COOKIE || '';
@@ -938,6 +997,70 @@ console.log('sign-ins');
   check((await api('GET', '/api/bootstrap')).status === 401, 'the other browser is signed out');
   cookie = mine;
   check((await api('GET', '/api/bootstrap')).status === 200, 'this one stays signed in');
+}
+{
+  // Adding a passkey belongs to the sign-in that asked for it, and ends with it.
+  const mine = cookie;
+  res = await api('POST', '/api/auth/login/start', {}, { anonymous: true });
+  cookie = '';
+  await api('POST', '/api/auth/login/finish', { flow: res.json.flow, ...passkey.get(res.json.options) });
+  const other = cookie;
+  res = await api('POST', '/api/auth/passkeys/start', {});
+  const second = new Passkey();
+  const adding = { flow: res.json.flow, ...second.create(res.json.options), label: 'second key' };
+  check(res.status === 200 && (await api('POST', '/api/auth/register/finish', adding, { anonymous: true, keepCookie: true })).status === 400, 'nobody without the sign-in can finish adding a passkey');
+  cookie = mine;
+  check((await api('POST', '/api/auth/passkeys/finish', adding)).status === 400, 'nor can another sign-in');
+  cookie = other;
+  await api('POST', '/api/auth/logout');
+  cookie = other;
+  check((await api('POST', '/api/auth/passkeys/finish', adding)).status === 401, 'nor the sign-in itself once it was ended');
+  cookie = '';
+  const late = await api('POST', '/api/auth/register/finish', adding, { keepCookie: true });
+  check(late.status === 400 && !late.headers.get('set-cookie'), 'and what it started gives no way back in', `${late.status}`);
+  cookie = mine;
+  check((await api('GET', '/api/auth/passkeys')).json.passkeys.length === 1, 'no passkey was added by any of that');
+
+  // The sign-in that asks, adds: once.
+  res = await api('POST', '/api/auth/passkeys/start', {});
+  const added = { flow: res.json.flow, ...second.create(res.json.options), label: 'second key' };
+  check((await api('POST', '/api/auth/passkeys/finish', added)).status === 200 && cookie === mine, 'the sign-in that asked adds the passkey');
+  check((await api('POST', '/api/auth/passkeys/finish', added)).status === 400, 'once');
+  res = await api('GET', '/api/auth/passkeys');
+  const extra = res.json.passkeys.find((p) => p.name === 'second key');
+  check(res.json.passkeys.length === 2 && extra && (await api('DELETE', `/api/auth/passkeys/${extra.id}`)).status === 200, 'and can remove it again');
+}
+{
+  // What a stranger sends and then leaves hanging does not stay.
+  const hung = await stalled;
+  check(!hung.open && hung.status === 408 && hung.seconds < 25, 'a request whose body never arrives is ended by the server', JSON.stringify(hung));
+  // Many of them at once do not add up either: the ones that waited longest
+  // make room, and everyone else is served as if nothing was going on.
+  const many = Array.from({ length: 200 }, () => stalledRequest(3000));
+  await sleep(1000);
+  const before = Date.now();
+  res = await api('POST', '/api/auth/register/start', { token: 'CCCC-CCCC-CCCC-CCCC', name: 'x' }, { anonymous: true });
+  check(res.status === 403 && Date.now() - before < 1000, 'while hundreds of such requests are held, others are answered at once', `${res.status} after ${Date.now() - before} ms`);
+  const held = await Promise.all(many);
+  const ended = held.filter((h) => !h.open && h.status === 408).length;
+  check(ended >= 130 && ended <= 140 && held.length - ended <= 64, 'and all but a bounded number were ended at once', `${ended} of ${held.length}`);
+
+  // The worker link has a bounded number of places for sockets that have not
+  // said who they are. Taking them all keeps nobody out: the newcomer gets
+  // the place of whoever was silent longest.
+  const silent = [];
+  for (let i = 0; i < 300; i++) silent.push(await silentWorkerSocket());
+  await sleep(300);
+  const greeted = silent.filter((s) => s.said().includes('"challenge"')).length;
+  const displaced = silent.filter((s) => s.closed);
+  check(greeted === 300 && displaced.length >= 30 && displaced.length <= 60 && displaced.every((s) => s.said().includes('busy')), 'silent sockets on the worker link make room for newcomers', `greeted ${greeted}, displaced ${displaced.length}`);
+  check(silent.slice(0, displaced.length).every((s) => s.closed) && !silent.at(-1).closed, 'the ones that waited longest first');
+  silent.forEach((s) => s.end());
+  await sleep(200);
+  const fresh = await silentWorkerSocket();
+  await sleep(200);
+  check(!fresh.closed && fresh.said().includes('"challenge"') && !fresh.said().includes('busy'), 'and the link is as open as before');
+  fresh.end();
 }
 
 console.log('updates');

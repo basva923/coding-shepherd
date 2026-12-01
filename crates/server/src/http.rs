@@ -1,5 +1,7 @@
 //! Small helpers shared by the HTTP handlers.
 
+use crate::app::app;
+use crate::guard::{self, Places};
 use salvo::http::StatusCode;
 use salvo::prelude::*;
 use serde::de::DeserializeOwned;
@@ -67,8 +69,31 @@ pub fn finish(res: &mut Response, result: Api) {
     }
 }
 
+/// The requests of strangers whose body has not arrived yet.
+static STRANGER_BODIES: Places = Places::new(guard::STRANGER_BODIES);
+
+/// Read a JSON request body. It has to be there within a deadline, and
+/// someone who has not signed in also waits in one of a few places, which
+/// go to newcomers when all are taken: the sign-in endpoints read bodies
+/// from anyone, and a body that is announced and never sent must not be a
+/// way to hold on to connections. This is decided here, not per endpoint,
+/// so an endpoint added later cannot forget it.
 pub async fn body<T: DeserializeOwned>(req: &mut Request) -> Result<T, ApiError> {
-    req.parse_json_with_max_size(MAX_JSON_BODY).await.map_err(|e| ApiError::bad(format!("invalid request body: {e}")))
+    let place = (!app().auth.signed_in(req)).then(|| STRANGER_BODIES.take());
+    let displaced = async {
+        match &place {
+            Some(place) => place.lost().await,
+            None => std::future::pending().await,
+        }
+    };
+    let arrived = tokio::select! {
+        parsed = tokio::time::timeout(guard::BODY_DEADLINE, req.parse_json_with_max_size(MAX_JSON_BODY)) => parsed.ok(),
+        _ = displaced => None,
+    };
+    match arrived {
+        Some(parsed) => parsed.map_err(|e| ApiError::bad(format!("invalid request body: {e}"))),
+        None => Err(ApiError { status: StatusCode::REQUEST_TIMEOUT, message: "the request took too long to arrive".into() }),
+    }
 }
 
 pub fn param(req: &Request, name: &str) -> Result<String, ApiError> {

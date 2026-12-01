@@ -2,13 +2,12 @@
 //! (Browsers get their live updates as an event stream, see [`crate::live`].)
 
 use crate::app::app;
+use crate::guard::{PerMinute, Places};
 use crate::store::{self, WorkerRow};
 use futures_util::{SinkExt, StreamExt};
 use salvo::prelude::*;
 use salvo::websocket::{Message, WebSocket, WebSocketUpgrade};
 use shepherd_protocol::{PROTOCOL_VERSION, ToServer, ToWorker, enc, now_ms, sign};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -20,46 +19,20 @@ const PING_EVERY: Duration = Duration::from_secs(25);
 const WORKER_MAX_MESSAGE: usize = 8 * 1024 * 1024;
 /// The first message only describes the machine; anything bigger is not a worker.
 const MAX_HANDSHAKE_MESSAGE: usize = 256 * 1024;
-/// Sockets that may be in the handshake at once. The endpoint is open to
-/// anyone who can reach the server, so what a stranger can hold is bounded.
-const MAX_HANDSHAKES: usize = 32;
 /// Rejected handshakes written to the security log per minute; a flood of
 /// them must not become a flood of log entries.
 const LOGGED_REJECTIONS_PER_MINUTE: u32 = 20;
 
-static HANDSHAKES: AtomicUsize = AtomicUsize::new(0);
-static REJECTIONS: Mutex<(i64, u32)> = Mutex::new((0, 0));
-
-/// Releases a place among the handshakes when it is over, however it ends.
-struct HandshakeSlot;
-
-impl HandshakeSlot {
-    fn take() -> Option<HandshakeSlot> {
-        // Take a place, and give it back at once when there was none.
-        if HANDSHAKES.fetch_add(1, Ordering::SeqCst) < MAX_HANDSHAKES {
-            Some(HandshakeSlot)
-        } else {
-            HANDSHAKES.fetch_sub(1, Ordering::SeqCst);
-            None
-        }
-    }
-}
-
-impl Drop for HandshakeSlot {
-    fn drop(&mut self) {
-        HANDSHAKES.fetch_sub(1, Ordering::SeqCst);
-    }
-}
+/// The sockets that have not said who they are. The endpoint is open to
+/// anyone who can reach the server, so what a stranger can hold is bounded
+/// — and held only until someone else needs it: when all places are taken,
+/// a newcomer gets the place of whoever has been silent longest.
+static SILENT: Places = Places::new(crate::guard::SILENT_WORKER_SOCKETS);
+static REJECTIONS: PerMinute = PerMinute::new(LOGGED_REJECTIONS_PER_MINUTE);
 
 /// Whether one more rejection may be written to the security log.
 fn log_rejection() -> bool {
-    let mut window = REJECTIONS.lock().unwrap();
-    let minute = now_ms() / 60_000;
-    if window.0 != minute {
-        *window = (minute, 0);
-    }
-    window.1 += 1;
-    window.1 <= LOGGED_REJECTIONS_PER_MINUTE
+    REJECTIONS.allow()
 }
 
 // ---------------------------------------------------------------------------
@@ -132,15 +105,29 @@ enum Peer {
     Removed { worker_id: String, nonce: Vec<u8> },
 }
 
+/// Challenge whoever connected and wait for what it says first. Until then
+/// it is one of the silent, and may have to make room for a newcomer.
+async fn greet(socket: &mut WebSocket, server_nonce: &[u8; 32]) -> Option<ToServer> {
+    let place = SILENT.take();
+    let challenge = ToWorker::Challenge { nonce: enc::b64(server_nonce), protocol: PROTOCOL_VERSION, version: env!("CARGO_PKG_VERSION").into() };
+    let answered = tokio::select! {
+        first = async { if send(socket, &challenge).await { first_message(socket).await } else { None } } => Ok(first),
+        _ = place.lost() => Err(()),
+    };
+    match answered {
+        Ok(first) => first,
+        Err(()) => {
+            reject(socket, "the server is busy; try again in a moment").await;
+            None
+        }
+    }
+}
+
 /// Authenticate (or enroll) the worker.
 async fn handshake(socket: &mut WebSocket, peer: &str) -> Option<Peer> {
     let hub = &app().hub;
     let server_nonce = enc::random::<32>();
-    let challenge = ToWorker::Challenge { nonce: enc::b64(&server_nonce), protocol: PROTOCOL_VERSION, version: env!("CARGO_PKG_VERSION").into() };
-    if !send(socket, &challenge).await {
-        return None;
-    }
-    match first_message(socket).await? {
+    match greet(socket, &server_nonce).await? {
         ToServer::Enroll { code, name, public_key, nonce, info, projects } => {
             let (Some(key), Some(nonce)) = (enc::unb64(&public_key).filter(|k| k.len() == 32), enc::unb64(&nonce)) else {
                 reject(socket, "malformed enrollment").await;
@@ -229,14 +216,8 @@ async fn handshake(socket: &mut WebSocket, peer: &str) -> Option<Peer> {
 
 async fn worker_socket(mut socket: WebSocket, peer: String) {
     let hub = &app().hub;
-    // One deadline for the whole handshake, and a bounded number of them.
-    let authenticated = {
-        let Some(_slot) = HandshakeSlot::take() else {
-            reject(&mut socket, "the server is busy; try again in a moment").await;
-            return;
-        };
-        tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake(&mut socket, &peer)).await.ok().flatten()
-    };
+    // One deadline for the whole handshake, whatever the other side does.
+    let authenticated = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake(&mut socket, &peer)).await.ok().flatten();
     let ready = |worker_id: &str, nonce: &[u8], resume| ToWorker::Ready {
         worker_id: worker_id.to_owned(),
         server_key: enc::b64(&hub.identity.public_key()),

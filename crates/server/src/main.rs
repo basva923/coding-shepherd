@@ -7,6 +7,7 @@ mod auth;
 mod cbor;
 mod db;
 mod files;
+mod guard;
 mod http;
 mod hub;
 mod install;
@@ -326,7 +327,8 @@ async fn serve(options: HashMap<String, String>) -> Result<(), String> {
     }
     println!();
 
-    let server = Server::new(acceptor);
+    // Deadlines for every connection and a bound on how many there are.
+    let server = Server::new(acceptor).fuse_config(guard::connection_timeouts()).max_connections(guard::max_connections());
     let handle = server.handle();
     tokio::spawn(async move {
         use tokio::signal::unix::{SignalKind, signal};
