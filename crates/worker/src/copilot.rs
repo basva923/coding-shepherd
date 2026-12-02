@@ -1695,7 +1695,9 @@ mod tests {
 
     /// A stand-in for the CLI: says the version in `<dir>/version`, writes
     /// down how it was started, and answers `status.get` with the version it
-    /// was asked to run (else the one "in the program", 1.0.0).
+    /// was asked to run (else the one "in the program", 1.0.0). It then
+    /// reads until it is ended, with its output still open: closing that is
+    /// how a process is seen to have stopped.
     fn fake_cli(dir: &std::path::Path, rejects_flag: bool) -> String {
         use std::os::unix::fs::PermissionsExt;
         let path = dir.join("copilot");
@@ -1709,7 +1711,7 @@ mod tests {
              dd bs=1 count=\"$length\" of=/dev/null 2>/dev/null\n\
              body='{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"version\":\"'$v'\"}}}}'\n\
              printf 'Content-Length: %d\\r\\n\\r\\n%s' ${{#body}} \"$body\"\n\
-             exec cat > /dev/null\n",
+             exec dd of=/dev/null 2>/dev/null\n",
             dir.display()
         );
         // Written by another process: a file this one has open for writing

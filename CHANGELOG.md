@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.10.1] - 2026-12-02
+
 ### Fixed
 
 - **Thoughts stay where they were thought.** While an agent worked, what it
