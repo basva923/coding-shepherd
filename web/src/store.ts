@@ -22,7 +22,18 @@ export interface Trace {
   complete: boolean;
   loading: boolean;
   /** Text still streaming in, keyed by message / reasoning / tool-call / side-question id. */
-  streaming: { assistant: Record<string, string>; reasoning: Record<string, string>; tool: Record<string, string>; aside: Record<string, string> };
+  streaming: {
+    assistant: Record<string, string>;
+    reasoning: Record<string, string>;
+    tool: Record<string, string>;
+    aside: Record<string, string>;
+    /**
+     * Where each message and reasoning preview belongs in the trace: the
+     * sequence number of the last event there was when its text began, by
+     * `previewKey`. What is stored later comes after it.
+     */
+    after: Record<string, number>;
+  };
   /** What the agent says it is doing right now. */
   intent: string;
 }
@@ -247,12 +258,15 @@ export function setTimezone(timezone: string) {
 
 // ---- traces ----------------------------------------------------------------------
 
-const emptyTrace = (): Trace => ({ events: [], complete: false, loading: false, streaming: { assistant: {}, reasoning: {}, tool: {}, aside: {} }, intent: '' });
+const emptyTrace = (): Trace => ({ events: [], complete: false, loading: false, streaming: { assistant: {}, reasoning: {}, tool: {}, aside: {}, after: {} }, intent: '' });
 
 function updateTrace(sessionId: string, change: (trace: Trace) => Trace) {
   const current = state.traces[sessionId] ?? emptyTrace();
   set({ traces: { ...state.traces, [sessionId]: change(current) } });
 }
+
+/** The name a streamed preview has in `streaming.after` (and on screen). */
+export const previewKey = (bucket: 'assistant' | 'reasoning', id: string) => `${bucket === 'assistant' ? 'sa' : 'sr'}${id}`;
 
 /**
  * Merge events into a trace. Batches can arrive in any order (a live event
@@ -280,13 +294,28 @@ export function mergeEvents(trace: Trace, incoming: TraceEvent[]): Trace {
     reasoning: { ...trace.streaming.reasoning },
     tool: { ...trace.streaming.tool },
     aside: { ...trace.streaming.aside },
+    after: { ...trace.streaming.after },
   };
+  const close = (bucket: 'assistant' | 'reasoning', id: string) => {
+    delete streaming[bucket][id];
+    delete streaming.after[previewKey(bucket, id)];
+  };
+  // A preview that began before any of the trace was here follows what the
+  // first page holds: that page is older than the text that is streaming.
+  if (last === 0) for (const key of Object.keys(streaming.after)) streaming.after[key] = events[events.length - 1]!.seq;
   let intent = trace.intent;
   for (const event of added) {
     if (event.seq <= last) continue; // history being filled in, not news
     // The complete item replaces its streamed preview.
-    if (event.kind === 'assistant') delete streaming.assistant[event.data.id];
-    if (event.kind === 'reasoning') delete streaming.reasoning[event.data.id];
+    if (event.kind === 'assistant') close('assistant', event.data.id);
+    if (event.kind === 'reasoning') {
+      close('reasoning', event.data.id);
+      // An agent may store a thought under another name than it streamed it
+      // with (Copilot, when the thought comes with the message): the text
+      // tells which preview it was (a preview may hold only the end of it).
+      const stored = String(event.data.text ?? '').trim();
+      for (const [id, text] of Object.entries(streaming.reasoning)) if (text.trim() && stored.endsWith(text.trim())) close('reasoning', id);
+    }
     if (event.kind === 'tool_end') delete streaming.tool[event.data.id];
     if (event.kind === 'aside_done') delete streaming.aside[event.data.id];
     // A side question is answered next to the turn, so the end of a turn leaves it alone.
@@ -294,6 +323,7 @@ export function mergeEvents(trace: Trace, incoming: TraceEvent[]): Trace {
       streaming.assistant = {};
       streaming.reasoning = {};
       streaming.tool = {};
+      streaming.after = {};
       intent = '';
     }
   }
@@ -307,7 +337,11 @@ function applyLive(trace: Trace, kind: string, data: Record<string, any>): Trace
     // A recap repeats what was streamed: only news to a tab that missed it.
     if (data.recap && current.length >= (data.text ?? '').length) return trace;
     const next = (data.recap ? data.text : current + (data.text ?? '')).slice(-20000);
-    return { ...trace, streaming: { ...trace.streaming, [bucket]: { ...trace.streaming[bucket], [data.id]: next } } };
+    let after = trace.streaming.after;
+    if ((bucket === 'assistant' || bucket === 'reasoning') && !(data.id in trace.streaming[bucket])) {
+      after = { ...after, [previewKey(bucket, data.id)]: trace.events[trace.events.length - 1]?.seq ?? 0 };
+    }
+    return { ...trace, streaming: { ...trace.streaming, after, [bucket]: { ...trace.streaming[bucket], [data.id]: next } } };
   };
   switch (kind) {
     case 'assistant_delta':

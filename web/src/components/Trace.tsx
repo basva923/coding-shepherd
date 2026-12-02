@@ -7,7 +7,7 @@ import { api } from '../api';
 import { clock, duration, filePath, isActive, navigate, sessionPath, useNow } from '../lib';
 import { FileLinks, Markdown } from '../markdown';
 import { parseReference, REVIEW_HEADING } from '../review';
-import { attempt, type Trace as TraceData } from '../store';
+import { attempt, previewKey, type Trace as TraceData } from '../store';
 import type { Session, TraceEvent } from '../types';
 import { Button, Icon, IconButton, Spinner, type IconName } from '../ui';
 import { speak } from '../voice';
@@ -73,7 +73,22 @@ function buildItems(trace: TraceData, full: boolean): Item[] {
     if (event.kind === 'question_done') answers.set(event.data.id, event.data.answer);
     if (event.kind === 'aside_done') asides.set(event.data.id, { text: event.data.text ?? undefined, error: event.data.error ?? undefined });
   }
+  // Text that is still streaming in stands where it began: after the events
+  // there were then, before what was stored since (a thought between two tool
+  // calls stays between them).
+  const previews: { after: number; item: Item }[] = [];
+  for (const [id, text] of Object.entries(trace.streaming.reasoning)) {
+    const key = previewKey('reasoning', id);
+    previews.push({ after: trace.streaming.after[key] ?? Infinity, item: { type: 'reasoning', key, text, streaming: true } });
+  }
+  for (const [id, text] of Object.entries(trace.streaming.assistant)) {
+    const key = previewKey('assistant', id);
+    if (text) previews.push({ after: trace.streaming.after[key] ?? Infinity, item: { type: 'assistant', key, text, streaming: true } });
+  }
+  previews.sort((a, b) => a.after - b.after);
+  let placed = 0;
   for (const event of trace.events) {
+    for (; placed < previews.length && previews[placed]!.after < event.seq; placed++) items.push(previews[placed]!.item);
     const key = `e${event.seq}`;
     const d = event.data;
     switch (event.kind) {
@@ -124,8 +139,15 @@ function buildItems(trace: TraceData, full: boolean): Item[] {
     }
     if (full && BOOKKEEPING.has(event.kind)) items.push({ type: 'raw', key: `${key}r`, event });
   }
-  for (const [id, text] of Object.entries(trace.streaming.reasoning)) items.push({ type: 'reasoning', key: `sr${id}`, text, streaming: true });
-  for (const [id, text] of Object.entries(trace.streaming.assistant)) if (text) items.push({ type: 'assistant', key: `sa${id}`, text, streaming: true });
+  for (; placed < previews.length; placed++) items.push(previews[placed]!.item);
+  // A thought that something stored has followed is no longer being thought.
+  let followed = false;
+  for (let index = items.length - 1; index >= 0; index--) {
+    const item = items[index]!;
+    const preview = (item.type === 'reasoning' || item.type === 'assistant') && item.streaming;
+    if (item.type === 'reasoning' && preview && followed) items[index] = { ...item, streaming: false };
+    if (!preview && item.type !== 'raw' && item.type !== 'note') followed = true;
+  }
   return items;
 }
 

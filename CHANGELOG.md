@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **Thoughts stay where they were thought.** While an agent worked, what it
+  was thinking collected at the bottom of the conversation, below the tool
+  calls that came after it, and with GitHub Copilot a thought could be there
+  twice. A thought now stays between the tool calls it came between.
+
 ## [0.10.0] - 2026-12-01
 
 ### Added

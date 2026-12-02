@@ -101,6 +101,16 @@ export async function openSession(page: Page, id: string, view: '' | 'files' | '
 }
 
 /** The message box of the open conversation. */
+/** What a session's trace shows, from top to bottom: 'user', 'reasoning', 'tools', 'question', … */
+export async function traceOrder(page: Page): Promise<string[]> {
+  return page.evaluate(() =>
+    [...document.querySelectorAll('.msg-user, .msg-assistant, .reasoning, .tools, .tcard')].map((element) => {
+      if (element.classList.contains('tcard')) return 'card';
+      return ['msg-user', 'msg-assistant', 'reasoning', 'tools'].find((name) => element.classList.contains(name))!.replace('msg-', '');
+    }),
+  );
+}
+
 export const composer = (page: Page) => page.getByRole('textbox', { name: 'Message', exact: true });
 
 export async function send(page: Page, text: string) {

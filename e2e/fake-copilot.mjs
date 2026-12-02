@@ -60,10 +60,27 @@ const methods = {
   'session.send': ({ sessionId, prompt }) => {
     const servers = sessions.get(sessionId);
     if (!servers) throw new Error('unknown session');
-    setTimeout(() => {
-      emit(sessionId, 'assistant.turn_start', {});
+    const reply = () => {
       emit(sessionId, 'assistant.message', { messageId: `m${Date.now()}`, content: `Copilot heard: ${prompt.split('\n')[0]} (servers: ${servers.join(', ')})` });
       emit(sessionId, 'session.idle', {});
+    };
+    setTimeout(() => {
+      emit(sessionId, 'assistant.turn_start', {});
+      if (!prompt.includes('think')) return reply();
+      // Thoughts between tool calls, as the CLI sends them: streamed under
+      // the thought's own id, then whole with the message that asks for the
+      // tool, then once more as an event of their own.
+      ['list', 'read'].forEach((step, index) => {
+        const [reasoningId, messageId, toolCallId] = [`r${index}`, `think${index}`, `call${index}`];
+        const thought = `I should ${step} the files first.`;
+        for (const word of thought.split(/(?<= )/)) emit(sessionId, 'assistant.reasoning_delta', { reasoningId, deltaContent: word });
+        emit(sessionId, 'assistant.message', { messageId, content: '', reasoningText: thought, toolRequests: [{ toolCallId, name: 'bash' }] });
+        emit(sessionId, 'assistant.reasoning', { reasoningId, content: thought });
+        emit(sessionId, 'tool.execution_start', { toolCallId, toolName: 'bash', arguments: { command: `${step} files` } });
+        emit(sessionId, 'tool.execution_complete', { toolCallId, success: true, result: { content: 'ok' } });
+      });
+      // The turn stays open for a while: what is on screen meanwhile is the test.
+      setTimeout(reply, 4000);
     }, 50);
     return { messageId: 'm' };
   },

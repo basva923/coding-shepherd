@@ -2,7 +2,7 @@
 // questions, settings and housekeeping.
 import path from 'node:path';
 import { expect, test } from '@playwright/test';
-import { api, composer, makeRepo, openSession, send, startSession, waitForState } from '../support';
+import { api, composer, makeRepo, openSession, send, startSession, traceOrder, waitForState } from '../support';
 
 test.describe('sessions', () => {
   let repo = '';
@@ -262,6 +262,35 @@ test.describe('sessions', () => {
     await expect(page.locator('.tool-output')).toContainText('total 0');
     await page.locator('.reasoning button').click();
     await expect(page.locator('.reasoning-body')).toContainText('I will look around');
+  });
+
+  test('thoughts stay between the tool calls they came between', async ({ page, request }) => {
+    // Three thoughts, each before a tool call: one stored as it was streamed,
+    // one stored under another name, one never stored. Then a question, so
+    // that the turn stays open.
+    const session = await startSession(request, { cwd: repo, prompt: 'hold on', title: 'Thoughts' });
+    await waitForState(request, session.id, 'idle');
+    await openSession(page, session.id);
+    await expect(page.locator('.msg-assistant')).toContainText('Done. You said: hold on');
+    await send(page, 'ponder deeply, then a question');
+    // A thought says that it is being thought while it is the last thing there.
+    await expect(page.locator('.reasoning').last()).toContainText('Thinking…');
+    await expect(page.locator('.tcard-pending')).toContainText('Which approach do you prefer?');
+    const turn = async () => {
+      const order = await traceOrder(page);
+      return order.slice(order.lastIndexOf('user') + 1);
+    };
+    expect(await turn()).toEqual(['reasoning', 'tools', 'reasoning', 'tools', 'reasoning', 'tools', 'reasoning', 'tools', 'card']);
+    await expect(page.locator('.reasoning')).toHaveText([/The user asked/, /Reasoning.*The user asked/, /Reasoning.*First I list what is there\./, /Reasoning.*Then I read the file that matters\./, /Reasoning.*A passing thought that is never kept\./]);
+
+    // Someone who opens the session now sees what was stored, in the same order.
+    await page.reload();
+    await expect(page.locator('.tcard-pending')).toBeVisible();
+    expect(await turn()).toEqual(['reasoning', 'tools', 'reasoning', 'tools', 'reasoning', 'tools', 'card']);
+
+    await page.locator('.tcard-pending').getByRole('button', { name: 'Quick fix' }).click();
+    await expect(page.locator('.msg-assistant').last()).toContainText('Done. You said: ponder deeply');
+    expect(await turn()).toEqual(['reasoning', 'tools', 'reasoning', 'tools', 'reasoning', 'tools', 'card', 'assistant', 'assistant']);
   });
 
   test('a session can be archived, restored and deleted', async ({ page, request }) => {

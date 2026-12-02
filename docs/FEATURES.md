@@ -61,7 +61,8 @@ here has an end-to-end test (named in brackets; `smoke` is
   [session, projects, settings].
 - Live trace: messages, reasoning, tool calls with output, approvals,
   questions, errors, notes; long runs of tool calls fold; a full-trace mode
-  shows every stored event [session].
+  shows every stored event; what the agent is thinking streams in where it
+  is thought, between the tool calls around it [session, copilot].
 - **Pictures the agent looks at are in the conversation**: an image file it
   reads, a screenshot a tool takes. Each is shown under the step that got
   it, without opening the step, and opens at full size with its dimensions

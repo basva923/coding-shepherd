@@ -347,6 +347,21 @@ impl Shared {
         self.persist(kind::TOOL_END, json!({"id": id, "ok": ok, "output": output, "exit_code": if ok { 0 } else { 1 }}));
     }
 
+    /// Think aloud, word by word. `stored` is the name the finished thought
+    /// is kept under: the one it streamed with, another one (Copilot keeps a
+    /// thought that comes with a message under the message's name), or none
+    /// (a thought that is never kept).
+    async fn think(&self, text: &str, pace: Duration, stored: Option<&str>) {
+        let id = self.next_id("r");
+        for word in text.split_inclusive(' ') {
+            self.live(kind::REASONING_DELTA, json!({"id": id, "text": word}));
+            tokio::time::sleep(pace).await;
+        }
+        if let Some(name) = stored {
+            self.persist(kind::REASONING, json!({"id": if name.is_empty() { id.as_str() } else { name }, "text": text}));
+        }
+    }
+
     fn usage(&self, prompt: &str) {
         let words = prompt.split_whitespace().count() as u64;
         self.persist(
@@ -399,6 +414,16 @@ impl Shared {
 
         if has("fail") {
             return Err("mock failure requested by the prompt".into());
+        }
+        if has("ponder") {
+            // Thoughts between tool calls, streamed as a real agent does.
+            let pace = Duration::from_millis(if has("deeply") { 150 } else { 15 });
+            self.think("First I list what is there.", pace, Some("")).await;
+            self.tool("bash", "ls src", "main.rs\n", true).await;
+            self.think("Then I read the file that matters.", pace, Some("r-with-the-message")).await;
+            self.tool("bash", "cat src/main.rs", "fn main() {}\n", true).await;
+            self.think("A passing thought that is never kept.", pace, None).await;
+            self.tool("bash", "cargo check", "", true).await;
         }
         if has("permission") && !self.auto_approve.load(Ordering::SeqCst) {
             let id = self.next_id("perm");

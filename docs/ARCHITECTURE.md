@@ -84,6 +84,14 @@ sequence number. Everything else is derived:
   larger than a megabyte keeps only the ends of its long texts.
 - Streamed text (`*_delta`), context size and intent are *live* events:
   pushed to viewers, never stored.
+- A streamed preview has a place in the trace: the UI remembers the last
+  stored event there was when its text began and draws it right after that
+  one, so a thought that came between two tool calls stays between them
+  whatever is stored later. The stored block replaces its preview by id, and
+  a stored thought also by text: an agent may store a thought under another
+  id than it streamed it with (Copilot, when the thought comes with the
+  message), and a preview must not depend on every agent getting that right.
+  A preview whose block never comes stays in its place until the turn ends.
 
 ## Pictures
 

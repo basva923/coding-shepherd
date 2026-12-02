@@ -5,7 +5,7 @@ import { expect, test } from '@playwright/test';
 import fs from 'node:fs';
 import path from 'node:path';
 import { ROOT, TMP } from '../playwright.config';
-import { api, joinWorker, makeRepo, openSession, projectFor, send, stopWorkers, workerDir } from '../support';
+import { api, joinWorker, makeRepo, openSession, projectFor, send, stopWorkers, traceOrder, workerDir } from '../support';
 
 test.describe('copilot as in a terminal', () => {
   test.describe.configure({ mode: 'serial' });
@@ -49,6 +49,24 @@ test.describe('copilot as in a terminal', () => {
     await openSession(page, (await start(request, repo, 'again')).id);
     await expect(page.locator('.msg-assistant')).toContainText('repo-db');
     await expect(page.locator('.tcard')).toHaveCount(0);
+  });
+
+  test('thoughts stay between the tool calls they came between', async ({ page, request }) => {
+    // The page is open while the thoughts stream in.
+    await openSession(page, (await start(request, plain, 'hello')).id);
+    await expect(page.locator('.msg-assistant')).toContainText('Copilot heard: hello');
+    await send(page, 'think it through');
+    const turn = async () => {
+      const order = await traceOrder(page);
+      return order.slice(order.lastIndexOf('user') + 1);
+    };
+    // While the turn runs: each thought once, where it was thought.
+    await expect.poll(turn).toEqual(['reasoning', 'tools', 'reasoning', 'tools']);
+    await expect(page.locator('.reasoning').first()).toContainText('I should list the files first.');
+    await expect(page.locator('.reasoning').last()).toContainText('I should read the files first.');
+    await expect(page.locator('.reasoning').filter({ hasText: 'Thinking…' })).toHaveCount(0);
+    await expect(page.locator('.msg-assistant').last()).toContainText('Copilot heard: think it through');
+    expect(await turn()).toEqual(['reasoning', 'tools', 'reasoning', 'tools', 'assistant']);
   });
 
   test('a folder that is not trusted is worked in without them', async ({ page, request }) => {
