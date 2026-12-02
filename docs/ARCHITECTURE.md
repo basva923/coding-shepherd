@@ -585,6 +585,9 @@ The stream is an optimisation, never a requirement:
   create is in the list before any push);
 - after a reconnect, or when told it fell behind, the page reloads the
   summaries and fetches what each watched trace missed, by sequence number;
+- summaries that were on their way while the stream brought news may be
+  older than that news (a worker that just went away would be online
+  again), so the page then asks for them once more, a few times at most;
 - a trace on screen that turns out to miss events — a batch that starts
   beyond its last event, or a session summary that is ahead of it — fetches
   exactly those (`gapAfter`, `loadAfter` in `store.ts`), so a push that was

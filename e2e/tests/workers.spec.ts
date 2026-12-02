@@ -113,6 +113,35 @@ test.describe('workers', () => {
     expect(kept.events.length).toBeGreaterThan(0);
   });
 
+  test('a list that was on its way when a worker went away does not bring it back', async ({ page, request }) => {
+    const { command } = await api<{ command: string }>(request, 'post', '/api/workers/enroll', { name: 'slow line' });
+    const worker = joinWorker(workerDir('slow'), ['--code', /--code ([a-z0-9]+)/.exec(command)![1]!]);
+    // The page asks for the whole list again once its stream is up. That
+    // answer is held back here: it says the worker is online.
+    let asked = 0;
+    let release = () => {};
+    const held = new Promise<void>((resolve) => (release = resolve));
+    await page.route('**/api/bootstrap', async (route) => {
+      const response = await route.fetch();
+      if (++asked === 2) await held;
+      await route.fulfill({ response });
+    });
+    await page.goto('/#/workers');
+    const card = page.getByRole('article', { name: 'slow line' });
+    await expect(card).toContainText('online');
+    await expect.poll(() => asked).toBe(2);
+    worker.process.kill('SIGKILL');
+    await expect(card).toContainText('last seen');
+    // The old answer arrives after the news. The page asks once more instead of believing it.
+    release();
+    await expect.poll(() => asked).toBe(3);
+    await page.waitForTimeout(300);
+    await expect(card).toContainText('last seen');
+    await page.unroute('**/api/bootstrap');
+    await api(request, 'delete', `/api/workers/${worker.id}`);
+    await expect(card).toHaveCount(0);
+  });
+
   test('a worker that is away is removed at once, and uninstalls itself when it is back', async ({ page, request }) => {
     await page.goto('/#/workers');
     const { command } = await api<{ command: string }>(request, 'post', '/api/workers/enroll', { name: 'old laptop' });

@@ -502,6 +502,7 @@ function onMessage(raw: string) {
   } catch {
     return;
   }
+  if (LISTED.has(message.t)) news++;
   switch (message.t) {
     case 'hello':
       streamId = message.stream;
@@ -627,9 +628,21 @@ setInterval(() => {
   }
 }, 10_000);
 
+/** Stream messages that change what a snapshot lists, and how many came. */
+const LISTED = new Set(['session', 'worker', 'worker_removed', 'project', 'project_removed', 'routine', 'routine_removed']);
+let news = 0;
+
 async function resync(quiet = false) {
   try {
-    const boot = await api.get<Bootstrap>('/api/bootstrap');
+    // A snapshot that news arrived during may be older than that news (a
+    // worker that went away while it travelled would be online again): take
+    // another. Not for ever: on a busy server there is always news.
+    let boot: Bootstrap;
+    for (let attempt = 0; ; attempt++) {
+      const before = news;
+      boot = await api.get<Bootstrap>('/api/bootstrap');
+      if (before === news || attempt === 3) break;
+    }
     applyBootstrap(boot);
     await Promise.all([...watched.keys()].map((id) => loadLatest(id, quiet)));
   } catch {
