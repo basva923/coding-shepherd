@@ -4,7 +4,7 @@
 import path from 'node:path';
 import { expect, test } from '@playwright/test';
 import { BASE_URL } from '../playwright.config';
-import { api, composer, makeRepo, openSession, projectFor, send, startSession, waitForState } from '../support';
+import { api, composer, makeRepo, openSession, png, projectFor, replies, restoreSettings, said, send, sessionPanel, settingsNow, startSession, tellWithPicture, waitForState } from '../support';
 
 const events = async (request: import('@playwright/test').APIRequestContext, id: string) =>
   JSON.stringify((await api(request, 'get', `/api/sessions/${id}/events?limit=200`)).events);
@@ -12,6 +12,12 @@ const events = async (request: import('@playwright/test').APIRequestContext, id:
 test.describe('Claude Code', () => {
   test.describe.configure({ mode: 'serial' });
   const repo = makeRepo('claude');
+  // The default agent is changed here: put back, also when a test fails half way.
+  let baseline: Record<string, unknown> = {};
+  test.beforeAll(async ({ request }) => {
+    baseline = await settingsNow(request);
+  });
+  test.afterEach(({ request }) => restoreSettings(request, baseline));
 
   test('the worker offers it with its models, and a session can be started on it', async ({ page, request }) => {
     const project = await projectFor(request, repo);
@@ -31,8 +37,8 @@ test.describe('Claude Code', () => {
     await dialog.getByLabel('What should the agent do?').fill('summarise the project');
     await dialog.getByRole('button', { name: 'Start' }).click();
     await expect(page).toHaveURL(/#\/s\/ses_/);
-    await expect(page.locator('.msg-assistant')).toContainText('Claude heard: summarise the project');
-    const panel = page.getByRole('complementary', { name: 'Session' });
+    await expect(replies(page)).toContainText('Claude heard: summarise the project');
+    const panel = sessionPanel(page);
     await expect(panel).toContainText('Claude Code');
     await expect(panel.getByLabel('Model')).toHaveValue('fake-sonnet');
     // What it cost, in dollars, as the CLI reports it.
@@ -42,7 +48,7 @@ test.describe('Claude Code', () => {
   test('a picture it reads is shown in the conversation', async ({ page, request }) => {
     const session = await startSession(request, { backend: 'claude', cwd: repo, prompt: 'look at the picture', title: 'Claude looks' });
     await openSession(page, session.id);
-    await expect(page.locator('.msg-assistant').last()).toContainText('Claude heard: look at the picture');
+    await expect(replies(page).last()).toContainText('Claude heard: look at the picture');
     const picture = page.locator('.tool').filter({ hasText: 'logo.png' }).locator('.trace-pictures img');
     await expect(picture).toBeVisible();
     await expect.poll(() => picture.evaluate((img: HTMLImageElement) => img.naturalWidth)).toBe(2);
@@ -54,6 +60,16 @@ test.describe('Claude Code', () => {
     expect(JSON.stringify(stored)).not.toContain('iVBORw0KGgo');
   });
 
+  test('a picture sent with a message reaches it as a picture', async ({ page, request }) => {
+    const session = await startSession(request, { backend: 'claude', cwd: repo, title: 'Claude is shown' });
+    await waitForState(request, session.id, 'idle');
+    const screenshot = png(32, 24);
+    await tellWithPicture(request, session.id, 'what is on this', screenshot);
+    await openSession(page, session.id);
+    await expect(replies(page).last()).toContainText(`Claude heard: what is on this [with 1 image: image/png, ${screenshot.length} bytes]`);
+    await expect(page.locator('.msg-user').getByRole('img')).toBeVisible();
+  });
+
   test('tool requests wait for approval, and questions are answered', async ({ page, request }) => {
     const session = await startSession(request, { backend: 'claude', cwd: repo, permission_mode: 'ask', prompt: 'this needs permission', title: 'Claude asks' });
     await openSession(page, session.id);
@@ -61,11 +77,11 @@ test.describe('Claude Code', () => {
     await expect(card).toContainText('rm -rf build');
     await card.getByRole('button', { name: 'Approve' }).click();
     await expect(card.getByText('approved')).toBeVisible();
-    await expect(page.locator('.msg-assistant').last()).toContainText('Claude heard: this needs permission');
+    await expect(replies(page).last()).toContainText('Claude heard: this needs permission');
 
     await send(page, 'ask me a question');
     await page.getByRole('button', { name: 'Quick fix' }).click();
-    await expect(page.locator('.msg-assistant').filter({ hasText: 'Going with: Quick fix' })).toBeVisible();
+    await expect(replies(page).filter({ hasText: 'Going with: Quick fix' })).toBeVisible();
     await waitForState(request, session.id, 'idle');
   });
 
@@ -74,7 +90,7 @@ test.describe('Claude Code', () => {
     await waitForState(request, session.id, 'idle');
     await openSession(page, session.id);
     // The rule about spoken messages is part of its instructions.
-    await expect(page.locator('.msg-assistant').first()).toContainText('was spoken in a live voice conversation');
+    await expect(replies(page).first()).toContainText('was spoken in a live voice conversation');
 
     await send(page, '/ask what are you doing?');
     await expect(page.locator('.tcard-aside')).toContainText('Side answer (not remembered): what are you doing?');
@@ -90,8 +106,8 @@ test.describe('Claude Code', () => {
     await expect(page.getByRole('button', { name: 'Stop' })).toBeVisible();
     await composer(page).fill('queued after');
     await composer(page).press('Alt+Enter');
-    await expect(page.locator('.bubble').filter({ hasText: 'queued after' })).toBeVisible();
-    await expect(page.locator('.msg-assistant').filter({ hasText: 'Claude heard: queued after' })).toBeVisible({ timeout: 20_000 });
+    await expect(said(page).filter({ hasText: 'queued after' })).toBeVisible();
+    await expect(replies(page).filter({ hasText: 'Claude heard: queued after' })).toBeVisible({ timeout: 20_000 });
     // Stopping ends the turn without calling it a failure.
     await send(page, 'another slow one');
     await expect(page.getByRole('button', { name: 'Stop' })).toBeVisible();

@@ -23,6 +23,8 @@ pub const MAX_BYTES: usize = 8 * 1024 * 1024;
 pub const PART: usize = 512 * 1024;
 /// Pictures one event may show.
 pub const MAX_PER_EVENT: usize = 16;
+/// Pictures a person may send with one message.
+pub const MAX_PER_MESSAGE: usize = 8;
 
 /// The kind of picture these bytes are, by how they start: one of the
 /// formats a browser draws without running anything. What an agent or a

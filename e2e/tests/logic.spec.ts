@@ -1,0 +1,200 @@
+// The parts of the web UI that only compute — what a slash or an
+// exclamation mark at the start of a message means, what a saved prompt
+// becomes, how what was spent is put into days, weeks and bars — on their
+// own: no browser, no server. What the pages do with them is in the specs
+// of the features (prompts, shell, spending).
+import { expect, test } from '@playwright/test';
+import { expandPrompt, fillPrompt, kept, summary, takesInput } from '../../web/src/prompts';
+import { matching, parseCommand, parseShell, type MenuEntry } from '../../web/src/slash';
+import { addDays, ALL, bars, compactCount, dayLabel, formatAmount, measure, metricsWith, niceScale, OTHER, rankSeries, totals, weekStart, type Amount, type SpendReport, type SpendRow } from '../../web/src/spend';
+
+test.describe('what is typed in a message box', () => {
+  test('a slash and a word is a command; anything else is a message', () => {
+    expect(parseCommand('/model mock-2')).toEqual({ name: 'model', input: 'mock-2' });
+    expect(parseCommand('  /Review-PR the cart\nand the tests ')).toEqual({ name: 'review-pr', input: 'the cart\nand the tests' });
+    expect(parseCommand('/help')).toEqual({ name: 'help', input: '' });
+    for (const message of ['/etc/hosts looks wrong', 'see /help', '/', '/ help', '/9lives', '//comment']) expect(parseCommand(message), message).toBeNull();
+  });
+
+  test('the menu offers what starts with what was typed, then what holds it', () => {
+    const entry = (name: string): MenuEntry => ({ name, description: '', source: 'app', whileBusy: true });
+    const entries = ['rename', 'trace', 'review', 'prompts', 'archive'].map(entry);
+    expect(matching(entries, '/re').map((e) => e.name)).toEqual(['rename', 'review']);
+    expect(matching(entries, '/RE').map((e) => e.name)).toEqual(['rename', 'review']);
+    expect(matching(entries, '/r').map((e) => e.name)).toEqual(['rename', 'review', 'trace', 'prompts', 'archive']);
+    expect(matching(entries, '/').length).toBe(5);
+    expect(matching(entries, '/zz')).toEqual([]);
+  });
+
+  test('an exclamation mark starts a command for the folder, not every sentence', () => {
+    expect(parseShell('!ls -la')).toBe('ls -la');
+    expect(parseShell('  ! git status  ')).toBe('git status');
+    expect(parseShell('!for f in *; do\n  echo $f\ndone')).toBe('for f in *; do\n  echo $f\ndone');
+    for (const message of ['!', '!  ', '!! that broke it', '!= is not equal', 'run !ls', 'wow!', '']) expect(parseShell(message), message).toBeNull();
+  });
+});
+
+test.describe('the prompt of a routine, used by hand', () => {
+  const review = { name: 'review', text: 'Review the changes.\nBe brief.' };
+  const explain = { name: 'explain', text: 'Explain $ARGUMENTS to someone new.\n\nKeep $ARGUMENTS in its context.' };
+
+  test('what is typed after the name goes where the prompt says, or after it', () => {
+    expect(fillPrompt(review)).toBe(review.text);
+    expect(fillPrompt(review, '  the cart ')).toBe('Review the changes.\nBe brief.\n\nthe cart');
+    expect(takesInput(explain) && !takesInput(review)).toBe(true);
+    expect(fillPrompt(explain, 'the cart')).toBe('Explain the cart to someone new.\n\nKeep the cart in its context.');
+    expect(fillPrompt({ text: '$ARGUMENTS' }, '')).toBe('');
+  });
+
+  test('a slash and the name of a prompt stands for its text', () => {
+    const prompts = [review, explain];
+    expect(expandPrompt('/review', prompts)).toBe(review.text);
+    expect(expandPrompt('/explain the cart', prompts)).toBe('Explain the cart to someone new.\n\nKeep the cart in its context.');
+    expect(expandPrompt('/Review now', prompts)).toBe(`${review.text}\n\nnow`);
+    for (const other of ['/model x', 'review', '/revie', '/review-pr']) expect(expandPrompt(other, prompts), other).toBeNull();
+  });
+
+  test('every routine with a name that can be typed is a prompt of the message box', () => {
+    // The server says what is typed after the slash; a routine without such a word is not offered.
+    const routines = [
+      { slash: 'review-pr', prompt: 'Review the changes.', schedule: '' },
+      { slash: 'nightly', prompt: 'Update the dependencies.', schedule: '0 3 * * *' },
+      { slash: '', prompt: 'No word for this one.', schedule: '' },
+      { prompt: 'From a server that says nothing of it.', schedule: '' },
+    ];
+    expect(kept(routines)).toEqual([
+      { name: 'nightly', text: 'Update the dependencies.' },
+      { name: 'review-pr', text: 'Review the changes.' },
+    ]);
+    expect(expandPrompt('/nightly and say what changed', kept(routines))).toBe('Update the dependencies.\n\nand say what changed');
+    expect(kept([])).toEqual([]);
+  });
+
+  test('a prompt is shown by its first words', () => {
+    expect(summary('\n  Review the changes.\nBe brief.')).toBe('Review the changes.');
+    const long = summary('word '.repeat(60));
+    expect(long.length).toBeLessThanOrEqual(90);
+    expect(long.endsWith('…')).toBe(true);
+    expect(summary('')).toBe('');
+  });
+});
+
+test.describe('spending', () => {
+  const nothing: Amount = { calls: 0, input: 0, output: 0, cache_read: 0, cache_write: 0, reasoning: 0, premium: 0, credits_nano: 0, usd: 0 };
+  const row = (day: string | undefined, project: string, model: string, amount: Partial<Amount>): SpendRow => ({ ...nothing, ...amount, day, project_id: project, backend: 'claude', model });
+  // Wednesday the second of December 2026; the report covers the 28 days before it.
+  const today = '2026-12-02';
+  const days = Array.from({ length: 28 }, (_, i) => addDays(today, i - 27));
+  const rows = [
+    row('2026-12-02', 'shop', 'sonnet', { usd: 1.5, input: 1000, output: 200, calls: 3 }),
+    row('2026-12-02', 'blog', 'haiku', { usd: 0.25, input: 100, output: 50, calls: 1 }),
+    row('2026-12-01', 'shop', 'haiku', { usd: 0.5, input: 300, output: 10, calls: 1 }),
+    row('2026-11-30', 'shop', 'sonnet', { usd: 2, input: 2000, output: 400, calls: 4 }),
+    row('2026-11-29', 'blog', 'haiku', { usd: 4, input: 700, output: 70, calls: 2 }),
+    row('2026-11-10', '', 'opus', { usd: 8, input: 90, output: 9, calls: 1 }),
+    row('2026-12-01', 'docs', 'haiku', { premium: 2, credits_nano: 1_500_000_000, input: 10, output: 1, calls: 1 }),
+  ];
+  // What the server adds up over all time holds more than the days it sends.
+  const total = [
+    row(undefined, 'shop', 'sonnet', { usd: 103.5, input: 300_000, output: 60_000, calls: 70 }),
+    row(undefined, 'shop', 'haiku', { usd: 0.5, input: 300, output: 10, calls: 1 }),
+    row(undefined, 'blog', 'haiku', { usd: 4.25, input: 800, output: 120, calls: 3 }),
+    row(undefined, '', 'opus', { usd: 8, input: 90, output: 9, calls: 1 }),
+    row(undefined, 'docs', 'haiku', { premium: 2, credits_nano: 1_500_000_000, input: 10, output: 1, calls: 1 }),
+  ];
+  const report: SpendReport = { timezone: 'Europe/Brussels', days, rows, total };
+
+  test('days and weeks', () => {
+    expect(weekStart('2026-12-02')).toBe('2026-11-30');
+    expect(weekStart('2026-11-30')).toBe('2026-11-30');
+    expect(weekStart('2026-12-06')).toBe('2026-11-30');
+    expect(weekStart('2027-01-01')).toBe('2026-12-28');
+    expect(addDays('2026-12-31', 1)).toBe('2027-01-01');
+    expect(addDays('2024-03-01', -1)).toBe('2024-02-29');
+    expect(dayLabel('2026-12-02')).toBe('Dec 2');
+    expect(dayLabel('2025-12-31', '2026')).toBe('Dec 31, 2025');
+  });
+
+  test('units are measured apart, and only those something was spent in are offered', () => {
+    expect(measure(rows[0]!, 'usd')).toBe(1.5);
+    expect(measure(rows[0]!, 'tokens')).toBe(1200);
+    expect(measure(rows[6]!, 'credits')).toBe(1.5);
+    expect(measure(rows[6]!, 'premium')).toBe(2);
+    expect(metricsWith(report)).toEqual(['usd', 'premium', 'credits', 'tokens']);
+    expect(metricsWith({ ...report, total: total.slice(0, 2) })).toEqual(['usd', 'tokens']);
+    expect(metricsWith({ ...report, rows: [], total: [] })).toEqual([]);
+  });
+
+  test('a bar per day: the last days, oldest first, split by project', () => {
+    const list = bars(report, 'usd', 'project', 'day', 7);
+    expect(list.map((bar) => bar.start)).toEqual(['2026-11-26', '2026-11-27', '2026-11-28', '2026-11-29', '2026-11-30', '2026-12-01', '2026-12-02']);
+    expect(list.every((bar) => bar.start === bar.end)).toBe(true);
+    expect(list.map((bar) => bar.total)).toEqual([0, 0, 0, 4, 2, 0.5, 1.75]);
+    expect(Object.fromEntries(list[6]!.values)).toEqual({ shop: 1.5, blog: 0.25 });
+    // What was spent in another unit is no part of these bars.
+    expect(bars(report, 'premium', 'project', 'day', 3).map((bar) => bar.total)).toEqual([0, 2, 0]);
+    // More bars than there are days: as many as there are.
+    expect(bars(report, 'usd', 'project', 'day', 500)).toHaveLength(28);
+    expect(bars({ ...report, days: [] }, 'usd', 'project', 'day', 7)).toEqual([]);
+  });
+
+  test('a bar per week: from Monday, the last one so far, none for half a first week', () => {
+    const list = bars(report, 'usd', 'project', 'week', 14);
+    // The report starts on Thursday the fifth of November: that week is not whole.
+    expect(list.map((bar) => `${bar.start}..${bar.end}`)).toEqual(['2026-11-09..2026-11-15', '2026-11-16..2026-11-22', '2026-11-23..2026-11-29', '2026-11-30..2026-12-02']);
+    expect(list.map((bar) => bar.total)).toEqual([8, 0, 4, 4.25]);
+    expect(Object.fromEntries(list[3]!.values)).toEqual({ shop: 4, blog: 0.25 });
+    expect(Object.fromEntries(list[0]!.values)).toEqual({ '': 8 });
+  });
+
+  test('a series keeps its place whatever is shown; beyond a few they are "other"', () => {
+    // By what each ever used, in tokens: every agent counts those.
+    expect([...rankSeries(report, 'project')]).toEqual([['shop', 0], ['blog', 1], ['', 2], ['docs', 3]]);
+    const two = rankSeries(report, 'project', 2);
+    expect([...two.keys()]).toEqual(['shop', 'blog']);
+    const list = bars(report, 'usd', 'project', 'week', 14, two);
+    expect(Object.fromEntries(list[0]!.values)).toEqual({ [OTHER]: 8 });
+    // Split by model: the same model of another agent is another series.
+    const models = rankSeries({ ...report, total: [...total, { ...total[1]!, backend: 'copilot' }] }, 'model');
+    expect(models.size).toBe(4);
+    expect(Object.fromEntries(bars(report, 'usd', 'model', 'day', 1)[0]!.values)).toEqual({ 'claude\u0001sonnet': 1.5, 'claude\u0001haiku': 0.25 });
+  });
+
+  test('totals: today, this week, the last thirty days and ever', () => {
+    const sums = totals(report, 'usd', 'project');
+    expect(sums.get('shop')).toEqual({ today: 1.5, week: 4, month: 4, ever: 104 });
+    expect(sums.get('blog')).toEqual({ today: 0.25, week: 0.25, month: 4.25, ever: 4.25 });
+    expect(sums.get('')).toEqual({ today: 0, week: 0, month: 8, ever: 8 });
+    expect(sums.get(ALL)).toEqual({ today: 1.75, week: 4.25, month: 16.25, ever: 116.25 });
+    expect(totals(report, 'premium', 'project').get(ALL)).toEqual({ today: 0, week: 2, month: 2, ever: 2 });
+    expect(totals(report, 'tokens', 'model').get('claude\u0001sonnet')).toEqual({ today: 1200, week: 3600, month: 3600, ever: 360_000 });
+  });
+
+  test('amounts are written as they are read', () => {
+    expect(formatAmount(12.4, 'usd')).toBe('$12.40');
+    expect(formatAmount(0.004, 'usd')).toBe('< $0.01');
+    expect(formatAmount(0, 'usd')).toBe('$0.00');
+    expect(formatAmount(12345.6, 'usd')).toBe('$12,346');
+    expect(formatAmount(1, 'premium')).toBe('1 request');
+    expect(formatAmount(37, 'premium')).toBe('37 requests');
+    expect(formatAmount(2.5, 'premium', false)).toBe('2.5');
+    expect(formatAmount(1.5, 'credits')).toBe('1.50 credits');
+    expect(formatAmount(2_345_678, 'tokens')).toBe('2.35M tokens');
+    expect(['0', '950', '1234', '34567', '999999', '12345678', '2500000000'].map((n) => compactCount(Number(n)))).toEqual(['0', '950', '1.2k', '35k', '1.00M', '12.3M', '2.5B']);
+  });
+
+  test('a scale ends on a round number just above the largest value', () => {
+    expect(niceScale(0.75)).toEqual({ top: 0.8, ticks: [0, 0.2, 0.4, 0.6, 0.8] });
+    expect(niceScale(1.75)).toEqual({ top: 2, ticks: [0, 0.5, 1, 1.5, 2] });
+    expect(niceScale(37)).toEqual({ top: 40, ticks: [0, 10, 20, 30, 40] });
+    expect(niceScale(100)).toEqual({ top: 100, ticks: [0, 25, 50, 75, 100] });
+    expect(niceScale(2_345_678)).toEqual({ top: 3_000_000, ticks: [0, 1_000_000, 2_000_000, 3_000_000] });
+    expect(niceScale(0)).toEqual({ top: 1, ticks: [0, 1] });
+    for (const max of [0.003, 0.07, 1, 9.99, 1234, 5e9]) {
+      const { top, ticks } = niceScale(max);
+      expect(top, String(max)).toBeGreaterThanOrEqual(max);
+      expect(ticks.length, String(max)).toBeGreaterThanOrEqual(3);
+      expect(ticks.length, String(max)).toBeLessThanOrEqual(7);
+    }
+  });
+});

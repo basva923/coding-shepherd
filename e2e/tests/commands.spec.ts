@@ -1,6 +1,6 @@
 // Slash commands: the app's own and the agent's, from one menu.
 import { expect, test } from '@playwright/test';
-import { composer, makeRepo, openSession, send, startSession, waitForState } from '../support';
+import { composer, makeRepo, notice, openSession, replies, said, send, sessionInfo, sessionPanel, startSession, waitForState } from '../support';
 
 test.describe('slash commands', () => {
   let sessionId = '';
@@ -53,17 +53,17 @@ test.describe('slash commands', () => {
 
   test('an agent command can start a turn', async ({ page }) => {
     await send(page, '/review focus on the tests');
-    await expect(page.locator('.msg-assistant').filter({ hasText: 'Review the changes. focus on the tests' })).toBeVisible();
+    await expect(replies(page).filter({ hasText: 'Review the changes. focus on the tests' })).toBeVisible();
   });
 
   test('app commands act on the session', async ({ page }) => {
-    const panel = page.getByRole('complementary', { name: 'Session' });
+    const panel = sessionPanel(page);
     await send(page, '/rename Renamed by a command');
     await expect(panel.getByRole('heading', { name: 'Renamed by a command' })).toBeVisible();
     await send(page, '/model mock-2');
     await expect(panel.getByLabel('Model')).toHaveValue('mock-2');
     await send(page, '/model nonsense');
-    await expect(page.getByRole('status').filter({ hasText: 'Models: mock-1, mock-2' })).toBeVisible();
+    await expect(notice(page, 'Models: mock-1, mock-2')).toBeVisible();
     await send(page, '/confirm');
     await expect(panel.getByText('Commands and edits wait for your approval')).toBeVisible();
     await send(page, '/auto');
@@ -109,9 +109,55 @@ test.describe('slash commands', () => {
     await expect(page.getByRole('dialog', { name: 'New session' }).getByLabel('What should the agent do?')).toHaveValue('write the release notes');
   });
 
+  test('commands lead to the pages of the app, and back to the conversation', async ({ page }) => {
+    for (const [command, place] of Object.entries({ board: 'board', projects: 'projects', routines: 'routines', skills: 'skills', settings: 'settings', spending: 'settings/spending' })) {
+      await openSession(page, sessionId);
+      await send(page, `/${command}`);
+      await expect(page, command).toHaveURL(new RegExp(`#/${place}$`));
+    }
+    await openSession(page, sessionId, 'files');
+    await sessionPanel(page).getByRole('tab', { name: 'Chat' }).click();
+    await send(page, '/files');
+    await expect(page).toHaveURL(/\/files$/);
+  });
+
+  test('a running turn is steered, added to and stopped with commands', async ({ page, request }) => {
+    await send(page, 'take it slow');
+    await expect(sessionPanel(page)).toContainText('Working');
+    await send(page, '/steer go left');
+    await expect(replies(page).filter({ hasText: 'Understood, adjusting course: go left' })).toBeVisible();
+    await send(page, '/queue and then the rest');
+    // What was queued waits for the turn, which /stop ends.
+    await expect(said(page).filter({ hasText: 'and then the rest' })).toBeVisible();
+    await expect(replies(page).filter({ hasText: 'You said: and then the rest' })).toHaveCount(0);
+    await send(page, '/stop');
+    await expect(replies(page).filter({ hasText: 'Done. You said: and then the rest' })).toBeVisible({ timeout: 20_000 });
+    await waitForState(request, sessionId, 'idle');
+  });
+
+  test('the reasoning effort is set with a command', async ({ page }) => {
+    await send(page, '/effort high');
+    await expect(sessionPanel(page).getByLabel('Reasoning effort')).toHaveValue('high');
+    await send(page, '/effort enormous');
+    await expect(notice(page, 'Effort levels: low, high')).toBeVisible();
+  });
+
+  test('a session is archived and deleted with commands', async ({ page, request }) => {
+    const session = await startSession(request, { cwd: makeRepo('commands-gone'), title: 'Going away' });
+    await waitForState(request, session.id, 'idle');
+    await openSession(page, session.id);
+    await send(page, '/archive');
+    await expect(notice(page, '“Going away” archived')).toBeVisible();
+    expect((await sessionInfo(request, session.id)).archived_at).toBeTruthy();
+    await openSession(page, session.id);
+    page.once('dialog', (confirm) => void confirm.accept());
+    await send(page, '/delete');
+    await expect.poll(async () => (await request.get(`/api/sessions/${session.id}/events?limit=1`)).status()).toBe(404);
+  });
+
   test('text that merely starts with a slash is a message', async ({ page }) => {
     await send(page, '/etc/hosts looks wrong');
-    await expect(page.locator('.bubble').filter({ hasText: '/etc/hosts looks wrong' })).toBeVisible();
-    await expect(page.locator('.msg-assistant').filter({ hasText: 'You said: /etc/hosts looks wrong' })).toBeVisible();
+    await expect(said(page).filter({ hasText: '/etc/hosts looks wrong' })).toBeVisible();
+    await expect(replies(page).filter({ hasText: 'You said: /etc/hosts looks wrong' })).toBeVisible();
   });
 });

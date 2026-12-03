@@ -190,6 +190,21 @@ async function liveStream() {
 
 // ---- helpers -------------------------------------------------------------------
 
+/**
+ * Wait until `look` answers with something: that answer, or `null` when it
+ * never does. Whatever is waited for here — a worker coming online, a file
+ * disappearing, an entry in the log — is waited for this way, and never by
+ * sleeping for as long as it usually takes.
+ */
+async function until(look, timeoutMs = 10000, everyMs = 100) {
+  for (const deadline = Date.now() + timeoutMs; ; ) {
+    const found = await look();
+    if (found) return found;
+    if (Date.now() >= deadline) return null;
+    await sleep(everyMs);
+  }
+}
+
 async function eventsUntil(sessionId, predicate, timeoutMs = 20000) {
   const deadline = Date.now() + timeoutMs;
   let all = [];
@@ -293,12 +308,11 @@ if (res.json.setup_needed) {
 }
 
 console.log('bootstrap');
-let boot;
-for (let i = 0; i < 100; i++) {
-  boot = (await api('GET', '/api/bootstrap')).json;
-  if (boot.workers[0]?.info.backends.some((b) => b.name === 'mock')) break;
-  await sleep(200);
-}
+// The built-in worker describes itself a moment after the server is up.
+let boot = await until(async () => {
+  const answer = (await api('GET', '/api/bootstrap')).json;
+  return answer.workers[0]?.info.backends.some((b) => b.name === 'mock') && answer;
+}, 20000);
 const local = boot.workers.find((w) => w.id === boot.local_worker);
 check(local?.online && local.kind === 'embedded', 'the built-in worker is online');
 check(local.info.backends.some((b) => b.name === 'mock' && b.ready), 'the mock agent is offered (server runs with --mock)');
@@ -363,15 +377,12 @@ check(res.status === 200 && everyMinute.name === 'say hello from the schedule' &
   'a routine is a prompt, a schedule and a project; it is named after its prompt', res.text);
 // It runs when its time comes: watched while the rest of this test goes on, and switched off after its first run.
 const ranOnSchedule = (async () => {
-  for (let i = 0; i < 150; i++) {
+  const ran = await until(async () => {
     const now = (await api('GET', '/api/routines')).json.routines.find((r) => r.id === everyMinute.id);
-    if (now?.last_session_id) {
-      await api('PATCH', `/api/routines/${everyMinute.id}`, { enabled: false });
-      return now;
-    }
-    await sleep(500);
-  }
-  return null;
+    return now?.last_session_id && now;
+  }, 75000, 500);
+  if (ran) await api('PATCH', `/api/routines/${everyMinute.id}`, { enabled: false });
+  return ran;
 })();
 check((await api('POST', '/api/routines', { name: 'Say hello from the SCHEDULE', prompt: 'x', schedule: '0 9 * * *', project_id: routineProject.id })).status === 400, 'two routines cannot have one name');
 check((await api('POST', '/api/routines', { prompt: 'x', schedule: '0 9 * * *', project_id: 'prj_nope' })).status === 400, 'a routine needs a project that exists');
@@ -554,6 +565,162 @@ check(asked?.data.question === 'why did you write that file?' && /^Side answer/.
 }
 check((await api('POST', `/api/sessions/${s1}/aside`, { question: '  ' })).status === 503, 'an empty question is refused');
 
+console.log('commands of the user');
+{
+  // A line that starts with `!` in the message box: run in the session's folder, as the user.
+  const shell = `/api/sessions/${s1}/shell`;
+  const before = (await api('GET', `/api/sessions/${s1}/events?limit=1`)).json.session;
+  res = await api('POST', shell, { command: 'echo in $(basename "$PWD"); ls README.md; exit 4' });
+  check(res.status === 200 && /^sh_/.test(res.json.id), 'a command for the session\'s folder is accepted', res.text);
+  const step = res.json.id;
+  run = await eventsUntil(s1, (ev) => ev.some((e) => e.kind === 'tool_end' && e.data.id === step));
+  const started = run.events.find((e) => e.kind === 'tool_start' && e.data.id === step);
+  const ended = run.events.find((e) => e.kind === 'tool_end' && e.data.id === step);
+  check(started.data.by === 'user' && started.data.name === 'shell' && started.data.args.command.startsWith('echo in'), 'it is a step of the trace that says whose it is', JSON.stringify(started.data));
+  check(ended.data.exit_code === 4 && ended.data.ok === false && ended.data.output === `in ${path.basename(repo)}\nREADME.md\n`, 'it ran in the folder: the trace has what it printed and how it ended', JSON.stringify(ended.data));
+  const since = run.events.filter((e) => e.seq > before.last_seq).map((e) => e.kind);
+  check(since.join() === 'tool_start,tool_end' && run.session.state === before.state && run.session.model_calls === before.model_calls, 'it is not a turn: no message, no change of state, no model call', since.join());
+
+  // The agent hears of it with the next message, once; the trace keeps what was typed.
+  const reply = async (text) => {
+    const from = (await api('GET', `/api/sessions/${s1}/events?limit=1`)).json.session.last_seq;
+    await api('POST', `/api/sessions/${s1}/messages`, { text });
+    const turn = await eventsUntil(s1, (ev) => ev.some((e) => e.seq > from && e.kind === 'state' && e.data.state === 'idle'));
+    const fresh = turn.events.filter((e) => e.seq > from);
+    return { typed: fresh.find((e) => e.kind === 'user')?.data.text, heard: fresh.find((e) => e.kind === 'assistant')?.data.text };
+  };
+  let told = await reply('parrot this');
+  check(told.typed === 'parrot this' && told.heard.includes('$ echo in') && told.heard.includes('README.md\n[exit code 4]') && told.heard.endsWith('parrot this'), 'the agent is told what was run and printed, with the next message', told.heard);
+  told = await reply('parrot that');
+  check(told.heard === 'parrot that', 'and only once', told.heard);
+
+  // A command that goes on is stopped, with what it started.
+  res = await api('POST', shell, { command: 'echo started; sleep 60' });
+  const long = res.json.id;
+  await eventsUntil(s1, (ev) => ev.some((e) => e.kind === 'tool_start' && e.data.id === long));
+  const stream = await liveStream();
+  await api('POST', `/api/live/${(await stream.next((m) => m.t === 'hello')).stream}/watch`, { session_id: s1, on: true });
+  // Streamed as it prints, and said again for a page that came later.
+  await stream.next((m) => m.t === 'live' && m.kind === 'tool_delta' && m.data.id === long && m.data.text.includes('started'));
+  stream.close();
+  check((await api('DELETE', `${shell}/${long}`)).status === 200, 'a running command can be stopped');
+  run = await eventsUntil(s1, (ev) => ev.some((e) => e.kind === 'tool_end' && e.data.id === long));
+  const stopped = run.events.find((e) => e.kind === 'tool_end' && e.data.id === long).data;
+  check(stopped.ok === false && stopped.exit_code === null && stopped.output === 'started\n[stopped]\n', 'it ends there, and says so', JSON.stringify(stopped));
+
+  check((await api('POST', shell, { command: '   ' })).status === 400 && (await api('POST', shell, { command: 'x'.repeat(9000) })).status === 400, 'what is no command is refused');
+  check((await api('DELETE', `${shell}/..%2F..%2Fx`)).status !== 200, 'only a command can be stopped');
+}
+
+console.log('pictures with a message');
+{
+  const signature = Buffer.from('\x89PNG\r\n\x1a\n', 'latin1');
+  const picture = Buffer.concat([signature, crypto.randomBytes(700_000)]);
+  const pictures = `/api/sessions/${s1}/pictures`;
+  res = await raw('POST', pictures, picture);
+  const named = JSON.parse(res.bytes.toString());
+  check(res.status === 200 && /^[0-9a-f]{32}$/.test(named.id) && named.mime === 'image/png' && named.size === picture.length, 'a picture for the next message is taken, and named after its bytes', res.bytes.toString().slice(0, 200));
+  check((await raw('POST', pictures, Buffer.from('<svg onload=alert(1)>'))).status === 400, 'what is not a picture is refused, whatever it is called');
+  check((await raw('POST', pictures, Buffer.concat([signature, Buffer.alloc(8 * 1024 * 1024)]))).status === 413, 'so is a picture that is too large');
+  check((await raw('POST', '/api/sessions/ses_nope/pictures', picture)).status === 404, 'and one for a session that does not exist');
+
+  const from = (await api('GET', `/api/sessions/${s1}/events?limit=1`)).json.session.last_seq;
+  res = await api('POST', `/api/sessions/${s1}/messages`, { text: 'look at this', images: [named.id] });
+  run = await eventsUntil(s1, (ev) => ev.some((e) => e.seq > from && e.kind === 'state' && e.data.state === 'idle'));
+  const fresh = run.events.filter((e) => e.seq > from);
+  const parts = fresh.filter((e) => e.kind === 'image');
+  const said = fresh.find((e) => e.kind === 'user');
+  check(parts.length === 2 && parts.every((part) => !('data' in part.data) && part.seq < said.seq) && parts[1].data.offset + parts[1].data.bytes === picture.length, 'the picture travels first, in parts, and its bytes stay out of the trace', JSON.stringify(parts.map((p) => p.data)));
+  check(JSON.stringify(said.data.images) === JSON.stringify([named]) && said.data.text === 'look at this', 'the message names it', JSON.stringify(said.data));
+  const got = fresh.find((e) => e.kind === 'assistant').data.text;
+  check(got.endsWith(`look at this [with 1 image: image/png, ${picture.length} bytes]`), 'and the agent gets it', got);
+  check(got.includes('$ echo started; sleep 60\nstarted\n[stopped]'), 'together with the command that was stopped before it');
+  res = await raw('GET', `/api/sessions/${s1}/images/${named.id}`);
+  check(res.status === 200 && res.bytes.equals(picture), 'it is kept with the trace, whole');
+
+  // A picture goes with one message: naming it again sends nothing.
+  const stream = await liveStream();
+  await stream.next((m) => m.t === 'hello');
+  res = await api('POST', `/api/sessions/${s1}/messages`, { text: 'and again', images: [named.id] });
+  const notice = await stream.next((m) => m.t === 'notice' && m.session_id === s1);
+  stream.close();
+  check(res.status === 200 && notice.level === 'error' && notice.message.includes('was not sent'), 'a message whose picture is not there is not sent, and says so', JSON.stringify(notice));
+  check((await api('GET', `/api/sessions/${s1}/events?limit=1`)).json.session.last_seq === run.session.last_seq, 'nothing of it is in the trace');
+  check((await api('POST', `/api/sessions/${s1}/messages`, { text: 'x', images: ['../../etc/passwd'] })).status === 400, 'a picture is named by its id and nothing else');
+  check((await api('POST', `/api/sessions/${s1}/messages`, { text: 'x', images: Array(9).fill(named.id) })).status === 400, 'a message takes a few pictures, not any number');
+  check((await api('POST', `/api/sessions/${s1}/messages`, { text: ' ', images: [] })).status === 400, 'a message without words or pictures is still empty');
+}
+
+console.log('spending');
+{
+  // The scripted agent says what a turn cost when asked for an invoice: a
+  // quarter of a dollar, a premium request and one and a half credits.
+  const paidRepo = tempRepo();
+  res = await startIn(paidRepo, { prompt: 'the first invoice' });
+  const paid = res.json;
+  await eventsUntil(paid.id, reached('idle'));
+  await api('POST', `/api/sessions/${paid.id}/messages`, { text: 'the second invoice' });
+  run = await eventsUntil(paid.id, (ev) => ev.filter((e) => e.kind === 'cost').length === 2 && lastState(ev) === 'idle');
+  check(run.session.cost_usd === 0.5 && run.session.cost === 2 && run.session.credits_nano === 3e9, 'a session keeps the running totals its agent reports', JSON.stringify(run.session));
+
+  res = await api('GET', '/api/spend?days=2');
+  const today = res.json.days?.at(-1);
+  check(res.status === 200 && res.json.days.length === 2 && /^\d{4}-\d\d-\d\d$/.test(today) && res.json.days[0] < today && res.json.timezone, 'spending is reported by day, in the owner\'s time zone', res.text.slice(0, 200));
+  const spentBy = (rows) => rows.filter((row) => row.project_id === paid.project_id);
+  const [row] = spentBy(res.json.rows);
+  const same = (r) => r && r.usd === 0.5 && r.premium === 2 && r.credits_nano === 3e9 && r.calls === 2 && r.input === run.session.input_tokens && r.output === run.session.output_tokens && r.backend === 'mock' && r.model === 'mock-1';
+  check(spentBy(res.json.rows).length === 1 && row.day === today && same(row), 'what a project spent today is what its sessions used: tokens, calls and cost in every unit', JSON.stringify(row));
+  check(spentBy(res.json.total).length === 1 && same(spentBy(res.json.total)[0]) && !('day' in spentBy(res.json.total)[0]), 'and so is what it spent in all');
+
+  // What was spent stays spent.
+  await api('DELETE', `/api/sessions/${paid.id}`);
+  res = await api('GET', '/api/spend?days=1');
+  check(res.json.days.length === 1 && same(spentBy(res.json.rows)[0]) && same(spentBy(res.json.total)[0]), 'deleting the session does not take back what it spent');
+  check((await api('GET', '/api/spend?days=100000')).json.days.length === 800 && (await api('GET', '/api/spend?days=-3')).json.days.length === 1, 'a report covers a bounded number of days');
+  check((await api('GET', '/api/spend', undefined, { anonymous: true })).status === 401, 'and is for the owner only');
+}
+
+console.log('routines without a schedule: prompts that are kept');
+{
+  const stream = await liveStream();
+  await stream.next((m) => m.t === 'hello');
+  // No schedule and no project: it does not run, it is used — a slash and its name in a message box.
+  res = await api('POST', '/api/routines', { name: '  Review PR! ', prompt: 'Review the changes.\r\nBe brief.  ' });
+  check(res.status === 200 && res.json.schedule === '' && res.json.project_id === '' && res.json.next_run_at === null, 'a routine needs no schedule and no project', res.text);
+  check(res.json.name === 'Review PR!' && res.json.slash === 'review-pr' && res.json.prompt === 'Review the changes.\nBe brief.', 'its name, as one word, is what is typed after a slash to get its prompt', res.text);
+  const kept = res.json;
+  check((await stream.next((m) => m.t === 'routine' && m.routine.id === kept.id)).routine.slash === 'review-pr', 'every open page hears of it');
+  check((await api('GET', '/api/bootstrap')).json.routines.some((r) => r.id === kept.id && r.slash === 'review-pr'), 'and a page that opens later has it from the start');
+  res = await api('POST', '/api/routines', { name: 'review  pr', prompt: 'another' });
+  check(res.status === 400 && res.json.error.includes('/review-pr'), 'two routines cannot be typed the same way', res.text);
+  check((await api('POST', '/api/routines', { name: 'Timed', prompt: 'x', schedule: '0 9 * * *' })).status === 400, 'a schedule needs a project to run in');
+  res = await api('POST', '/api/routines', { name: 'Explain', prompt: 'Explain $ARGUMENTS to someone new.', schedule: '0 9 * * *', project_id: routineProject.id });
+  check(res.status === 400 && res.json.error.includes('$ARGUMENTS'), 'a prompt with a place to fill in cannot run by itself', res.text);
+  check((await api('POST', '/api/routines', { name: 'Elsewhere', prompt: 'x', project_id: 'prj_nope' })).status === 400, 'a project that is named has to exist');
+
+  // Run by hand it needs a project; with one, "run now" starts a session with its prompt.
+  res = await api('POST', `/api/routines/${kept.id}/run`);
+  check(res.status === 503 && res.json.error.includes('no project'), 'without a project it is not run from the server, and says so', res.text);
+  const keptRepo = tempRepo();
+  const keptProject = await projectFor(keptRepo);
+  res = await api('PATCH', `/api/routines/${kept.id}`, { project_id: keptProject.id });
+  check(res.status === 200 && res.json.project_id === keptProject.id && res.json.schedule === '' && res.json.next_run_at === null, 'it is given a project and still has no schedule', res.text);
+  res = await api('POST', `/api/routines/${kept.id}/run`);
+  check(res.status === 200 && res.json.routine_id === kept.id && res.json.project_id === keptProject.id, 'and then runs when asked', res.text);
+  run = await eventsUntil(res.json.id, reached('idle'));
+  check(run.events[0].kind === 'user' && run.events[0].data.text === 'Review the changes.\nBe brief.' && run.events[0].data.source === 'routine', 'with its prompt as the first message');
+  // It never comes up by itself.
+  check((await api('GET', '/api/routines')).json.routines.find((r) => r.id === kept.id).next_run_at === null, 'it has no next run');
+  // Its project goes: a routine that was only kept stays, without one.
+  await api('DELETE', `/api/sessions/${res.json.id}`);
+  res = await api('DELETE', `/api/projects/${keptProject.id}`);
+  check(res.status === 200 && res.json.routines_removed === 0, 'a project that goes does not take a kept prompt with it', res.text);
+  check((await api('GET', '/api/routines')).json.routines.find((r) => r.id === kept.id)?.project_id === '', 'it is without a project again');
+  check((await api('DELETE', `/api/routines/${kept.id}`)).status === 200 && (await stream.next((m) => m.t === 'routine_removed' && m.id === kept.id)).id === kept.id, 'a routine is removed, and every page hears of that too');
+  check((await api('GET', '/api/prompts')).status === 404, 'there is no second list of saved prompts');
+  stream.close();
+}
+
 console.log('errors, search, housekeeping');
 res = await startIn(repo, { prompt: 'please fail now' });
 run = await eventsUntil(res.json.id, reached('error'));
@@ -588,8 +755,7 @@ check(fs.readdirSync(repo).filter((f) => f.startsWith('mock-')).length === 1, 't
 res = await api('GET', `/api/sessions/${s4}/diff?mode=worktree`);
 check(res.json.branch.startsWith('shepherd/') && res.json.files.length === 1, 'the isolated diff is on its own branch');
 await api('DELETE', `/api/sessions/${s4}`);
-await sleep(700);
-check(!fs.existsSync(wt.data.path), 'deleting the session removes its worktree');
+check(await until(() => !fs.existsSync(wt.data.path)), 'deleting the session removes its worktree');
 
 console.log('orchestrator');
 res = await api('POST', '/api/sessions', { kind: 'orchestrator', backend: 'mock', prompt: 'list workers' });
@@ -597,6 +763,7 @@ check(res.status === 200 && res.json.kind === 'orchestrator' && res.json.worker_
 check(!('system_prompt' in res.json.spec), 'its instructions are not stored with the session');
 const orch = res.json.id;
 run = await eventsUntil(orch, reached('idle'));
+check((await api('POST', `/api/sessions/${orch}/shell`, { command: 'ls' })).status === 400, 'Shepherd has no folder to run a command in');
 check(run.events.some((e) => e.kind === 'tool_start' && e.data.name === 'list_workers') && run.events.some((e) => e.kind === 'assistant' && e.data.text.includes('This server')),
   'the orchestrator uses its tools');
 /** Say something to the orchestrator and return what it answers. */
@@ -683,6 +850,14 @@ check(picked?.spec.model === 'mock-2' && picked.spec.effort === 'high', 'session
 check((await tell('show instructions')).includes("The user's standing instructions\nAlways answer like a pirate."), 'standing instructions reach a conversation that is already open');
 check((await api('PUT', '/api/settings', { ...settings, proxy: { https: 'socks5://proxy:1080' } })).status === 400, 'a proxy that cannot be used is refused');
 check((await api('PUT', '/api/settings', { ...settings, shepherd_context_limit: 500 })).status === 400, 'so is a context limit that leaves no room');
+{
+  // A Shepherd conversation whose context grew past the limit is compacted when its turn is over.
+  await api('PUT', '/api/settings', { ...settings, shepherd_context_limit: 10000 });
+  await tell(`list projects ${'and all there is to say about them '.repeat(80)}`);
+  run = await eventsUntil(orch, (ev) => ev.some((e) => e.kind === 'info' && e.data.sub === 'command' && e.data.command === 'compact'));
+  const asked = run.events.findLast((e) => e.kind === 'user' && e.data.command);
+  check(asked.data.text === '/compact' && asked.data.source === 'system' && run.session.context_tokens > 10000, 'a conversation that grew past the limit is compacted by itself', JSON.stringify(asked.data));
+}
 res = await api('PUT', '/api/settings', { ...settings, proxy: { https: 'http://user:secret@proxy.invalid:3128', no_proxy: 'localhost,.internal' } });
 check(res.status === 200 && res.json.settings.proxy.https.includes('secret'), 'a proxy is stored');
 check((await api('GET', '/api/audit')).json.entries.every((e) => !e.detail.includes('secret')), 'its password does not end up in the security log');
@@ -713,8 +888,7 @@ await api('PUT', '/api/settings', settings);
 console.log('the mark of a spoken message, and the one Shepherd');
 const byTitle = async (title) => (await api('GET', '/api/sessions')).json.sessions.find((x) => x.title === title);
 await api('POST', `/api/sessions/${orch}/messages`, { text: `in ${project.id} start: [voice] say it aloud`, source: 'voice' });
-let aloud;
-for (let i = 0; i < 100 && !(aloud = await byTitle('say it aloud')); i++) await new Promise((r) => setTimeout(r, 100));
+const aloud = await until(() => byTitle('say it aloud'));
 check(!!aloud, 'a spoken request starts a session');
 run = await eventsUntil(aloud.id, reached('idle'));
 const firstSaid = run.events.find((e) => e.kind === 'user');
@@ -780,14 +954,11 @@ if (!WORKER_BIN) {
   check(/up to date/.test(execFileSync(WORKER_BIN, ['update', '--dir', dir], { encoding: 'utf8' })), 'a worker of the server\'s version has nothing to update');
 
   let worker = spawn(WORKER_BIN, ['run', '--dir', dir, '--mock'], { stdio: 'ignore' });
-  const online = async (want) => {
-    for (let i = 0; i < 100; i++) {
+  const online = (want) =>
+    until(async () => {
       const w = (await api('GET', '/api/workers')).json.workers.find((x) => x.id === workerId);
-      if (w && w.online === want && (!want || w.info.backends.some((b) => b.name === 'mock'))) return w;
-      await sleep(100);
-    }
-    return null;
-  };
+      return w && w.online === want && (!want || w.info.backends.some((b) => b.name === 'mock')) && w;
+    });
   const w = await online(true);
   check(w && w.name === 'smoke-remote' && w.kind === 'remote', 'the remote worker connects and authenticates');
 
@@ -876,14 +1047,11 @@ if (!WORKER_BIN) {
     const identity = path.join(user, 'config', 'shepherd-worker', 'identity.key');
     check(machineId && fs.existsSync(identity) && fs.existsSync(program), 'the install script joins the machine: one worker, kept with its user', first.stdout + first.stderr);
     check(first.stdout.includes(`projects limited to ${code}`), 'and passes --root and --project to the worker', first.stdout);
-    const machine = async (want) => {
-      for (let i = 0; i < 100; i++) {
+    const machine = (want) =>
+      until(async () => {
         const w = (await api('GET', '/api/workers')).json.workers.find((x) => x.id === machineId);
-        if (want(w)) return w ?? true;
-        await sleep(100);
-      }
-      return null;
-    };
+        return want(w) && (w ?? true);
+      });
     check((await machine((w) => w))?.name === os.hostname(), 'it is named after the machine');
     check(spawnSync(program, ['join', '--url', URL_BASE, '--no-service'], { cwd: blog, env, encoding: 'utf8' }).stdout.includes(`Already joined ${URL_BASE} as ${machineId}`), 'joining again, from any folder, finds the same worker');
     const told = spawnSync(program, ['status'], { cwd: user, env, encoding: 'utf8' }).stdout;
@@ -936,14 +1104,11 @@ if (!WORKER_BIN) {
   const firstId = join('a').match(/ as (wrk_[a-z0-9]+)/)?.[1];
   check(firstId, 'a machine joins with the key from its environment');
   worker = spawn(WORKER_BIN, ['run', '--dir', path.join(joinDir, 'a')], { stdio: 'ignore', env: joinEnv });
-  const state = async (id, want) => {
-    for (let i = 0; i < 100; i++) {
+  const state = (id, want) =>
+    until(async () => {
       const w = (await api('GET', '/api/workers')).json.workers.find((x) => x.id === id);
-      if (w && want(w)) return w;
-      await sleep(100);
-    }
-    return null;
-  };
+      return w && want(w) && w;
+    });
   let joined = await state(firstId, (w) => w.online && w.info.backends.some((b) => b.name === 'mock'));
   const projectsOf = async (id) => (await api('GET', '/api/projects')).json.projects.filter((p) => p.worker_id === id);
   check(joined?.name === 'webshop' && (await projectsOf(firstId))[0]?.dir === fs.realpathSync(root), 'it shows up under its own name, with its workspace as a project', JSON.stringify(joined));
@@ -966,8 +1131,8 @@ if (!WORKER_BIN) {
   worker = spawn(WORKER_BIN, ['run', '--dir', path.join(joinDir, 'b')], { stdio: 'ignore', env: joinEnv });
   check(await state(firstId, (w) => w.online), 'and connects with its new identity');
   const stale = spawn(WORKER_BIN, ['run', '--dir', path.join(joinDir, 'a')], { stdio: 'ignore', env: joinEnv });
-  await sleep(1500);
-  check((await api('GET', '/api/audit')).json.entries.some((e) => e.action === 'worker.auth_rejected' && e.detail.includes(firstId)), 'its old identity no longer works');
+  const turnedAway = async () => (await api('GET', '/api/audit')).json.entries.some((e) => e.action === 'worker.auth_rejected' && e.detail.includes(firstId));
+  check(await until(turnedAway), 'its old identity no longer works');
   stale.kill('SIGKILL');
   const twinId = join('c').match(/ as (wrk_[a-z0-9]+)/)?.[1];
   check(twinId !== firstId && (await api('GET', '/api/workers')).json.workers.find((w) => w.id === twinId)?.name === 'webshop-2', 'a second machine with a name in use gets its own entry');
@@ -1039,21 +1204,14 @@ if (!WORKER_BIN) {
   const updCode = res.json.command.match(/--code ([a-z0-9]+)/)[1];
   const updId = execFileSync(exe, ['join', '--url', URL_BASE, '--code', updCode, '--no-service', '--mock', '--dir', path.join(updDir, 'w')], { encoding: 'utf8' }).match(/ as (wrk_[a-z0-9]+)/)[1];
   const updating = spawn(exe, ['run', '--dir', path.join(updDir, 'w')], { stdio: 'ignore' });
-  let replaced = false;
-  for (let i = 0; i < 150 && !replaced; i++) {
-    await sleep(100);
-    replaced = sha(exe) === offer.sha256;
-  }
-  check(replaced, 'a worker installs the newer build its server hands out');
+  check(await until(() => sha(exe) === offer.sha256, 15000), 'a worker installs the newer build its server hands out');
   check(await state(updId, (w) => w.online), 'and is back online running it');
   const configFile = path.join(updDir, 'w', 'config', 'config.json');
   // The worker records the build right after it swapped the executable: wait for that write.
-  let installedBuild = 0;
-  for (let i = 0; i < 50 && installedBuild !== offer.published; i++) {
-    try { installedBuild = JSON.parse(fs.readFileSync(configFile, 'utf8')).installed_build; } catch { /* being replaced */ }
-    if (installedBuild !== offer.published) await sleep(100);
-  }
-  check(installedBuild === offer.published, 'it remembers which build it installed, so an old offer cannot be replayed');
+  const recorded = () => {
+    try { return JSON.parse(fs.readFileSync(configFile, 'utf8')).installed_build === offer.published; } catch { return false; /* being replaced */ }
+  };
+  check(await until(recorded, 5000), 'it remembers which build it installed, so an old offer cannot be replayed');
   check(/up to date/.test(execFileSync(exe, ['update', '--dir', path.join(updDir, 'w')], { encoding: 'utf8' })), 'and has nothing more to update');
   // A manifest that is not signed by the worker's own server is refused.
   updating.kill('SIGKILL');

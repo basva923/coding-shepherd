@@ -32,6 +32,11 @@ test('the board shows the sessions side by side and can answer them', async ({ p
   await expect(calmTile).toContainText('Done. You said: a second message');
   await expect(reply).toHaveValue('');
 
+  // A line for the session's folder runs there, from a tile as from the conversation.
+  await reply.fill('!echo from the board');
+  await reply.press('Enter');
+  await expect(calmTile.getByRole('group', { name: 'Command: echo from the board' })).toContainText('exit 0');
+
   await calmTile.getByRole('link', { name: 'Calm one' }).click();
   await expect(page).toHaveURL(new RegExp(calm.id));
   await page.goto('/#/board');

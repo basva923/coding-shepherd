@@ -296,7 +296,7 @@ fn tool_list() -> Vec<ToolDef> {
         ),
         tool("search_sessions", true, "Search what was said and run in all sessions.", json!({"query": {"type": "string"}, "session_id": session}), &["query"]),
         tool("follow_session", false, "Get updates for a session you did not start.", json!({"session_id": session}), &["session_id"]),
-        tool("list_routines", true, "The user's routines: prompts that start a session in a project on a schedule.", json!({}), &[]),
+        tool("list_routines", true, "The user's routines: prompts they keep, most of which start a session in a project on a schedule.", json!({}), &[]),
         tool(
             "save_routine",
             false,
@@ -478,6 +478,10 @@ fn transcript_line(event: &Event) -> Option<String> {
     Some(match event.kind.as_str() {
         kind::USER => format!("[{}] {}", if text("source") == "orchestrator" { "you" } else { "user" }, one_line(text("text"), 600)),
         kind::ASSISTANT => format!("[agent] {}", one_line(text("text"), 1200)),
+        // Not the agent's doing: a command the user ran in the session's folder.
+        kind::TOOL_START if text("by") == "user" => {
+            format!("[the user ran] {}", one_line(d.pointer("/args/command").and_then(Value::as_str).unwrap_or_default(), 200))
+        }
         kind::TOOL_START => {
             let args = d.get("args").map(Value::to_string).unwrap_or_default();
             let what = if text("intent").is_empty() { one_line(&args, 140) } else { one_line(text("intent"), 140) };
@@ -893,6 +897,9 @@ async fn run_tool(hub: &Arc<Hub>, caller: &str, name: &str, args: &Value) -> Res
             };
             let saved = routines.save(existing.as_ref().map(|r| r.id.as_str()).unwrap_or_default(), change)?;
             let zone = routines.zone();
+            if saved.row.schedule.is_empty() {
+                return Ok(format!("Saved the routine \"{}\". It has no schedule: the user uses it themselves.", saved.row.name));
+            }
             let when = match saved.next_run_at {
                 Some(next) => format!("next run {} ({})", crate::cron::local_time(next, &zone), crate::routines::zone_name()),
                 None => "switched off".into(),
@@ -956,6 +963,8 @@ mod tests {
     fn transcripts_keep_signal_and_drop_noise() {
         assert_eq!(transcript_line(&event(1, kind::ASSISTANT, json!({"text": "done"}))).unwrap(), "[agent] done");
         assert!(transcript_line(&event(1, kind::TOOL_END, json!({"ok": true, "output": "x"}))).is_none());
+        let ran = event(1, kind::TOOL_START, json!({"id": "sh_1", "name": "shell", "by": "user", "args": {"command": "npm test\n--watch"}}));
+        assert_eq!(transcript_line(&ran).unwrap(), "[the user ran] npm test --watch");
         assert!(transcript_line(&event(1, kind::TOOL_END, json!({"ok": false, "output": "boom"}))).unwrap().contains("boom"));
         assert!(transcript_line(&event(1, kind::USAGE, json!({}))).is_none());
         assert!(transcript_line(&event(1, kind::STATE, json!({"state": "idle"}))).is_none());

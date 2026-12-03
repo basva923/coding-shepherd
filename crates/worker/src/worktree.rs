@@ -6,24 +6,12 @@
 //! stopped, and never holds up the session's actor.
 
 use crate::git;
+use crate::proc::{self, Output};
 use std::path::PathBuf;
-use std::process::Stdio;
-use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::{mpsc, oneshot};
-use tokio::time::Instant;
 
-/// A longer line is reported in pieces.
-const MAX_LINE: usize = 4096;
-/// A line that rewrites itself is reported this often at most.
-const STATUS_EVERY: Duration = Duration::from_millis(250);
 /// What is kept of the output for the trace: its end, where errors are.
-const MAX_OUTPUT: usize = 64 * 1024;
-/// How long output is still read once git ended: a program that the hook
-/// left running holds it open.
-const DRAIN: Duration = Duration::from_millis(500);
-/// Between asking git (and what it started) to end and making it.
-const TERM_GRACE: Duration = Duration::from_secs(3);
+pub const MAX_OUTPUT: usize = 64 * 1024;
 
 /// The worktree to make.
 #[derive(Debug, Clone)]
@@ -78,201 +66,24 @@ async fn add(order: &Order, steps: &mpsc::Sender<Step>, stop: oneshot::Receiver<
     result
 }
 
-async fn run(order: &Order, steps: &mpsc::Sender<Step>, mut stop: oneshot::Receiver<()>) -> Result<(), String> {
+/// Have git make it. Git gets a process group of its own (see [`proc::run`]),
+/// so that stopping it also stops what the hook runs.
+async fn run(order: &Order, steps: &mpsc::Sender<Step>, stop: oneshot::Receiver<()>) -> Result<(), String> {
     let target = order.target.to_string_lossy();
     let mut args = vec!["worktree", "add", "-b", &order.branch, &target];
     args.extend(order.base.as_deref().filter(|base| !base.is_empty()));
-    let mut child = git::command(&order.root, &args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        // Its own group, so that stopping it also stops what the hook runs.
-        .process_group(0)
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| format!("cannot run git: {e}"))?;
-    let group = child.id();
-    let (mut out, mut err) = (child.stdout.take(), child.stderr.take());
-    let (mut out_lines, mut err_lines) = (Lines::default(), Lines::default());
-    let mut printed = String::new();
-    let mut status = None;
-    let mut stopping = false;
-    // When waiting ends: for the rest of the output, or for git to obey.
-    let mut deadline: Option<Instant> = None;
-
-    while status.is_none() || out.is_some() || err.is_some() {
-        let mut found = Vec::new();
-        tokio::select! {
-            chunk = read(&mut out), if out.is_some() => match chunk {
-                Some(bytes) => out_lines.push(&bytes, &mut found),
-                None => out = None,
-            },
-            chunk = read(&mut err), if err.is_some() => match chunk {
-                Some(bytes) => err_lines.push(&bytes, &mut found),
-                None => err = None,
-            },
-            ended = child.wait(), if status.is_none() => {
-                status = Some(ended.map_err(|e| e.to_string())?);
-                deadline = Some(Instant::now() + DRAIN);
-            }
-            _ = &mut stop, if !stopping => {
-                stopping = true;
-                if status.is_none() {
-                    signal(group, SIGTERM);
-                    deadline = Some(Instant::now() + TERM_GRACE);
-                }
-            }
-            _ = async { tokio::time::sleep_until(deadline.unwrap()).await }, if deadline.is_some() => {
-                if status.is_some() {
-                    break;
-                }
-                signal(group, SIGKILL);
-                deadline = None;
-            }
-        }
-        report(found, steps, &mut printed).await;
-    }
-    if stopping {
-        // What ignored the request to end goes with git.
-        signal(group, SIGKILL);
-        return Err("stopped".into());
-    }
-    let mut rest = Vec::new();
-    out_lines.finish(&mut rest);
-    err_lines.finish(&mut rest);
-    report(rest, steps, &mut printed).await;
-    match status {
-        Some(status) if status.success() => Ok(()),
-        _ => {
-            keep_end(&mut printed, 2000);
-            Err(format!("git worktree add failed: {}", printed.trim()))
-        }
-    }
-}
-
-async fn report(found: Vec<Step>, steps: &mpsc::Sender<Step>, printed: &mut String) {
-    for step in found {
-        if let Step::Line(line) = &step {
-            printed.push_str(line);
-            keep_end(printed, MAX_OUTPUT);
-        }
-        // Nobody listening means it is being stopped.
-        let _ = steps.send(step).await;
-    }
-}
-
-async fn read(from: &mut Option<impl AsyncRead + Unpin>) -> Option<Vec<u8>> {
-    let mut chunk = vec![0; 8192];
-    match from.as_mut()?.read(&mut chunk).await {
-        Ok(n) if n > 0 => {
-            chunk.truncate(n);
-            Some(chunk)
-        }
-        _ => None,
-    }
-}
-
-/// Add to the output kept for the trace.
-pub fn keep(output: &mut String, line: &str) {
-    output.push_str(line);
-    keep_end(output, MAX_OUTPUT);
-}
-
-/// The end of the output, for whoever starts watching.
-pub fn recent(output: &str) -> &str {
-    let mut from = output.len().saturating_sub(4096);
-    while !output.is_char_boundary(from) {
-        from += 1;
-    }
-    &output[from..]
-}
-
-/// Cut `text` down to its last `max` bytes.
-fn keep_end(text: &mut String, max: usize) {
-    if text.len() > max {
-        let mut from = text.len() - max;
-        while !text.is_char_boundary(from) {
-            from += 1;
-        }
-        text.drain(..from);
-    }
-}
-
-/// What a terminal would show, line by line: a carriage return starts the
-/// line over.
-#[derive(Default)]
-struct Lines {
-    line: Vec<u8>,
-    returned: bool,
-    last_status: Option<Instant>,
-}
-
-impl Lines {
-    fn push(&mut self, bytes: &[u8], steps: &mut Vec<Step>) {
-        for &byte in bytes {
-            match byte {
-                b'\n' => {
-                    self.returned = false;
-                    self.end(steps);
-                }
-                b'\r' => self.returned = true,
-                _ => {
-                    if std::mem::take(&mut self.returned) {
-                        self.status(steps);
-                        self.line.clear();
-                    }
-                    self.line.push(byte);
-                    if self.line.len() >= MAX_LINE {
-                        self.end(steps);
-                    }
-                }
-            }
-        }
-        if self.returned {
-            self.status(steps);
-        }
-    }
-
-    fn finish(&mut self, steps: &mut Vec<Step>) {
-        if !self.line.is_empty() {
-            self.end(steps);
-        }
-    }
-
-    fn end(&mut self, steps: &mut Vec<Step>) {
-        let line = clean(&std::mem::take(&mut self.line));
-        steps.push(Step::Line(format!("{line}\n")));
-    }
-
-    fn status(&mut self, steps: &mut Vec<Step>) {
-        if self.last_status.is_some_and(|at| at.elapsed() < STATUS_EVERY) {
-            return;
-        }
-        let text = clean(&self.line);
-        if !text.trim().is_empty() {
-            self.last_status = Some(Instant::now());
-            steps.push(Step::Status(text.trim().chars().take(200).collect()));
-        }
-    }
-}
-
-/// Text without colours and control characters.
-fn clean(line: &[u8]) -> String {
-    let mut text = crate::copilot::strip_ansi(&String::from_utf8_lossy(line));
-    text.retain(|c| c == '\t' || !c.is_control());
-    text
-}
-
-const SIGTERM: i32 = 15;
-const SIGKILL: i32 = 9;
-
-/// Signal a process group that was started here.
-fn signal(group: Option<u32>, signal: i32) {
-    unsafe extern "C" {
-        fn kill(pid: i32, signal: i32) -> i32;
-    }
-    if let Some(group) = group.and_then(|id| i32::try_from(id).ok()).filter(|id| *id > 1) {
-        // SAFETY: `kill` takes two integers and touches no memory of ours.
-        unsafe { kill(-group, signal) };
+    let step = |output| {
+        Some(match output {
+            Output::Line(line) => Step::Line(line),
+            Output::Status(status) => Step::Status(status),
+        })
+    };
+    let exit = proc::run(git::command(&order.root, &args), steps, step, stop, None).await;
+    match exit {
+        proc::Exit { error: Some(e), .. } => Err(format!("cannot run git: {e}")),
+        proc::Exit { stopped: true, .. } => Err("stopped".into()),
+        exit if exit.success() => Ok(()),
+        exit => Err(format!("git worktree add failed: {}", exit.tail.trim())),
     }
 }
 
@@ -280,6 +91,7 @@ fn signal(group: Option<u32>, signal: i32) {
 mod tests {
     use super::*;
     use std::path::Path;
+    use std::time::Duration;
 
     /// A repository whose `post-checkout` hook is `hook`.
     fn repo(hook: &str) -> (PathBuf, Order) {
@@ -324,26 +136,6 @@ mod tests {
 
     fn has_branch(root: &Path) -> bool {
         std::process::Command::new("git").args(["rev-parse", "-q", "--verify", "refs/heads/shepherd/test"]).current_dir(root).output().unwrap().status.success()
-    }
-
-    #[test]
-    fn output_is_read_as_a_terminal_shows_it() {
-        let mut lines = Lines::default();
-        let mut steps = Vec::new();
-        lines.push(b"Updating: 1%\rUpdating: 2%\r", &mut steps);
-        assert_eq!(steps, [Step::Status("Updating: 1%".into())], "what follows at once is not reported");
-        steps.clear();
-        lines.push(b"Updating: done\n\x1b[32mgreen\x1b[0m\x07\r\nhalf", &mut steps);
-        assert_eq!(steps, [Step::Line("Updating: done\n".into()), Step::Line("green\n".into())]);
-        steps.clear();
-        lines.finish(&mut steps);
-        assert_eq!(steps, [Step::Line("half\n".into())]);
-        steps.clear();
-        lines.push(&vec![b'x'; MAX_LINE * 2], &mut steps);
-        assert_eq!(steps.len(), 2, "a line without an end is not collected forever");
-        let mut text = "é".repeat(10);
-        keep_end(&mut text, 5);
-        assert_eq!(text, "éé");
     }
 
     #[tokio::test]

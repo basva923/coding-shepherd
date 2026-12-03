@@ -107,7 +107,7 @@ export type Route =
   | { page: 'routines' }
   | { page: 'workers' }
   | { page: 'skills'; name?: string }
-  | { page: 'settings' };
+  | { page: 'settings'; section?: 'spending' };
 
 const decode = (part: string) => {
   try {
@@ -130,7 +130,7 @@ export function parseRoute(hash: string): Route {
   if (page === 'routines') return { page: 'routines' };
   if (page === 'workers') return { page: 'workers' };
   if (page === 'skills') return { page: 'skills', name: id ? decode(id) : undefined };
-  if (page === 'settings') return { page: 'settings' };
+  if (page === 'settings') return { page: 'settings', section: id === 'spending' ? 'spending' : undefined };
   return { page: 'home' };
 }
 

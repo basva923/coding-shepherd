@@ -2,7 +2,7 @@
 // questions, settings and housekeeping.
 import path from 'node:path';
 import { expect, test } from '@playwright/test';
-import { api, composer, makeRepo, openSession, send, startSession, traceOrder, waitForState } from '../support';
+import { api, composer, makeRepo, navigation, openSession, replies, said, send, sessionPanel, startSession, traceOrder, waitForState } from '../support';
 
 test.describe('sessions', () => {
   let repo = '';
@@ -39,15 +39,15 @@ test.describe('sessions', () => {
     await dialog.getByLabel('What should the agent do?').fill('describe the project');
     await dialog.getByRole('button', { name: 'Start' }).click();
     await expect(page).toHaveURL(/#\/s\/ses_/);
-    await expect(page.locator('.bubble')).toHaveText(/describe the project/);
-    await expect(page.locator('.msg-assistant')).toContainText('Done. You said: describe the project');
+    await expect(said(page)).toHaveText(/describe the project/);
+    await expect(replies(page)).toContainText('Done. You said: describe the project');
     // What was chosen is what the session runs with, and where.
-    const panel = page.getByRole('complementary', { name: 'Session' });
+    const panel = sessionPanel(page);
     await expect(panel.locator('dl.props')).toContainText(`Project${path.basename(repo)}`);
     await expect(panel.getByLabel('Model')).toHaveValue('mock-2');
     await expect(panel.getByLabel('Reasoning effort')).toHaveValue('high');
     // The new session is in the navigation right away.
-    await expect(page.getByRole('complementary', { name: 'Navigation' }).getByRole('link', { name: /describe the project/ })).toBeVisible();
+    await expect(navigation(page).getByRole('link', { name: /describe the project/ })).toBeVisible();
   });
 
   test('"n" opens the dialog, and a project can be added from it', async ({ page }) => {
@@ -85,24 +85,24 @@ test.describe('sessions', () => {
     for (let i = 0; i < 4; i++) await box.press('Backspace');
     await box.press('Enter');
     await expect(box).toHaveValue('');
-    const bubble = page.locator('.bubble').first();
+    const bubble = said(page).first();
     await expect(bubble).toContainText('first line');
     expect(await bubble.evaluate((el) => (el as HTMLElement).innerText)).toContain('first line\nsecond line');
-    await expect(page.locator('.msg-assistant')).toContainText('second line');
+    await expect(replies(page)).toContainText('second line');
   });
 
   test('a running turn can be steered and stopped', async ({ page, request }) => {
     const session = await startSession(request, { cwd: repo, prompt: 'do something slow', title: 'Slow one' });
     await openSession(page, session.id);
-    await expect(page.getByRole('complementary', { name: 'Session' }).getByText('Working')).toBeVisible();
+    await expect(sessionPanel(page).getByText('Working')).toBeVisible();
     await expect(page.locator('.tool-detail').filter({ hasText: 'step 1' }).first()).toBeVisible();
     await expect(page.getByRole('button', { name: 'Queue' })).toBeVisible();
     await send(page, 'use the other approach');
-    await expect(page.locator('.msg-assistant').filter({ hasText: 'adjusting course: use the other approach' })).toBeVisible();
-    await expect(page.locator('.bubble').filter({ hasText: 'use the other approach' })).toContainText('steered');
+    await expect(replies(page).filter({ hasText: 'adjusting course: use the other approach' })).toBeVisible();
+    await expect(said(page).filter({ hasText: 'use the other approach' })).toContainText('steered');
     await page.getByRole('button', { name: 'Stop' }).click();
     await expect(page.locator('.note').filter({ hasText: 'Stopped' })).toBeVisible();
-    await expect(page.getByRole('complementary', { name: 'Session' }).getByText('Idle')).toBeVisible();
+    await expect(sessionPanel(page).getByText('Idle')).toBeVisible();
     // A call that was cut off by the stop is not shown as still running.
     await expect(page.locator('.tools .spinner')).toHaveCount(0);
     await expect(page.getByRole('button', { name: 'Send' })).toBeVisible();
@@ -113,12 +113,12 @@ test.describe('sessions', () => {
     await openSession(page, session.id);
     const card = page.locator('.tcard').filter({ hasText: 'Run a shell command' });
     await expect(card).toContainText('rm -rf build/');
-    await expect(page.getByRole('complementary', { name: 'Session' }).getByText('Needs you: permission')).toBeVisible();
-    await expect(page.getByRole('complementary', { name: 'Navigation' }).getByText('Needs you')).toBeVisible();
+    await expect(sessionPanel(page).getByText('Needs you: permission')).toBeVisible();
+    await expect(navigation(page).getByText('Needs you')).toBeVisible();
     await card.getByRole('button', { name: 'Approve' }).click();
     await expect(card.getByText('approved')).toBeVisible();
-    await expect(page.locator('.msg-assistant')).toContainText('Done.');
-    await expect(page.getByRole('complementary', { name: 'Session' }).getByText('Idle')).toBeVisible();
+    await expect(replies(page)).toContainText('Done.');
+    await expect(sessionPanel(page).getByText('Idle')).toBeVisible();
     // Denying is recorded too.
     await send(page, 'this needs permission again');
     const second = page.locator('.tcard').filter({ hasText: 'Run a shell command' }).last();
@@ -134,7 +134,7 @@ test.describe('sessions', () => {
     await expect(page.getByRole('button', { name: 'Answer', exact: true })).toBeVisible();
     await card.getByRole('button', { name: 'Proper refactor' }).click();
     await expect(card.locator('.tcard-answer')).toHaveText('Proper refactor');
-    await expect(page.locator('.msg-assistant').filter({ hasText: 'Going with: Proper refactor' })).toBeVisible();
+    await expect(replies(page).filter({ hasText: 'Going with: Proper refactor' })).toBeVisible();
   });
 
   test('answers can be whole sentences, and are picked with a number key', async ({ page, request }) => {
@@ -173,23 +173,23 @@ test.describe('sessions', () => {
     await page.keyboard.press('2');
     await expect(card.locator('.tcard-answer')).toContainText('Rewrite the whole validation layer');
     await expect(page).toHaveURL(new RegExp(`#/s/${session.id}$`));
-    await expect(page.locator('.msg-assistant').filter({ hasText: 'Going with: Rewrite the whole validation layer' })).toBeVisible();
+    await expect(replies(page).filter({ hasText: 'Going with: Rewrite the whole validation layer' })).toBeVisible();
   });
 
   test('a side question is answered without becoming part of the conversation', async ({ page, request }) => {
     const session = await startSession(request, { cwd: repo, prompt: 'hello aside', title: 'Side questions' });
     await waitForState(request, session.id, 'idle');
     await openSession(page, session.id);
-    await expect(page.locator('.msg-assistant')).toContainText('Done. You said: hello aside');
+    await expect(replies(page)).toContainText('Done. You said: hello aside');
     await send(page, '/ask why did you do it that way?');
     const card = page.locator('.tcard-aside');
     await expect(card).toContainText('why did you do it that way?');
     await expect(card).toContainText("not in the agent's context");
     await expect(card).toContainText('Side answer to “why did you do it that way?”, after 1 turn(s) of the conversation.');
     // It is not a message of the conversation: no bubble, no reply, no turn.
-    await expect(page.locator('.bubble')).toHaveCount(1);
-    await expect(page.locator('.msg-assistant')).toHaveCount(1);
-    await expect(page.getByRole('complementary', { name: 'Session' }).getByText('Idle')).toBeVisible();
+    await expect(said(page)).toHaveCount(1);
+    await expect(replies(page)).toHaveCount(1);
+    await expect(sessionPanel(page).getByText('Idle')).toBeVisible();
     // It can be asked while the agent is working, too.
     await send(page, 'now do something slow');
     await expect(page.getByRole('button', { name: 'Stop' })).toBeVisible();
@@ -206,9 +206,9 @@ test.describe('sessions', () => {
     const session = await startSession(request, { cwd: repo, title: 'History' });
     await openSession(page, session.id);
     await send(page, 'first message');
-    await expect(page.locator('.msg-assistant').filter({ hasText: 'first message' })).toBeVisible();
+    await expect(replies(page).filter({ hasText: 'first message' })).toBeVisible();
     await send(page, 'second message');
-    await expect(page.locator('.msg-assistant').filter({ hasText: 'second message' })).toBeVisible();
+    await expect(replies(page).filter({ hasText: 'second message' })).toBeVisible();
     await composer(page).press('ArrowUp');
     await expect(composer(page)).toHaveValue('second message');
     await composer(page).press('ArrowUp');
@@ -223,20 +223,20 @@ test.describe('sessions', () => {
     const session = await startSession(request, { cwd: repo, prompt: 'please fail now', title: 'Fails' });
     await openSession(page, session.id);
     await expect(page.getByRole('alert').filter({ hasText: 'mock failure requested by the prompt' })).toBeVisible();
-    await expect(page.getByRole('complementary', { name: 'Session' }).locator('.state-error')).toHaveText('Error');
+    await expect(sessionPanel(page).locator('.state-error')).toHaveText('Error');
   });
 
   test('the panel changes name, model, permissions and trace detail', async ({ page, request }) => {
     const session = await startSession(request, { cwd: repo, prompt: 'hello panel', title: 'Panel session' });
     await waitForState(request, session.id, 'idle');
     await openSession(page, session.id);
-    const panel = page.getByRole('complementary', { name: 'Session' });
+    const panel = sessionPanel(page);
 
     await panel.getByRole('heading', { name: 'Panel session' }).click();
     await panel.getByLabel('Session name').fill('Renamed in the panel');
     await panel.getByLabel('Session name').press('Enter');
     await expect(panel.getByRole('heading', { name: 'Renamed in the panel' })).toBeVisible();
-    await expect(page.getByRole('complementary', { name: 'Navigation' }).getByRole('link', { name: /Renamed in the panel/ })).toBeVisible();
+    await expect(navigation(page).getByRole('link', { name: /Renamed in the panel/ })).toBeVisible();
 
     await panel.getByLabel('Model').selectOption('mock-2');
     await expect.poll(async () => (await api(request, 'get', `/api/sessions/${session.id}/events?limit=1`)).session.spec.model).toBe('mock-2');
@@ -264,6 +264,21 @@ test.describe('sessions', () => {
     await expect(page.locator('.reasoning-body')).toContainText('I will look around');
   });
 
+  test('a long run of tool calls folds down to its last steps', async ({ page, request }) => {
+    // The scripted agent takes a step a second for as long as it is let.
+    const session = await startSession(request, { cwd: repo, prompt: 'slow and steady', title: 'Many steps' });
+    await openSession(page, session.id);
+    const earlier = page.getByRole('button', { name: /^\d+ earlier steps/ });
+    await expect(earlier).toBeVisible({ timeout: 25_000 });
+    // What is going on now stays in view: the last few steps.
+    await expect(page.locator('.tools .tool')).toHaveCount(3);
+    await api(request, 'post', `/api/sessions/${session.id}/abort`);
+    await waitForState(request, session.id, 'idle');
+    await earlier.click();
+    await expect(earlier).toHaveCount(0);
+    expect(await page.locator('.tools .tool').count()).toBeGreaterThan(6);
+  });
+
   test('thoughts stay between the tool calls they came between', async ({ page, request }) => {
     // Three thoughts, each before a tool call: one stored as it was streamed,
     // one stored under another name, one never stored. Then a question, so
@@ -271,7 +286,7 @@ test.describe('sessions', () => {
     const session = await startSession(request, { cwd: repo, prompt: 'hold on', title: 'Thoughts' });
     await waitForState(request, session.id, 'idle');
     await openSession(page, session.id);
-    await expect(page.locator('.msg-assistant')).toContainText('Done. You said: hold on');
+    await expect(replies(page)).toContainText('Done. You said: hold on');
     await send(page, 'ponder deeply, then a question');
     // A thought says that it is being thought while it is the last thing there.
     await expect(page.locator('.reasoning').last()).toContainText('Thinking…');
@@ -289,7 +304,7 @@ test.describe('sessions', () => {
     expect(await turn()).toEqual(['reasoning', 'tools', 'reasoning', 'tools', 'reasoning', 'tools', 'card']);
 
     await page.locator('.tcard-pending').getByRole('button', { name: 'Quick fix' }).click();
-    await expect(page.locator('.msg-assistant').last()).toContainText('Done. You said: ponder deeply');
+    await expect(replies(page).last()).toContainText('Done. You said: ponder deeply');
     expect(await turn()).toEqual(['reasoning', 'tools', 'reasoning', 'tools', 'reasoning', 'tools', 'card', 'assistant', 'assistant']);
   });
 
@@ -298,7 +313,7 @@ test.describe('sessions', () => {
     await waitForState(request, session.id, 'idle');
     await openSession(page, session.id);
     await page.getByRole('button', { name: 'Archive', exact: true }).click();
-    const nav = page.getByRole('complementary', { name: 'Navigation' });
+    const nav = navigation(page);
     await expect(nav.getByRole('link', { name: /Housekeeping/ })).toHaveCount(0);
     await nav.getByRole('button', { name: /Archived/ }).click();
     await nav.getByRole('link', { name: /Housekeeping/ }).click();

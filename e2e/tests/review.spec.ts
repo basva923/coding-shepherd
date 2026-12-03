@@ -3,7 +3,7 @@
 import { expect, test, type BrowserContext, type Page } from '@playwright/test';
 import fs from 'node:fs';
 import path from 'node:path';
-import { makeRepo, openSession, startSession, waitForState } from '../support';
+import { makeRepo, openSession, replies, startSession, waitForState } from '../support';
 
 test.describe('review', () => {
   test.describe.configure({ mode: 'serial' });
@@ -138,7 +138,7 @@ test.describe('review', () => {
     expect(text).toContain('src/cart.ts:2 (before the change)\n  let sum = 0;\nWhy was the loop replaced?');
     expect(text).toContain('src/cart.ts:5\nexport const TAX = 0.21;\nTake the rate from the settings.');
     // The agent got exactly that.
-    await expect(page.locator('.msg-assistant').last()).toContainText('Done. You said: Code review — 3 comments');
+    await expect(replies(page).last()).toContainText('Done. You said: Code review — 3 comments');
     // Nothing is left to send, in either tab.
     await expect(other.getByRole('button', { name: 'Review', exact: true })).toBeVisible();
     await expect(other.locator('.comment-note')).toHaveCount(0);
@@ -162,7 +162,7 @@ test.describe('review', () => {
     const session = await startSession(request, { cwd: makeRepo('refs', { 'src/app.py': 'a = 1\nb = 2\nc = 3\n' }), prompt: 'look at `src/app.py:2` and `localhost:8080`', title: 'References' });
     await waitForState(request, session.id, 'idle');
     await openSession(page, session.id);
-    const reply = page.locator('.msg-assistant');
+    const reply = replies(page);
     await expect(reply.getByRole('link', { name: 'src/app.py:2' })).toBeVisible();
     // An address with a port is not a file.
     await expect(reply.getByRole('link', { name: 'localhost:8080' })).toHaveCount(0);

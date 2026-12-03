@@ -18,7 +18,7 @@
 //! for a while is ended; the next message starts a new one with `--resume`,
 //! which continues the same conversation from the CLI's own transcript.
 
-use crate::backend::{BackendEvent, EventSink, ToolDef, ToolHost, ToolResult};
+use crate::backend::{BackendEvent, EventSink, Picture, ToolDef, ToolHost, ToolResult};
 use crate::cli;
 use crate::copilot::SessionContext;
 use serde_json::{Map, Value, json};
@@ -495,8 +495,8 @@ struct Shared {
     commands: Vec<CommandInfo>,
     auto_approve: AtomicBool,
     pending: Mutex<Pending>,
-    /// Messages to send once the running turn is over.
-    queue: Mutex<VecDeque<String>>,
+    /// Messages to send once the running turn is over, with their pictures.
+    queue: Mutex<VecDeque<(String, Vec<Picture>)>>,
     /// A turn is running.
     busy: AtomicBool,
     /// The running turn was stopped on purpose: its end is not a failure.
@@ -504,6 +504,20 @@ struct Shared {
     /// Released on purpose: the end of its output is not a failure.
     closed: AtomicBool,
     last_activity: Mutex<Instant>,
+}
+
+/// The content of a user message: its text, or — with pictures — the
+/// pictures and then the text, as blocks.
+fn user_content(text: &str, pictures: &[Picture]) -> Value {
+    if pictures.is_empty() {
+        return json!(text);
+    }
+    let mut blocks: Vec<Value> =
+        pictures.iter().map(|picture| json!({"type": "image", "source": {"type": "base64", "media_type": picture.mime, "data": picture.base64()}})).collect();
+    if !text.is_empty() {
+        blocks.push(json!({"type": "text", "text": text}));
+    }
+    blocks.into()
 }
 
 impl Shared {
@@ -515,10 +529,12 @@ impl Shared {
         *self.last_activity.lock().unwrap() = Instant::now();
     }
 
-    fn user_message(&self, text: &str) {
+    fn user_message(&self, text: &str, pictures: &[Picture]) {
         self.touch();
         self.busy.store(true, Ordering::SeqCst);
-        self.proc.write(&json!({"type": "user", "message": {"role": "user", "content": text}, "parent_tool_use_id": null, "session_id": ""}));
+        self.proc.write(
+            &json!({"type": "user", "message": {"role": "user", "content": user_content(text, pictures)}, "parent_tool_use_id": null, "session_id": ""}),
+        );
     }
 
     fn command_allowed(&self, name: &str) -> bool {
@@ -540,7 +556,7 @@ impl Shared {
         }
         let next = self.queue.lock().unwrap().pop_front();
         match next {
-            Some(text) => self.user_message(&text),
+            Some((text, pictures)) => self.user_message(&text, &pictures),
             None => {
                 self.busy.store(false, Ordering::SeqCst);
                 self.emit(BackendEvent::State(SessionState::Idle, None));
@@ -558,15 +574,15 @@ impl ClaudeSession {
         &self.shared.native_id
     }
 
-    pub async fn send(&self, text: &str, mode: Delivery) -> Result<(), String> {
+    pub async fn send(&self, text: &str, mode: Delivery, pictures: Vec<Picture>) -> Result<(), String> {
         let shared = &self.shared;
         if shared.busy.load(Ordering::SeqCst) && mode == Delivery::Enqueue {
             // The CLI would fold a message into the running turn; a queued
             // one waits for that turn to end.
-            shared.queue.lock().unwrap().push_back(text.to_owned());
+            shared.queue.lock().unwrap().push_back((text.to_owned(), pictures));
             return Ok(());
         }
-        shared.user_message(text);
+        shared.user_message(text, &pictures);
         Ok(())
     }
 
@@ -592,10 +608,10 @@ impl ClaudeSession {
         }
         let text = if input.trim().is_empty() { format!("/{name}") } else { format!("/{name} {}", input.trim()) };
         if self.shared.busy.load(Ordering::SeqCst) {
-            self.shared.queue.lock().unwrap().push_back(text);
+            self.shared.queue.lock().unwrap().push_back((text, Vec::new()));
         } else {
             self.shared.emit(BackendEvent::State(SessionState::Running, None));
-            self.shared.user_message(&text);
+            self.shared.user_message(&text, &[]);
         }
         Ok(())
     }
@@ -1536,6 +1552,18 @@ fn find_program() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_message_with_pictures_is_blocks_and_one_without_is_text() {
+        assert_eq!(user_content("hello", &[]), json!("hello"));
+        let picture = Picture { mime: "image/png", bytes: b"\x89PNG".to_vec() };
+        assert_eq!(
+            user_content("what is this", std::slice::from_ref(&picture)),
+            json!([{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw=="}}, {"type": "text", "text": "what is this"}])
+        );
+        // A picture needs no words; an empty text block would be refused.
+        assert_eq!(user_content("", &[picture]).as_array().map(Vec::len), Some(1));
+    }
 
     fn persisted(events: &[BackendEvent]) -> Vec<(&'static str, Value)> {
         events

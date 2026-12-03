@@ -45,15 +45,14 @@ here has an end-to-end test (named in brackets; `smoke` is
   project waits for you [unit tests in `orchestrator.rs`].
 - The sessions it manages are listed next to the conversation; each session
   links back to it [shepherd].
-- Several conversations can exist side by side [shepherd].
 
 ## Coding sessions
 
 - Agents: **GitHub Copilot CLI** and **Claude Code**, wherever a worker has
   them installed and signed in; the default for new sessions is chosen in
-  Settings [claude, session]. With Claude Code: approvals, questions, side
-  questions, its slash commands, queued and steered messages, model and
-  reasoning changes, cost in dollars [claude].
+  Settings [settings, claude]. With Claude Code: approvals, questions, side
+  questions, its slash commands, queued messages, the model and reasoning
+  chosen at the start, cost in dollars [claude].
 - Start one by saying what to do and in which project; the project used
   last, or the one the lists show, is offered, and a new project can be
   added from the dialog. The model and its reasoning effort are shown, set
@@ -75,7 +74,25 @@ here has an end-to-end test (named in brackets; `smoke` is
   shown when it is a file of the session; one from elsewhere is a link and
   is never fetched [pictures].
 - Reply, queue a message for after the turn, steer the running turn, stop
-  it [session, smoke].
+  it [session, commands, shortcuts, smoke].
+- **Send a picture with a message**: paste a screenshot into the message
+  box, drop a picture on it or choose a file — up to eight, each shown
+  until it is sent and removable. The agent gets the picture (GitHub
+  Copilot as an attachment, Claude Code as an image), and the conversation
+  shows it with the message. PNG, JPEG, GIF and WebP go as they are;
+  another kind of picture, or one over 8 MB, is drawn again by the browser
+  as one that can be sent. What is not a picture is refused, and the
+  message stays in the box [attach, claude, copilot, smoke].
+- **Run a command yourself**: a line that starts with `!` runs in the
+  session's folder, in your shell on that machine. What it prints streams
+  into the conversation and stays there, with its exit code; long output
+  shows its end first. It is no turn — it runs while the agent works or
+  rests, spends nothing, and is stopped with its own button — and the
+  agent is told what you ran and what it printed with your next message,
+  once. A command ends after half an hour, with its session, and when it
+  is stopped, together with everything it started. Not in a Shepherd
+  conversation, which has no folder [shell, smoke; unit tests in
+  `shell.rs` and `proc.rs`].
 - Approve or deny tool requests; answer the agent's questions by button,
   number key or text — options may be whole sentences [session, smoke].
 - **Side questions** (`/ask`): answered from a copy of the conversation, so
@@ -115,12 +132,27 @@ here has an end-to-end test (named in brackets; `smoke` is
   - the app's: `/help`, `/ask`, `/new`, `/stop`, `/steer`, `/queue`,
     `/model`, `/effort`, `/auto`, `/confirm`, `/rename`, `/chat`, `/files`,
     `/changes`, `/trace`, `/voice`, `/archive`, `/delete`, `/shepherd`,
-    `/board`, `/projects`, `/workers`, `/skills`, `/shortcuts`, `/settings`;
+    `/board`, `/projects`, `/routines`, `/workers`, `/skills`, `/spending`,
+    `/shortcuts`, `/settings`;
+  - your routines: the prompts you keep (below);
   - the agent's own, run on its worker — for GitHub Copilot `/compact`,
     `/review`, `/usage`, `/context`, `/plan` and the rest of its list; for
     Claude Code `/compact`, `/context`, its skills and the rest of its list
     [commands, smoke, claude].
-- A draft is kept per session.
+- **The prompt of a routine, a slash away**: `/` and a routine's name, as
+  one word ("Review PR" is `/review-pr`), puts its prompt in the box, to
+  send or to add to; a prompt with `$ARGUMENTS` takes what you type after
+  its name there, and any other gets it added at the end. Every routine is
+  offered, with or without a schedule; one whose word is a command of the
+  app is not, and its card says so. Also in the new-session dialog and the
+  quick reply of the board [prompts, board, logic, smoke; unit test in
+  `routines.rs`].
+- **Keep a message you sent** as a routine from the conversation ("Keep as
+  a routine"): it starts without a schedule [prompts].
+- `!` at the start of a line runs a command in the session's folder, and a
+  pasted picture goes with the message (see *Coding sessions*)
+  [shell, attach].
+- A draft is kept per session, with the pictures that wait in it [attach].
 
 ## Keyboard
 
@@ -128,10 +160,11 @@ here has an end-to-end test (named in brackets; `smoke` is
   also from inside the message box [shortcuts].
 - Shortcuts for everything frequent: new session, next and previous
   session, archive this session (`e`), go to Shepherd, board, projects,
-  routines, workers, skills and settings, the views of a session, the
-  message box, folding the side panels, stopping a turn, queueing a message,
-  approving and denying, picking an answer, and a voice conversation (start
-  or end it, stop the reading, the microphone) [shortcuts, session, voice].
+  routines, workers, skills, settings and spending, the
+  views of a session, the message box, folding the side panels, stopping a
+  turn, queueing a message, approving and denying, picking an answer, and a
+  voice conversation (start or end it, stop the reading, the microphone)
+  [shortcuts, spending, session, voice].
 - Keys that decide something (approve, deny, pick an answer) only act on
   the session that is open, on one request at a time, and never on the
   board [shortcuts, session].
@@ -202,6 +235,30 @@ here has an end-to-end test (named in brackets; `smoke` is
 - Shows every project, or the one chosen in the navigation; "Archive done"
   then archives that project's finished sessions [projects].
 
+## Spending
+
+- A tab of Settings (`g $`, `/spending`): what your sessions used and what
+  their agents say it cost, per project and in all — today, this week, the
+  last thirty days and ever [spending, smoke].
+- A bar per day (the last thirty) or per week (the last fourteen), split by
+  project or by model; each bar says its total and its parts on hover, on
+  keyboard focus and to a screen reader, and the same numbers can be shown
+  as a table [spending, logic].
+- Units are shown one at a time and never added up: dollars (Claude Code),
+  premium requests and AI credits (GitHub Copilot), and tokens (every
+  agent). Only units in which something was spent are offered [spending,
+  logic].
+- A day is a day in your time zone, the one of Settings; a week starts on
+  Monday [unit tests in `spend.rs`, logic].
+- What was spent stays when its session is deleted, and what sessions used
+  before this existed is counted from their traces [spending, smoke, unit
+  tests in `db.rs`].
+- A session's cost goes on when its agent starts counting anew (a Claude
+  Code process that was idle is started again and counts from zero)
+  [unit test in `session.rs`].
+- The page follows the sessions: it asks again when one of them used
+  something [spending].
+
 ## Projects
 
 - A project is a name, a folder and the worker the folder is on. Coding
@@ -230,9 +287,17 @@ here has an end-to-end test (named in brackets; `smoke` is
 
 ## Routines
 
-- A routine is a prompt that starts a coding session in a project on a
-  schedule; optionally every run works in a git worktree of its own
-  [routines, smoke].
+- A routine is a prompt you keep. With a schedule it starts a coding
+  session in a project by itself; optionally every run works in a git
+  worktree of its own [routines, smoke].
+- **A routine needs no schedule.** Without one it is a prompt to use by
+  hand: with a slash and its name in a message box (see *Message box*), or,
+  when it has a project, with "Run now". It needs no project, has nothing
+  to switch on or off, and stays when a project it named is removed. A
+  prompt with `$ARGUMENTS` is one to fill in: it cannot have a schedule
+  [prompts, smoke].
+- Two routines cannot be typed the same way after a slash: names that
+  differ only in capitals and punctuation are one name [prompts, smoke].
 - The schedule is cron (minute, hour, day of the month, month, day of the
   week; lists, ranges, steps, names, `@daily` and the like). The dialog
   offers the common ones and shows the next runs of whatever is typed; what
@@ -252,8 +317,8 @@ here has an end-to-end test (named in brackets; `smoke` is
 - A run the server was not there for is made up for within a quarter of an
   hour, and skipped after that [unit test in `routines.rs`].
 - Run a routine now; switch it off and on; change it; remove it (its
-  sessions stay). Removing a project removes its routines
-  [routines, smoke].
+  sessions stay). Removing a project removes the routines that ran in it
+  on a schedule [routines, smoke].
 - Routines made or changed elsewhere — another tab, Shepherd — appear by
   themselves [routines].
 
@@ -340,7 +405,7 @@ here has an end-to-end test (named in brackets; `smoke` is
   another session's waveform button moves it there [voice].
 - What was heard is not always what was said: every agent is told to go by
   what you evidently meant, and Shepherd passes a request on with misheard
-  words put right, not copied [smoke].
+  words put right, not copied [unit test in `orchestrator.rs`].
 - The `[voice]` mark is for the agent only: it shows in no reply and in
   nothing Shepherd passes on to a session [shepherd, smoke].
 - Speech recognition and synthesis run on the server's CPU, with models
@@ -367,7 +432,8 @@ here has an end-to-end test (named in brackets; `smoke` is
 - Shepherd's standing instructions, context limit, and whether it may
   approve tool requests [settings, smoke].
 - Network proxy [settings, smoke].
-- The time zone the schedules of routines are in [routines, smoke].
+- The time zone the schedules of routines are in, and the days of spending
+  [routines, smoke].
 
 ## Account and security
 
@@ -394,4 +460,6 @@ here has an end-to-end test (named in brackets; `smoke` is
 - Material design; light, dark or system theme [settings].
 - No header: navigation drawer and session panel, both collapsible, both
   overlays on small screens [layout].
+- The pages of the app are one row of six at the foot of the navigation
+  [spending].
 - Dialogs open in the middle of the window [commands].

@@ -1,6 +1,6 @@
 // The keyboard: shortcuts, their overview, and the command palette.
 import { expect, test } from '@playwright/test';
-import { composer, makeRepo, openSession, startSession, waitForState } from '../support';
+import { composer, makeRepo, navigation, openSession, said, sessionPanel, startSession, waitForState } from '../support';
 
 test.describe('keyboard', () => {
   let first = '';
@@ -66,7 +66,7 @@ test.describe('keyboard', () => {
   test('j and k walk the sessions, / goes to the message box, and typing is never hijacked', async ({ page }) => {
     await openSession(page, second);
     await leaveBox(page);
-    const title = page.getByRole('complementary', { name: 'Session' }).getByRole('heading').first();
+    const title = sessionPanel(page).getByRole('heading').first();
     const before = await title.innerText();
     // Walking looks at sessions: the focus stays out of their message boxes, so the next key is a key again.
     await page.keyboard.press('j');
@@ -93,8 +93,8 @@ test.describe('keyboard', () => {
   test('the panels fold away with [ and ]', async ({ page }) => {
     await openSession(page, first);
     await leaveBox(page);
-    const nav = page.getByRole('complementary', { name: 'Navigation' });
-    const panel = page.getByRole('complementary', { name: 'Session' });
+    const nav = navigation(page);
+    const panel = sessionPanel(page);
     const wide = (await nav.boundingBox())!.width;
     await page.keyboard.press('[');
     await expect.poll(async () => (await nav.boundingBox())!.width).toBeLessThan(80);
@@ -143,7 +143,7 @@ test.describe('keyboard', () => {
     await composer(page).fill('and then this');
     await composer(page).press('Alt+Enter');
     // Queued, not steered.
-    await expect(page.locator('.bubble').filter({ hasText: 'and then this' })).not.toContainText('steered');
+    await expect(said(page).filter({ hasText: 'and then this' })).not.toContainText('steered');
     await composer(page).press('Control+.');
     await expect(page.locator('.note').filter({ hasText: 'Stopped' })).toBeVisible();
 

@@ -155,16 +155,47 @@ struct Message {
     mode: Delivery,
     #[serde(default)]
     source: String,
+    /// Pictures that go with it: the ids `POST …/pictures` answered with.
+    #[serde(default)]
+    images: Vec<String>,
 }
 
 async fn send_message(req: &mut Request) -> Api {
     let id = known_session(req)?;
     let input: Message = body(req).await?;
     let source = if input.source == "voice" { "voice" } else { "user" };
-    app().hub.send_message(&id, &input.text, input.mode, source)?;
+    app().hub.send_pictured(&id, &input.text, input.mode, source, input.images)?;
     Ok(json!({"ok": true}))
 }
 crate::endpoint!(send_message_handler => send_message);
+
+#[derive(Deserialize)]
+struct Shell {
+    command: String,
+}
+
+/// `POST /api/sessions/{id}/shell` — run a command in the session's folder,
+/// as the user: what a line starting with `!` does. Answers with the id of
+/// its step in the trace; what it prints arrives there.
+async fn shell(req: &mut Request) -> Api {
+    let id = known_session(req)?;
+    let input: Shell = body(req).await?;
+    let step = app()
+        .hub
+        .shell(&id, &input.command)
+        .map_err(|message| if message.contains("offline") { ApiError::unavailable(message) } else { ApiError::bad(message) })?;
+    Ok(json!({"id": step}))
+}
+crate::endpoint!(shell_handler => shell);
+
+/// `DELETE /api/sessions/{id}/shell/{shell}` — stop such a command, with
+/// what it started.
+async fn shell_stop(req: &mut Request) -> Api {
+    let id = known_session(req)?;
+    app().hub.shell_stop(&id, &param(req, "shell")?).map_err(ApiError::unavailable)?;
+    Ok(json!({"ok": true}))
+}
+crate::endpoint!(shell_stop_handler => shell_stop);
 
 #[derive(Deserialize)]
 struct Command {

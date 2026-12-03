@@ -6,7 +6,7 @@
 //! restarted transparently if it dies; sessions re-attach with
 //! `session.resume` the next time they are used.
 
-use crate::backend::{BackendEvent, EventSink, ToolDef, ToolHost};
+use crate::backend::{BackendEvent, EventSink, Picture, ToolDef, ToolHost};
 use crate::rpc::{Incoming, RpcClient, RpcError};
 use serde_json::{Value, json};
 use shepherd_protocol::{BackendInfo, CommandInfo, Delivery, LoginPrompt, ModelInfo, PermissionMode, SessionKind, SessionSpec, SessionState, kind};
@@ -438,6 +438,21 @@ impl Shared {
     }
 }
 
+/// The parameters of `session.send` for a message and its pictures. A
+/// picture travels as a blob attachment, as the CLI's own clients paste one.
+fn send_params(text: &str, mode: Delivery, pictures: &[Picture]) -> Value {
+    let mode = match mode {
+        Delivery::Enqueue => "enqueue",
+        Delivery::Steer => "immediate",
+    };
+    let mut params = json!({"prompt": text, "mode": mode});
+    if !pictures.is_empty() {
+        let blob = |(n, picture): (usize, &Picture)| json!({"type": "blob", "data": picture.base64(), "mimeType": picture.mime, "displayName": format!("picture-{}.{}", n + 1, picture.extension())});
+        params["attachments"] = pictures.iter().enumerate().map(blob).collect();
+    }
+    params
+}
+
 /// A session that waits to be told whether its folder is trusted.
 struct TrustGate {
     request_id: String,
@@ -449,7 +464,7 @@ struct TrustGate {
     method: &'static str,
     params: Value,
     /// What was said in the meantime.
-    held: Vec<(String, Delivery)>,
+    held: Vec<(String, Delivery, Vec<Picture>)>,
 }
 
 pub struct CopilotSession {
@@ -469,16 +484,12 @@ impl CopilotSession {
         self.shared.client.call(method, params).await.map_err(|e| e.to_string())
     }
 
-    pub async fn send(&self, text: &str, mode: Delivery) -> Result<(), String> {
+    pub async fn send(&self, text: &str, mode: Delivery, pictures: Vec<Picture>) -> Result<(), String> {
         if let Some(gate) = self.gate.lock().unwrap().as_mut() {
-            gate.held.push((text.to_owned(), mode));
+            gate.held.push((text.to_owned(), mode, pictures));
             return Ok(());
         }
-        let mode = match mode {
-            Delivery::Enqueue => "enqueue",
-            Delivery::Steer => "immediate",
-        };
-        self.call("session.send", json!({"prompt": text, "mode": mode})).await.map(drop)
+        self.call("session.send", send_params(text, mode, &pictures)).await.map(drop)
     }
 
     pub async fn abort(&self) -> Result<(), String> {
@@ -606,8 +617,8 @@ impl CopilotSession {
             let _ = self.shared.sink.send(after);
         }
         outcome?;
-        for (text, mode) in gate.held {
-            self.send(&text, mode).await?;
+        for (text, mode, pictures) in gate.held {
+            self.send(&text, mode, pictures).await?;
         }
         Ok(())
     }
@@ -1697,7 +1708,10 @@ mod tests {
     /// down how it was started, and answers `status.get` with the version it
     /// was asked to run (else the one "in the program", 1.0.0). It then
     /// reads until it is ended, with its output still open: closing that is
-    /// how a process is seen to have stopped.
+    /// how a process is seen to have stopped. (`dd` makes its own output the
+    /// file it writes to, so the output is handed to it a second time, as
+    /// descriptor 3: without that the process looked ended a moment after it
+    /// answered, whenever the test was slow enough to notice.)
     fn fake_cli(dir: &std::path::Path, rejects_flag: bool) -> String {
         use std::os::unix::fs::PermissionsExt;
         let path = dir.join("copilot");
@@ -1711,7 +1725,7 @@ mod tests {
              dd bs=1 count=\"$length\" of=/dev/null 2>/dev/null\n\
              body='{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"version\":\"'$v'\"}}}}'\n\
              printf 'Content-Length: %d\\r\\n\\r\\n%s' ${{#body}} \"$body\"\n\
-             exec dd of=/dev/null 2>/dev/null\n",
+             exec dd of=/dev/null 2>/dev/null 3>&1\n",
             dir.display()
         );
         // Written by another process: a file this one has open for writing
@@ -1728,6 +1742,21 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("shepherd-copilot-test-{}", shepherd_protocol::enc::random_b32(8)));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn pictures_go_with_a_message_as_attachments() {
+        assert_eq!(send_params("hello", Delivery::Enqueue, &[]), json!({"prompt": "hello", "mode": "enqueue"}));
+        let pictures = [Picture { mime: "image/png", bytes: b"\x89PNG".to_vec() }, Picture { mime: "image/jpeg", bytes: vec![0xff, 0xd8, 0xff] }];
+        let params = send_params("what is this", Delivery::Steer, &pictures);
+        assert_eq!((params["prompt"].as_str(), params["mode"].as_str()), (Some("what is this"), Some("immediate")));
+        assert_eq!(
+            params["attachments"],
+            json!([
+                {"type": "blob", "data": "iVBORw==", "mimeType": "image/png", "displayName": "picture-1.png"},
+                {"type": "blob", "data": "/9j/", "mimeType": "image/jpeg", "displayName": "picture-2.jpeg"},
+            ])
+        );
     }
 
     #[tokio::test]

@@ -106,6 +106,21 @@ pub async fn handler(req: &mut Request, res: &mut Response) {
     }
 }
 
+/// `POST /api/sessions/{id}/pictures` — a picture to go with the next
+/// message to a session (a screenshot pasted into the message box); the body
+/// is the picture. It is sent on to the session's worker, where it waits for
+/// that message, and answered with its name: `{id, mime, size}`.
+async fn upload(req: &mut Request) -> crate::http::Api {
+    let session = param(req, "id")?;
+    if app().hub.session(&session).is_none() {
+        return Err(ApiError::not_found("unknown session"));
+    }
+    let too_large = || ApiError { status: StatusCode::PAYLOAD_TOO_LARGE, message: format!("a picture is at most {} MB", image::MAX_BYTES / (1024 * 1024)) };
+    let bytes = req.payload_with_max_size(image::MAX_BYTES).await.map_err(|_| too_large())?.clone();
+    app().hub.stage_picture(&session, &bytes).await.map_err(crate::files::worker_error)
+}
+crate::endpoint!(upload_handler => upload);
+
 #[cfg(test)]
 mod tests {
     use super::*;

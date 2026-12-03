@@ -35,8 +35,9 @@ UI.
   Uninstalling a worker is a click in the UI.
 - **Projects.** A project is a name, a folder and the worker it is on.
   Sessions start in a project, and the lists show every project or one.
-- **Routines.** A prompt that starts a session in a project on a schedule —
-  every weekday at nine, every hour — in your time zone.
+- **Routines.** A prompt you keep. A slash and its name puts it in any
+  message box (`/review-pr`); with a schedule it also starts a session in a
+  project by itself — every weekday at nine, every hour — in your time zone.
 - **Full trace, live.** Every message, reasoning block, tool call, approval,
   model switch and usage record is stored in SQLite and streamed live.
   The pictures an agent looks at — an image it reads, a screenshot a tool
@@ -46,6 +47,12 @@ UI.
   requests, answer the agent's questions.
 - **Side questions.** `/ask` gets an answer from the conversation without
   adding to it: handy for follow-ups that the agent need not remember.
+- **Your own commands.** `!npm test` runs in the session's folder without
+  asking the agent; it is told what was printed with your next message.
+- **Screenshots.** Paste a picture into the message box and the agent sees
+  it.
+- **Spending.** Under Settings: what every project used and cost — today,
+  this week, the last thirty days and ever — with a bar per day or per week.
 - **Slash commands and shortcuts.** `/model`, `/stop`, `/files`, `/new`, …
   and the agent's own (`/compact`, `/review`, `/usage`, …) from one menu; a
   command palette (Ctrl/⌘ K) and keys for everything frequent (`?` lists
@@ -165,6 +172,19 @@ conversation but does not become part of it. The up arrow brings back
 earlier messages; `?` lists the keyboard shortcuts and Ctrl/⌘ K jumps to
 any session or action.
 
+Your routines are in the same menu: `/` and the name of one, as one word,
+puts its prompt in the box. Where the prompt says `$ARGUMENTS`, what you
+type after the name is filled in. A routine needs no schedule for this: make
+one without, on the Routines page or from a message you sent.
+
+A line that starts with `!` is not for the agent: `!git status` runs in the
+session's folder, in your shell on that machine, and shows what it printed.
+It needs no turn and can run while the agent works. The agent is told what
+you ran and what it printed with your next message.
+
+Paste a screenshot into the box (or drop a picture on it, or use the picture
+button) to send it with your message.
+
 ### Reviewing what a session did
 
 In **Changes**, point at a line and press the plus next to its number; in
@@ -270,11 +290,16 @@ environment.
 
 ## Routines
 
-A routine starts a coding session in a project on a schedule. Under
-**Routines**, choose what the agent should do each time, the project and
-when: one of the common schedules or any cron expression (`0 9 * * 1-5` is
-weekdays at nine) — the dialog shows the next runs as you type. Times are in
-your time zone (Settings → Routines), which starts as your browser's.
+A routine is a prompt you keep. Under **Routines**, write what the agent
+should do and give it a name: a slash and that name, as one word, puts the
+prompt in any message box ("Review PR" is `/review-pr`). That is all a
+routine has to be — choose **No schedule**.
+
+With a schedule a routine also starts a coding session in a project by
+itself. Choose the project and when: one of the common schedules or any cron
+expression (`0 9 * * 1-5` is weekdays at nine) — the dialog shows the next
+runs as you type. Times are in your time zone (Settings → Routines), which
+starts as your browser's.
 
 Each run is an ordinary session named after the routine, optionally in a git
 worktree of its own, and works unattended with your default agent and model.
@@ -557,6 +582,8 @@ agent:
   one file per feature. They need a browser: `npx playwright install chromium`
   in `e2e/`, or `SHEPHERD_E2E_CHANNEL=chrome` to use an installed Chrome.
   With `SHEPHERD_VOICE_MODELS` set they also cover dictation and read-aloud.
+  What only computes (what a `/` or a `!` means, how spending is put into
+  days and bars) is tested there without a browser, in `logic.spec.ts`.
 
 The voice crate has its own tests against the real models when
 `SHEPHERD_VOICE_MODELS` points at a directory (missing models are downloaded

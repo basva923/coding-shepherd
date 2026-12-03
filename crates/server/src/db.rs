@@ -245,6 +245,112 @@ const SCHEMA: &[&str] = &[
         PRIMARY KEY (session_id, id, offset)
     );
     ",
+    // v8: what was spent, and saved prompts.
+    //
+    // `spend` is a ledger beside the traces: tokens, model calls and cost per
+    // quarter of an hour (UTC), project, agent and model. It is written with
+    // the events it is counted from and outlives the sessions: what was
+    // spent stays spent when a session is deleted. A quarter of an hour,
+    // because time zones differ by as little as that, and a day is the
+    // owner's day (see `spend.rs`).
+    //
+    // It starts with what the traces hold. Tokens are the sum of the model
+    // calls. Cost is reported as a running total per session, which starts
+    // over when the agent's process does: what a report adds is the
+    // difference with the one before it, or all of it when it is lower.
+    "
+    CREATE TABLE spend (
+        bucket INTEGER NOT NULL,
+        project_id TEXT NOT NULL,
+        backend TEXT NOT NULL,
+        model TEXT NOT NULL,
+        calls INTEGER NOT NULL DEFAULT 0,
+        input INTEGER NOT NULL DEFAULT 0,
+        output INTEGER NOT NULL DEFAULT 0,
+        cache_read INTEGER NOT NULL DEFAULT 0,
+        cache_write INTEGER NOT NULL DEFAULT 0,
+        reasoning INTEGER NOT NULL DEFAULT 0,
+        premium REAL NOT NULL DEFAULT 0,
+        credits_nano INTEGER NOT NULL DEFAULT 0,
+        usd REAL NOT NULL DEFAULT 0,
+        PRIMARY KEY (bucket, project_id, backend, model)
+    ) WITHOUT ROWID;
+
+    CREATE TEMP TABLE spend_source AS
+    SELECT e.session_id, e.seq, max(e.ts, 0) / 900000 AS bucket, e.kind,
+           coalesce(s.project_id, '') AS project_id,
+           substr(coalesce(json_extract(s.spec, '$.backend'), ''), 1, 40) AS backend,
+           substr(coalesce(s.model, json_extract(s.spec, '$.model'), ''), 1, 100) AS model,
+           json_extract(e.data, '$.model') AS said,
+           json_extract(e.data, '$.input') AS input,
+           json_extract(e.data, '$.output') AS output,
+           json_extract(e.data, '$.cache_read') AS cache_read,
+           json_extract(e.data, '$.cache_write') AS cache_write,
+           json_extract(e.data, '$.reasoning') AS reasoning,
+           json_extract(e.data, '$.usd') AS usd,
+           json_extract(e.data, '$.credits_nano') AS credits_nano,
+           json_extract(e.data, '$.premium_requests') AS premium
+    FROM events e JOIN sessions s ON s.id = e.session_id
+    WHERE e.kind IN ('usage', 'cost') AND json_valid(e.data) AND json_valid(s.spec);
+
+    INSERT INTO spend (bucket, project_id, backend, model, calls, input, output, cache_read, cache_write, reasoning)
+    SELECT bucket, project_id, backend, CASE WHEN typeof(said) = 'text' AND said <> '' THEN substr(said, 1, 100) ELSE model END, count(*),
+           CAST(total(CASE WHEN typeof(input) = 'integer' THEN min(max(input, 0), 1000000000000) ELSE 0 END) AS INTEGER),
+           CAST(total(CASE WHEN typeof(output) = 'integer' THEN min(max(output, 0), 1000000000000) ELSE 0 END) AS INTEGER),
+           CAST(total(CASE WHEN typeof(cache_read) = 'integer' THEN min(max(cache_read, 0), 1000000000000) ELSE 0 END) AS INTEGER),
+           CAST(total(CASE WHEN typeof(cache_write) = 'integer' THEN min(max(cache_write, 0), 1000000000000) ELSE 0 END) AS INTEGER),
+           CAST(total(CASE WHEN typeof(reasoning) = 'integer' THEN min(max(reasoning, 0), 1000000000000) ELSE 0 END) AS INTEGER)
+    FROM spend_source WHERE kind = 'usage' GROUP BY 1, 2, 3, 4;
+
+    INSERT INTO spend (bucket, project_id, backend, model, usd)
+    SELECT bucket, project_id, backend, model, sum(added) FROM (
+        SELECT bucket, project_id, backend, model, usd - CASE WHEN usd >= lag(usd, 1, 0) OVER run THEN lag(usd, 1, 0) OVER run ELSE 0 END AS added
+        FROM spend_source WHERE kind = 'cost' AND typeof(usd) IN ('integer', 'real') AND usd >= 0 AND usd < 1e9
+        WINDOW run AS (PARTITION BY session_id ORDER BY seq))
+    WHERE added > 0 GROUP BY 1, 2, 3, 4
+    ON CONFLICT (bucket, project_id, backend, model) DO UPDATE SET usd = usd + excluded.usd;
+
+    INSERT INTO spend (bucket, project_id, backend, model, premium)
+    SELECT bucket, project_id, backend, model, sum(added) FROM (
+        SELECT bucket, project_id, backend, model, premium - CASE WHEN premium >= lag(premium, 1, 0) OVER run THEN lag(premium, 1, 0) OVER run ELSE 0 END AS added
+        FROM spend_source WHERE kind = 'cost' AND typeof(premium) IN ('integer', 'real') AND premium >= 0 AND premium < 1e9
+        WINDOW run AS (PARTITION BY session_id ORDER BY seq))
+    WHERE added > 0 GROUP BY 1, 2, 3, 4
+    ON CONFLICT (bucket, project_id, backend, model) DO UPDATE SET premium = premium + excluded.premium;
+
+    INSERT INTO spend (bucket, project_id, backend, model, credits_nano)
+    SELECT bucket, project_id, backend, model, CAST(total(added) AS INTEGER) FROM (
+        SELECT bucket, project_id, backend, model,
+               credits_nano - CASE WHEN credits_nano >= lag(credits_nano, 1, 0) OVER run THEN lag(credits_nano, 1, 0) OVER run ELSE 0 END AS added
+        FROM spend_source WHERE kind = 'cost' AND typeof(credits_nano) = 'integer' AND credits_nano >= 0 AND credits_nano < 1000000000000000
+        WINDOW run AS (PARTITION BY session_id ORDER BY seq))
+    WHERE added > 0 GROUP BY 1, 2, 3, 4
+    ON CONFLICT (bucket, project_id, backend, model) DO UPDATE SET credits_nano = credits_nano + excluded.credits_nano;
+
+    DROP TABLE spend_source;
+
+    -- Prompts the owner saved, to be had in a message box by typing a slash
+    -- and their name.
+    CREATE TABLE prompts (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE,
+        text TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    );
+    ",
+    // v9: a saved prompt is a routine without a schedule. For a moment they
+    // were a table of their own; what was saved there becomes routines that
+    // run in no project and at no time, under the name they had (or that
+    // name with "-prompt", where a routine has it already).
+    "
+    INSERT INTO routines (id, name, prompt, schedule, project_id, worktree, enabled, created_at, since)
+    SELECT 'rtn_' || substr(p.id, 5),
+           CASE WHEN EXISTS (SELECT 1 FROM routines r WHERE lower(r.name) = lower(p.name)) THEN p.name || '-prompt' ELSE p.name END,
+           p.text, '', '', 0, 1, p.created_at, p.created_at
+    FROM prompts p;
+    DROP TABLE prompts;
+    ",
 ];
 
 pub struct Db {
@@ -525,6 +631,116 @@ mod tests {
         for none in ["a3", "g1", "o1"] {
             assert_eq!(project_of(none), None, "{none}");
         }
+    }
+
+    /// What the traces say was spent before there was a ledger is in it.
+    #[test]
+    fn the_ledger_starts_with_what_the_traces_hold() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        for (index, sql) in SCHEMA.iter().take(7).enumerate() {
+            conn.execute_batch(sql).unwrap();
+            conn.execute_batch(&format!("PRAGMA user_version = {}", index + 1)).unwrap();
+        }
+        // Quarter 2 starts at 1 800 000 ms.
+        conn.execute_batch(
+            r#"
+            INSERT INTO sessions (id, worker_id, kind, spec, model, project_id, created_at, updated_at) VALUES
+                ('c1', 'w', 'coding', '{"backend":"claude","cwd":"/shop"}', 'sonnet', 'prj_shop', 1, 1),
+                ('g1', 'w', 'coding', '{"backend":"copilot","cwd":"/blog","model":"auto"}', NULL, 'prj_blog', 1, 1),
+                ('o1', 'w', 'orchestrator', '{"backend":"claude","cwd":"/"}', NULL, NULL, 1, 1);
+            INSERT INTO events (session_id, seq, ts, kind, data) VALUES
+                ('c1', 1, 100, 'user', '{"text":"hi"}'),
+                ('c1', 2, 200, 'usage', '{"model":"haiku","input":100,"output":20,"cache_read":50,"cache_write":5,"reasoning":7,"cost":1.0}'),
+                ('c1', 3, 300, 'usage', '{"model":"haiku","input":10,"output":5}'),
+                ('c1', 4, 400, 'usage', '{"input":1,"output":1}'),
+                ('c1', 5, 500, 'cost', '{"usd":0.25}'),
+                ('c1', 6, 1800000, 'cost', '{"usd":0.75}'),
+                -- The agent's process was started again: its total starts over.
+                ('c1', 7, 1800100, 'cost', '{"usd":0.125}'),
+                ('c1', 8, 1800200, 'cost', '{"usd":0.375}'),
+                -- What is no amount counts for nothing, and does not look like a new start.
+                ('c1', 9, 1800300, 'cost', '{"usd":"much"}'),
+                ('c1', 10, 1800400, 'cost', '{"usd":-4}'),
+                ('c1', 11, 1800500, 'cost', '{"usd":0.5}'),
+                ('c1', 12, 1800600, 'usage', '{"model":7,"input":-5,"output":"x","cache_read":99999999999999999}'),
+                ('g1', 1, 100, 'cost', '{"credits_nano":500,"premium_requests":2}'),
+                ('g1', 2, 200, 'cost', '{"credits_nano":900,"premium_requests":2}'),
+                ('g1', 3, 300, 'cost', '{"credits_nano":100,"premium_requests":1}'),
+                ('g1', 4, 400, 'usage', '{"input":3}'),
+                ('o1', 1, 100, 'usage', '{"model":"opus","input":40,"output":2}'),
+                -- A trace whose session is gone, and an event that is no JSON.
+                ('gone', 1, 100, 'usage', '{"input":1000}'),
+                ('c1', 13, 100, 'usage', 'not json');
+            "#,
+        )
+        .unwrap();
+        migrate(&mut conn).unwrap();
+
+        type Row = (i64, String, String, String, i64, i64, i64, i64, f64, i64, f64);
+        let rows: Vec<Row> = conn
+            .prepare("SELECT bucket, project_id, backend, model, calls, input, output, cache_read, premium, credits_nano, usd FROM spend ORDER BY project_id, bucket, model")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let row = |bucket, project: &str, backend: &str, model: &str, calls, input, output, cache_read, premium, credits, usd| -> Row {
+            (bucket, project.into(), backend.into(), model.into(), calls, input, output, cache_read, premium, credits, usd)
+        };
+        let expected = [
+            // Shepherd's own conversations have no project.
+            row(0, "", "claude", "opus", 1, 40, 2, 0, 0.0, 0, 0.0),
+            // 500, then 400 more, then a new start at 100; 2 requests, then a new start at 1.
+            row(0, "prj_blog", "copilot", "auto", 1, 3, 0, 0, 3.0, 1000, 0.0),
+            row(0, "prj_shop", "claude", "haiku", 2, 110, 25, 50, 0.0, 0, 0.0),
+            // A call that names no model is the session's; so is what it cost.
+            row(0, "prj_shop", "claude", "sonnet", 1, 1, 1, 0, 0.0, 0, 0.25),
+            // 0.5 more, a new start worth 0.125, 0.25 more, 0.125 more.
+            row(2, "prj_shop", "claude", "sonnet", 1, 0, 0, 1_000_000_000_000, 0.0, 0, 1.0),
+        ];
+        assert_eq!(rows, expected);
+        migrate(&mut conn).unwrap();
+    }
+
+    /// For one version saved prompts were a table of their own.
+    #[test]
+    fn saved_prompts_become_routines_without_a_schedule() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        for (index, sql) in SCHEMA.iter().take(8).enumerate() {
+            conn.execute_batch(sql).unwrap();
+            conn.execute_batch(&format!("PRAGMA user_version = {}", index + 1)).unwrap();
+        }
+        conn.execute_batch(
+            r#"
+            INSERT INTO routines (id, name, prompt, schedule, project_id, created_at, since) VALUES ('rtn_1', 'Nightly', 'Update the dependencies', '0 3 * * *', 'prj_1', 5, 5);
+            INSERT INTO prompts (id, name, text, created_at, updated_at) VALUES
+                ('pmt_abc', 'review-pr', 'Review the changes.', 10, 20),
+                ('pmt_def', 'nightly', 'What ran last night?', 11, 11);
+            "#,
+        )
+        .unwrap();
+        migrate(&mut conn).unwrap();
+        let routines: Vec<(String, String, String, String, String, bool, i64)> = conn
+            .prepare("SELECT id, name, prompt, schedule, project_id, enabled, since FROM routines ORDER BY created_at")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let row = |id: &str, name: &str, prompt: &str, schedule: &str, project: &str, since| {
+            (id.to_owned(), name.to_owned(), prompt.to_owned(), schedule.to_owned(), project.to_owned(), true, since)
+        };
+        assert_eq!(
+            routines,
+            [
+                row("rtn_1", "Nightly", "Update the dependencies", "0 3 * * *", "prj_1", 5),
+                row("rtn_abc", "review-pr", "Review the changes.", "", "", 10),
+                // A routine has that name already: both stay, told apart.
+                row("rtn_def", "nightly-prompt", "What ran last night?", "", "", 11),
+            ]
+        );
+        assert!(conn.query_row("SELECT count(*) FROM prompts", [], |r| r.get::<_, i64>(0)).is_err(), "the table of their own is gone");
+        migrate(&mut conn).unwrap();
     }
 
     #[tokio::test]

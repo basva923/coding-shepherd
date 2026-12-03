@@ -1,18 +1,11 @@
 // Pictures: what an agent was shown is in the conversation, a picture a
 // text names is shown with it, and a picture that changed is in the diff
 // as it was and as it is.
-import { expect, test, type APIRequestContext, type Locator, type Page } from '@playwright/test';
+import { expect, test, type Locator, type Page } from '@playwright/test';
 import fs from 'node:fs';
 import path from 'node:path';
-import { api, makeRepo, openSession, png, send, startSession, waitForState } from '../support';
+import { api, makeRepo, openSession, png, replies, send, startSession, trace, waitForState } from '../support';
 
-interface TraceEvent {
-  seq: number;
-  kind: string;
-  data: any;
-}
-
-const trace = async (request: APIRequestContext, id: string): Promise<TraceEvent[]> => (await api(request, 'get', `/api/sessions/${id}/events?limit=500`)).events;
 /** The size the browser drew a picture from: 0 while it is not there. */
 const drawn = (image: Locator) => image.evaluate((img: HTMLImageElement) => `${img.naturalWidth}x${img.naturalHeight}`);
 /** The requests for pictures the page makes from here on. */
@@ -36,7 +29,7 @@ test.describe('pictures in a conversation', () => {
   test('a picture the agent looked at is shown where it looked, and opens at full size', async ({ page, request }) => {
     const session = await startSession(request, { cwd: repo, prompt: 'look at the picture', title: 'Looks at a picture' });
     await openSession(page, session.id);
-    await expect(page.locator('.msg-assistant')).toContainText('Done. You said: look at the picture');
+    await expect(replies(page)).toContainText('Done. You said: look at the picture');
     // Under the step that read it, without opening the step.
     const step = page.locator('.tool').filter({ hasText: 'screenshot.png' });
     const picture = step.locator('.trace-pictures img');
@@ -122,7 +115,7 @@ test.describe('pictures in a conversation', () => {
     await page.setViewportSize({ width: 1100, height: 500 });
     await openSession(page, session.id);
     // The conversation opens at its end: the picture is far above.
-    await expect(page.locator('.msg-assistant').last()).toContainText('never went looking for oats again');
+    await expect(replies(page).last()).toContainText('never went looking for oats again');
     await expect(page.locator('.trace-pictures .picture')).toHaveCount(1);
     await page.waitForTimeout(300);
     expect(requests).toHaveLength(0);
@@ -136,7 +129,7 @@ test.describe('pictures in a conversation', () => {
     await openSession(page, session.id);
     const elsewhere = fetched(page, 'example.com');
     await send(page, 'parrot Here it is: ![The logo](logo.png) and ![remote](https://example.com/track.png) and ![text](notes.txt) and ![out](../../etc/hosts.png) and ![gone](missing.png)');
-    const answer = page.locator('.msg-assistant').last();
+    const answer = replies(page).last();
     const picture = answer.getByRole('img', { name: 'The logo' });
     await expect(picture).toBeVisible();
     await expect.poll(() => drawn(picture)).toBe('40x30');

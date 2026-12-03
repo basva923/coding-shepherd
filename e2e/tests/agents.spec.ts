@@ -5,16 +5,12 @@ import { expect, test } from '@playwright/test';
 import fs from 'node:fs';
 import path from 'node:path';
 import { FAKE_CLAUDE, TMP } from '../playwright.config';
-import { api, joinWorker, makeRepo, openSession, projectFor, send, startSession, stopWorkers, waitForState, workerDir } from '../support';
+import { api, enrollWorker, makeRepo, notice, openSession, projectFor, removeWorker, send, startSession, waitForState } from '../support';
 
 test.describe('updating agents', () => {
   test.describe.configure({ mode: 'serial' });
   test.setTimeout(90_000);
-  test.afterAll(async ({ request }) => {
-    // Other tests look at which workers are offline: leave none behind.
-    if (worker) await api(request, 'delete', `/api/workers/${worker}`);
-    stopWorkers();
-  });
+  test.afterAll(({ request }) => removeWorker(request, worker));
 
   const claudeDir = path.join(TMP, `claude-agents-${Date.now().toString(36)}`);
   const put = (name: string, text: string) => fs.writeFileSync(path.join(claudeDir, name), text);
@@ -24,11 +20,7 @@ test.describe('updating agents', () => {
   test.beforeAll(async ({ request }) => {
     fs.mkdirSync(claudeDir, { recursive: true });
     put('version', '2.0.0');
-    const { command } = await api<{ command: string }>(request, 'post', '/api/workers/enroll', { name: 'agents box' });
-    worker = joinWorker(workerDir('agents'), ['--code', /--code ([a-z0-9]+)/.exec(command)![1]!], { CLAUDE_CLI_PATH: FAKE_CLAUDE, CLAUDE_CONFIG_DIR: claudeDir }).id;
-    await expect
-      .poll(async () => (await api(request, 'get', '/api/workers')).workers.find((w: any) => w.id === worker)?.online)
-      .toBe(true);
+    worker = (await enrollWorker(request, 'agents box', [], { CLAUDE_CLI_PATH: FAKE_CLAUDE, CLAUDE_CONFIG_DIR: claudeDir })).id;
     const project = await projectFor(request, makeRepo('agents'), worker);
     session = (await startSession(request, { backend: 'claude', project_id: project.id, prompt: 'show version' })).id;
     await waitForState(request, session, 'idle');
@@ -55,7 +47,7 @@ test.describe('updating agents', () => {
     const again = await request.post(`/api/workers/${worker}/update-agent`, { headers: { origin: new URL(page.url()).origin }, data: { backend: 'claude' } });
     expect([again.status(), await again.text()]).toEqual([503, expect.stringContaining('already being updated')]);
 
-    await expect(page.getByRole('status').filter({ hasText: 'agents box: Claude Code is updated from 2.0.0 to 2.1.0.' })).toBeVisible();
+    await expect(notice(page, 'agents box: Claude Code is updated from 2.0.0 to 2.1.0.')).toBeVisible();
     await expect(agent).toContainText('2.1.0');
     await expect(agent.getByRole('button', { name: 'Update' })).toBeEnabled();
 
@@ -72,7 +64,7 @@ test.describe('updating agents', () => {
     await page.goto('/#/workers');
     const agent = page.getByRole('article', { name: 'agents box' }).locator('.agent').filter({ hasText: 'Claude Code' });
     await agent.getByRole('button', { name: 'Update' }).click();
-    await expect(page.getByRole('status').filter({ hasText: 'Claude Code stays at 2.1.0.' })).toContainText('Claude Code is up to date (2.1.0)');
+    await expect(notice(page, 'Claude Code stays at 2.1.0.')).toContainText('Claude Code is up to date (2.1.0)');
     await expect(agent.getByRole('button', { name: 'Update' })).toBeEnabled();
 
     put('update-error', 'Insufficient permissions to install update');

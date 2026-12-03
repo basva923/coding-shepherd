@@ -4,7 +4,7 @@
 import os from 'node:os';
 import path from 'node:path';
 import { expect, test } from '@playwright/test';
-import { api, chooseFolder, makeRepo, startSession, waitForState } from '../support';
+import { api, chooseFolder, makeRepo, navigation, notice, replies, sessionPanel, startSession, waitForState } from '../support';
 
 interface Project {
   id: string;
@@ -63,9 +63,9 @@ test.describe('projects', () => {
     await dialog.getByLabel('What should the agent do?').fill('stock the shelves');
     await dialog.getByRole('button', { name: 'Start' }).click();
     await expect(page).toHaveURL(/#\/s\/ses_/);
-    await expect(page.locator('.msg-assistant')).toContainText('Done. You said: stock the shelves');
+    await expect(replies(page)).toContainText('Done. You said: stock the shelves');
     // The session says which project it is in, and runs in its folder.
-    const panel = page.getByRole('complementary', { name: 'Session' });
+    const panel = sessionPanel(page);
     await expect(panel.locator('dl.props')).toContainText('ProjectShop');
     const id = /ses_[a-z0-9]+/.exec(page.url())![0];
     const { session } = await api(request, 'get', `/api/sessions/${id}/events?limit=1`);
@@ -80,7 +80,7 @@ test.describe('projects', () => {
     const post = await startSession(request, { cwd: blog, prompt: 'write a post', title: 'Blog post' });
     await waitForState(request, post.id, 'idle');
     await page.goto('/#/board');
-    const nav = page.getByRole('complementary', { name: 'Navigation' });
+    const nav = navigation(page);
     // Where the list mixes projects, each row says which one it is in.
     await expect(nav.getByRole('link', { name: /Blog post/ })).toContainText(path.basename(blog));
     await expect(page.getByRole('article', { name: 'Blog post' })).toContainText(path.basename(blog));
@@ -136,7 +136,7 @@ test.describe('projects', () => {
     await expect(card).toContainText('1 needs you');
     page.once('dialog', (dialog) => dialog.accept());
     await card.getByRole('button', { name: 'Remove this project' }).click();
-    await expect(page.getByRole('status').filter({ hasText: '1 session of "Webshop" is still working' })).toBeVisible();
+    await expect(notice(page, '1 session of "Webshop" is still working')).toBeVisible();
     await api(request, 'post', `/api/sessions/${busy.id}/messages`, { text: 'Quick fix' });
     await waitForState(request, busy.id, 'idle');
 
@@ -149,12 +149,12 @@ test.describe('projects', () => {
     expect((await projects(request)).some((p) => p.id === project.id)).toBe(false);
 
     // Its sessions are out of the way, and can still be read.
-    const nav = page.getByRole('complementary', { name: 'Navigation' });
+    const nav = navigation(page);
     await expect(nav.getByRole('link', { name: /stock the shelves/ })).toHaveCount(0);
     await nav.getByRole('button', { name: /^Archived/ }).click();
     await nav.getByRole('link', { name: /stock the shelves/ }).click();
-    await expect(page.locator('.msg-assistant')).toContainText('Done. You said: stock the shelves');
-    await expect(page.getByRole('complementary', { name: 'Session' }).locator('dl.props')).toContainText('Projectremoved');
+    await expect(replies(page)).toContainText('Done. You said: stock the shelves');
+    await expect(sessionPanel(page).locator('dl.props')).toContainText('Projectremoved');
     // No session starts in a project that is gone.
     const refused = await request.post('/api/sessions', { headers: { origin: new URL(page.url()).origin }, data: { backend: 'mock', project_id: project.id, prompt: 'x' } });
     expect(refused.status()).toBe(404);

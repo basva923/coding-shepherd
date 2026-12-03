@@ -7,6 +7,7 @@
 import { useMemo, useState } from 'react';
 import { errorMessage } from '../api';
 import { agentLabel, defaultAgent, navigate, sessionPath, shortPath, usePrefs } from '../lib';
+import { expandPrompt, fillPrompt, kept } from '../prompts';
 import { createSession, useStore } from '../store';
 import type { Worker } from '../types';
 import { Banner, Button, Dialog, Field, Switch } from '../ui';
@@ -19,6 +20,8 @@ export function NewSession({ prompt: initialPrompt, project: initialProject, onC
   const projects = useStore((s) => s.projects);
   const sessions = useStore((s) => s.sessions);
   const defaults = useStore((s) => s.defaults);
+  const routines = useStore((s) => s.routines);
+  const savedList = useMemo(() => kept(Object.values(routines)), [routines]);
   const prefs = usePrefs();
   const anyOnline = useMemo(() => Object.values(workers).some((w) => w.online), [workers]);
 
@@ -74,7 +77,8 @@ export function NewSession({ prompt: initialPrompt, project: initialProject, onC
         // What is sent is what this dialog showed: the server adds nothing.
         defaults: false,
         worktree,
-        prompt: prompt.trim() || undefined,
+        // `/name` of a routine stands for its prompt here too.
+        prompt: (expandPrompt(prompt, savedList) ?? prompt.trim()) || undefined,
         title: title.trim() || undefined,
       });
       onClose();
@@ -136,7 +140,7 @@ export function NewSession({ prompt: initialPrompt, project: initialProject, onC
           void create();
         }}
       >
-        <Field label="What should the agent do?">
+        <Field label="What should the agent do?" hint={savedList.length > 0 ? 'A slash and the name of a routine stands for its prompt.' : undefined}>
           <textarea
             data-autofocus
             rows={4}
@@ -148,6 +152,25 @@ export function NewSession({ prompt: initialPrompt, project: initialProject, onC
             }}
           />
         </Field>
+
+        {savedList.length > 0 && (
+          <select
+            className="dense"
+            aria-label="Prompt of a routine"
+            value=""
+            onChange={(event) => {
+              const chosen = savedList.find((p) => p.name === event.target.value);
+              if (chosen) setPrompt((current) => (current.trim() ? `${current.trimEnd()}\n\n${fillPrompt(chosen)}` : fillPrompt(chosen)));
+            }}
+          >
+            <option value="">Put in the prompt of a routine…</option>
+            {savedList.map((p) => (
+              <option key={p.name} value={p.name}>
+                /{p.name}
+              </option>
+            ))}
+          </select>
+        )}
 
         <Field label="Project" hint={project ? `${worker?.name ?? 'removed worker'} · ${shortPath(project.dir, worker?.info.home)}` : undefined}>
           <select value={choice} onChange={(event) => (event.target.value === NEW_PROJECT ? setAdding(true) : setChoice(event.target.value))}>

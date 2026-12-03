@@ -4,13 +4,14 @@
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { api, errorMessage } from '../api';
-import { KNOWN_AGENTS, agentLabel, setPrefs, usePrefs, type Prefs } from '../lib';
+import { KNOWN_AGENTS, agentLabel, navigate, setPrefs, usePrefs, type Prefs } from '../lib';
 import { Markdown } from '../markdown';
 import { attempt, notificationsEnabled, notify, refreshVoice, setDefaults, setNotifications, setTimezone, signOut, useStore } from '../store';
 import type { ModelInfo, ProxySettings, ServerSettings, UpdateStatus, Worker } from '../types';
 import { Banner, Button, Field, FieldGroup, Icon, IconButton, Segmented, Spinner, Switch } from '../ui';
 import { PAUSES, loadPrefs, savePrefs, speak } from '../voice';
 import { addPasskey } from '../webauthn';
+import { Spend } from './Spend';
 
 /** The version headings of the changelog, without its preamble and link list. */
 function changelogBody(text: string): string {
@@ -409,7 +410,7 @@ function ServerSettingsCards() {
           <Icon name="clock" /> Routines
         </h2>
         <p className="muted">
-          <a href="#/routines">Routines</a> start sessions on a schedule. The schedule is read in your time zone, so nine o'clock stays nine o'clock when the clocks change.
+          <a href="#/routines">Routines</a> start sessions on a schedule. The schedule is read in your time zone, so nine o'clock stays nine o'clock when the clocks change. It is also where a day of <a href="#/settings/spending">spending</a> begins and ends.
         </p>
         <form {...form('routines', ['timezone'])}>
           <Field
@@ -764,14 +765,24 @@ function Audit() {
   );
 }
 
-export function Settings() {
+/** The settings, and beside them what all of it costs: `section` says which is shown. */
+export function Settings({ section }: { section?: 'spending' }) {
   const user = useStore((s) => s.user);
   const publicUrl = useStore((s) => s.publicUrl);
   return (
-    <div className="page">
+    <div className={section === 'spending' ? 'page spend' : 'page'}>
       <div className="page-inner">
         <div className="page-title">
           <h1>Settings</h1>
+          <Segmented
+            label="Settings"
+            value={section ?? 'general'}
+            onChange={(chosen) => navigate(chosen === 'spending' ? '/settings/spending' : '/settings')}
+            options={[
+              { id: 'general', label: 'General', icon: 'settings' },
+              { id: 'spending', label: 'Spending', icon: 'chart', hint: 'What your sessions used and cost, per project' },
+            ]}
+          />
           <span className="spacer" />
           <span className="muted small row" style={{ gap: 4 }}>
             <Icon name="user" size={14} /> {user?.name} · {publicUrl}
@@ -780,13 +791,19 @@ export function Settings() {
             Sign out
           </Button>
         </div>
-        <ServerSettingsCards />
-        <Appearance />
-        <Voice />
-        <Notifications />
-        <Updates />
-        <Passkeys />
-        <Audit />
+        {section === 'spending' ? (
+          <Spend />
+        ) : (
+          <>
+            <ServerSettingsCards />
+            <Appearance />
+            <Voice />
+            <Notifications />
+            <Updates />
+            <Passkeys />
+            <Audit />
+          </>
+        )}
       </div>
     </div>
   );

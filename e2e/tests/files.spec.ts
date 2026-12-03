@@ -2,7 +2,7 @@
 import { expect, test, type Page } from '@playwright/test';
 import fs from 'node:fs';
 import path from 'node:path';
-import { makeRepo, openSession, startSession, waitForState } from '../support';
+import { makeRepo, notice, openSession, startSession, waitForState } from '../support';
 
 /** A valid 2×2 PNG. */
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAFElEQVR4nGP8z8Dwn4GBgYGJAQoAHxcCAr7cO2QAAAAASUVORK5CYII=', 'base64');
@@ -203,7 +203,7 @@ test.describe('files', () => {
       { name: 'upload.txt', mimeType: 'text/plain', buffer: Buffer.from('uploaded text\n') },
       { name: 'photo.png', mimeType: 'image/png', buffer: picture },
     ]);
-    await expect(page.getByRole('status').filter({ hasText: 'Uploaded 2 files to src' })).toBeVisible();
+    await expect(notice(page, 'Uploaded 2 files to src')).toBeVisible();
     await expect(tree(page).getByRole('button', { name: 'upload.txt' })).toBeVisible();
     expect(fs.readFileSync(path.join(repo, 'src/upload.txt'), 'utf8')).toBe('uploaded text\n');
     expect(fs.readFileSync(path.join(repo, 'src/photo.png')).equals(picture)).toBe(true);

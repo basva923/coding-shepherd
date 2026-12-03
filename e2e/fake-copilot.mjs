@@ -57,11 +57,14 @@ const methods = {
     fs.writeFileSync(configFile, JSON.stringify({ trustedFolders: [...trusted(), params.path] }));
     return { success: true };
   },
-  'session.send': ({ sessionId, prompt }) => {
+  'session.send': ({ sessionId, prompt, attachments = [] }) => {
     const servers = sessions.get(sessionId);
     if (!servers) throw new Error('unknown session');
+    // Pictures pasted into a message arrive as blobs; what came is said in words.
+    const blobs = attachments.filter((a) => a.type === 'blob').map((a) => `${a.displayName}: ${a.mimeType}, ${Buffer.from(a.data ?? '', 'base64').length} bytes`);
+    const seen = blobs.length ? ` [with ${blobs.length} attachment${blobs.length === 1 ? '' : 's'}: ${blobs.join('; ')}]` : '';
     const reply = () => {
-      emit(sessionId, 'assistant.message', { messageId: `m${Date.now()}`, content: `Copilot heard: ${prompt.split('\n')[0]} (servers: ${servers.join(', ')})` });
+      emit(sessionId, 'assistant.message', { messageId: `m${Date.now()}`, content: `Copilot heard: ${prompt.split('\n')[0]}${seen} (servers: ${servers.join(', ')})` });
       emit(sessionId, 'session.idle', {});
     };
     setTimeout(() => {

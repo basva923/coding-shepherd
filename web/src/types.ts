@@ -32,8 +32,9 @@ export interface Routine {
   id: string;
   name: string;
   prompt: string;
-  /** Cron: minute, hour, day of the month, month, day of the week — in the owner's time zone. */
+  /** Cron: minute, hour, day of the month, month, day of the week — in the owner's time zone. Empty: it does not run by itself. */
   schedule: string;
+  /** Empty: no project, which a routine without a schedule may be. */
   project_id: string;
   /** Each run works in a git worktree of its own. */
   worktree: boolean;
@@ -43,8 +44,10 @@ export interface Routine {
   last_run_at: number | null;
   last_result: string | null;
   last_session_id: string | null;
-  /** `null` when it is switched off. */
+  /** `null` when it is switched off, or has no schedule. */
   next_run_at: number | null;
+  /** Its name as the word typed after a slash to get its prompt; '' when it has none. */
+  slash?: string;
 }
 
 export interface Session {

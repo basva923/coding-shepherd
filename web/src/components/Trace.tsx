@@ -12,6 +12,7 @@ import type { Session, TraceEvent } from '../types';
 import { Button, Icon, IconButton, Spinner, type IconName } from '../ui';
 import { speak } from '../voice';
 import { namedPictures, Picture, tracePicture, type NamedPicture } from './Picture';
+import { EditRoutine } from './Routines';
 
 /**
  * The keys of a card that waits for a decision: `onKey` sees what is pressed
@@ -51,6 +52,7 @@ type Item =
   | { type: 'assistant'; key: string; text: string; ts?: number; streaming?: boolean }
   | { type: 'reasoning'; key: string; text: string; streaming?: boolean }
   | { type: 'tools'; key: string; calls: ToolCall[] }
+  | { type: 'shell'; key: string; call: ToolCall }
   | { type: 'permission'; key: string; event: TraceEvent; decision?: { allow: boolean; by: string } }
   | { type: 'question'; key: string; event: TraceEvent; answer?: string }
   | { type: 'aside'; key: string; question: string; answer?: string; error?: string; streaming?: string }
@@ -95,6 +97,11 @@ function buildItems(trace: TraceData, full: boolean): Item[] {
       case 'tool_start': {
         const call: ToolCall = { id: d.id, name: d.name, title: d.title ?? undefined, intent: d.intent ?? undefined, args: d.args, ts: event.ts };
         calls.set(call.id, call);
+        // A command the user ran themselves is theirs, not one of the agent's steps.
+        if (d.by === 'user') {
+          items.push({ type: 'shell', key, call });
+          break;
+        }
         const last = items[items.length - 1];
         if (last?.type === 'tools') last.calls.push(call);
         else items.push({ type: 'tools', key, calls: [call] });
@@ -297,6 +304,60 @@ function ToolGroup({ calls, streaming, active, sessionId }: { calls: ToolCall[];
   );
 }
 
+/** The lines of a command's output that are shown before it is opened: its end. */
+const SHELL_LINES = 14;
+
+/**
+ * A command the user ran in the session's folder (`!command`): what it
+ * printed, as it prints it, and how it ended. It is not part of a turn, so
+ * it runs and is stopped on its own.
+ */
+function ShellCommand({ call, live, sessionId }: { call: ToolCall; live?: string; sessionId: string }) {
+  const [all, setAll] = useState(false);
+  const command = String(call.args?.command ?? '');
+  const running = !call.end;
+  const output = (call.end ? call.end.output : (live ?? '')).replace(/\n$/, '');
+  const lines = output ? output.split('\n') : [];
+  const long = lines.length > SHELL_LINES;
+  const code = call.end?.exit_code;
+  return (
+    <div className={`shell ${call.end && !call.end.ok ? 'shell-failed' : ''}`} role="group" aria-label={`Command: ${command}`}>
+      <div className="shell-head">
+        <span className="shell-prompt" aria-hidden="true">
+          $
+        </span>
+        <code className="shell-command">{command}</code>
+        <span className="tool-status">
+          {running ? (
+            <>
+              <Spinner />
+              <Elapsed since={call.ts} />
+              <Button variant="text" icon="stop" onClick={() => attempt(() => api.delete(`/api/sessions/${sessionId}/shell/${call.id}`))}>
+                Stop
+              </Button>
+            </>
+          ) : (
+            <>
+              {call.end!.ts - call.ts >= 1000 && <span className="tool-time">{duration(call.end!.ts - call.ts)}</span>}
+              {code != null ? <span className={`chip ${code === 0 ? 'chip-ok' : 'chip-bad'}`}>exit {code}</span> : <span className="chip chip-bad">not finished</span>}
+            </>
+          )}
+        </span>
+      </div>
+      {lines.length > 0 && <pre className="shell-output">{(all ? lines : lines.slice(-SHELL_LINES)).join('\n')}</pre>}
+      <div className="msg-meta">
+        <Icon name="terminal" size={12} />
+        <span title="The agent is told what this printed with your next message">you ran this · {clock(call.ts)}</span>
+        {long && (
+          <button type="button" className="link" onClick={() => setAll(!all)} aria-expanded={all}>
+            {all ? 'Show only the end' : `Show all ${lines.length} lines`}
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
 // ---- other items ---------------------------------------------------------------------
 
 function Reasoning({ text, streaming }: { text: string; streaming?: boolean }) {
@@ -347,6 +408,7 @@ function ReviewText({ text, sessionId }: { text: string; sessionId: string }) {
 function UserMessage({ event, sessionId }: { event: TraceEvent; sessionId: string }) {
   const { text, source, mode, command, interrupted } = event.data;
   const [open, setOpen] = useState(false);
+  const [saving, setSaving] = useState(false);
   if (source === 'system' && command) {
     // The server's own housekeeping, such as compacting a long conversation.
     return <div className="note">{text === '/compact' ? 'The conversation was compacted to keep its context small' : `Automatic: ${text}`}</div>;
@@ -377,8 +439,15 @@ function UserMessage({ event, sessionId }: { event: TraceEvent; sessionId: strin
           {interrupted && <span title="Said while the reply was still being read aloud: the agent was told how far it was heard">· interrupting</span>}
           {mode === 'steer' && <span>· steered</span>}
           <span>{clock(event.ts)}</span>
+          {/* What was worth saying once may be worth saying again. */}
+          {!command && String(text).trim() && source !== 'orchestrator' && (
+            <span className="msg-actions">
+              <IconButton icon="bookmark" label="Keep as a routine" size={14} onClick={() => setSaving(true)} />
+            </span>
+          )}
         </div>
       </div>
+      {saving && <EditRoutine prompt={String(text)} onClose={() => setSaving(false)} />}
     </div>
   );
 }
@@ -560,6 +629,8 @@ export const TraceView = memo(function TraceView({ session, trace, full, canSpea
             return <Reasoning key={item.key} text={item.text} streaming={item.streaming} />;
           case 'tools':
             return <ToolGroup key={item.key} calls={item.calls} streaming={trace.streaming.tool} active={isActive(session.state)} sessionId={session.id} />;
+          case 'shell':
+            return <ShellCommand key={item.key} call={item.call} live={trace.streaming.tool[item.call.id]} sessionId={session.id} />;
           case 'permission':
             return <Permission key={item.key} session={session} event={item.event} decision={item.decision} keys={keys} />;
           case 'question':

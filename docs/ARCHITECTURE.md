@@ -11,7 +11,7 @@ this file in the same commit.
    REST + event stream     ├─ web UI (embedded), REST API, live event stream
                            ├─ SQLite: projects, sessions, events and their pictures,
                            │          full-text index, audit log, settings, skills,
-                           │          routines
+                           │          routines, what was spent
                            ├─ hub: live state of workers, projects and sessions
                            ├─ routines: sessions started on a schedule
                            ├─ voice: speech-to-text / text-to-speech on CPU, and
@@ -24,6 +24,7 @@ this file in the same commit.
    ├─ agent backends: GitHub Copilot CLI (JSON-RPC), Claude Code
    │  (stream-JSON), a scripted mock
    ├─ confined file access, git diffs and worktrees
+   ├─ commands of the user's own, run in a session's folder
    └─ self-update from its server; agents updated by their own CLI
 ```
 
@@ -44,7 +45,7 @@ Three nouns carry the model, and each is owned in one place:
 | --- | --- |
 | `crates/protocol` | Wire messages between server and workers, the backend-neutral event model, and small shared helpers (encoding, ids, Ed25519 signing, logging, proxy rules). |
 | `crates/worker` | The worker: session actors, backends, file access, git, the link to the server, self-update, and the `shepherd-worker` command. Also embedded in the server as the built-in worker. |
-| `crates/server` | The `shepherd` command: HTTP API, live stream, SQLite storage, passkey authentication, the hub (workers, projects, sessions), the orchestrator's tools and skills, routines and their schedules, settings, worker distribution, updates, live voice, the embedded UI. |
+| `crates/server` | The `shepherd` command: HTTP API, live stream, SQLite storage, passkey authentication, the hub (workers, projects, sessions), the orchestrator's tools and skills, routines and their schedules, the ledger of what was spent, settings, worker distribution, updates, live voice, the embedded UI. |
 | `crates/voice` | On-device speech-to-text and text-to-speech. |
 | `web/` | The React UI (Vite + TypeScript; React is the only runtime dependency). |
 | `e2e/` | Playwright tests of the UI. |
@@ -54,9 +55,9 @@ Three nouns carry the model, and each is owned in one place:
 - **Few dependencies.** A dependency is added when it is really needed or is
   a well-known security building block (`ring`, `rustls`). WebAuthn
   verification, CBOR, Markdown, the diff view, syntax highlighting, the code
-  editor, the voice activity detector, the JSON-RPC client, the proxy
-  tunnel, the tiny HTTP client the worker updates with, cron schedules and
-  the reader of time zone files are small purpose-built modules here.
+  editor, the charts, the voice activity detector, the JSON-RPC client, the
+  proxy tunnel, the tiny HTTP client the worker updates with, cron schedules
+  and the reader of time zone files are small purpose-built modules here.
 - **Designed for production amounts.** Lists are served from memory, traces
   are paged, text is windowed, files travel in parts, writes are batched,
   and everything a stranger or a worker can send is bounded.
@@ -84,6 +85,9 @@ sequence number. Everything else is derived:
   larger than a megabyte keeps only the ends of its long texts.
 - Streamed text (`*_delta`), context size and intent are *live* events:
   pushed to viewers, never stored.
+- Not everything in a trace is the agent's doing: a step says so when it was
+  the user's (`tool_start` with `by: "user"`, see *Commands of the user's
+  own*), as a message says where it came from.
 - A streamed preview has a place in the trace: the UI remembers the last
   stored event there was when its text began and draws it right after that
   one, so a thought that came between two tool calls stays between them
@@ -139,6 +143,32 @@ that shows it and *kept* beside the trace (`protocol/image.rs`):
   is back.
 - A picture is deleted with its session. Nothing else removes it: traces
   are stored for good, and a picture is part of what happened.
+
+**A picture sent with a message** — a screenshot pasted into the message
+box — takes the same road, from the other end (`worker/pictures.rs`):
+
+- **The picture goes first, the message names it.** The page uploads each
+  picture (`POST /api/sessions/{id}/pictures`), the server checks what it is
+  by its bytes and passes it on to the session's worker in parts
+  (`Request::Picture`), and only then is the message sent, with the ids
+  (`ToWorker::Send { images }`). A message on the worker link stays small,
+  and a picture that is refused is refused before anything was said.
+- **It waits on the worker, in memory, for a moment.** Nothing is written
+  to the machine, least of all into the repository. What waits is bounded
+  (96 MB on a worker, a quarter of an hour): a message that never comes
+  leaves nothing behind. A message that names a picture that is not there
+  is not sent, and says so.
+- **From there it is a picture like any other.** The session's actor puts it
+  in the `user` event, where `take_pictures` takes it out again: parts as
+  `image` events, the message naming them, the spool, the replay, the
+  server's table. And it hands the bytes to the agent with the message —
+  to Copilot as a `blob` attachment of `session.send`, to Claude Code as an
+  image block of the user message. The seam grew by one argument
+  (`BackendSession::send(text, mode, pictures)`).
+- **The browser makes it sendable** (`web/src/attachments.ts`). The four
+  kinds an agent takes go as they are. Anything else the browser can draw —
+  a screenshot of a very large screen, a photo, a bitmap — is drawn again,
+  smaller if need be, instead of being refused for its size.
 
 The same component draws the pictures of the file browser, of a Markdown
 text and of the diff. A picture in a text (`![…](path)`, in an agent's
@@ -224,6 +254,48 @@ ask another server for anything.
 - **One process per worker**, enforced with a file lock: two processes with
   one identity would keep replacing each other's connection.
 
+## Commands of the user's own
+
+A line that starts with `!` in the message box is not a message: it is a
+command the user runs themselves in the session's folder (`worker/shell.rs`).
+"Run the tests" should not cost a turn, a model call and a minute; and
+"fix what failed" should not need the output pasted back.
+
+- **It is the user's, and only the user's.** The page tells apart what is
+  typed (`web/src/slash.ts`) and calls an endpoint of its own
+  (`POST /api/sessions/{id}/shell`). Text that reaches a session any other
+  way — from Shepherd, a routine, a spoken sentence — is a message, however
+  it starts. No tool of Shepherd's leads to `Hub::shell`. It adds no power:
+  a signed-in owner already runs anything through an agent.
+- **A step of the trace, not a new kind of event.** The session's actor
+  records it as `tool_start` / `tool_end` named `shell` with `by: "user"`,
+  and streams its lines as `tool_delta` — so it is stored, searched, paged
+  and replayed like every step, and the page only has to draw it as the
+  user's (`ShellCommand` in `Trace.tsx`). Like the worktree's set-up, the
+  end of the output is repeated every two seconds for a page that came
+  later.
+- **Not a turn.** No message is recorded, the state of the session does not
+  change, no agent is attached. It runs while the agent works or rests, a
+  few at a time per session, and never holds up the actor: the command runs
+  in a task of its own and reports its lines (`proc.rs`, which the worktree
+  set-up now shares: a program in its own process group, read line by line,
+  stopped with everything it started).
+- **The agent hears of it with the next message.** What ran, the end of
+  what it printed and how it ended are put in front of the next message as
+  the agent gets it (`shell::Told`) — once, bounded (8 kB per command, 24 kB
+  in all, the oldest dropped first), and said to be information, not
+  instruction. The trace keeps the message as it was typed; this is the
+  same seam as the mark of a spoken message.
+- **In the person's shell, without a terminal.** `$SHELL -c`, with what a
+  terminal on that machine has in its environment (`cli::shell_env`, asked
+  once), nothing to read from, and the worker's join key taken out. It ends
+  after half an hour, when it is stopped (its own button), and with its
+  session; a worker does not restart into an update under one. A command
+  cut off by a restart of the worker is closed in the trace when the worker
+  is back.
+- **Only where there is a folder.** Coding sessions; Shepherd's
+  conversations have none, and say so.
+
 ## Copilot as in a terminal
 
 A coding session has what the Copilot CLI has in a terminal in the same
@@ -291,7 +363,9 @@ ways, plus *control requests* in both directions on the same pipes.
 - **Side questions** use the CLI's own `side_question` request: answered
   from the conversation as it stands, without tools, and not added to it.
 - **Cost** is reported in dollars (`total_cost_usd`, a running total) and
-  kept with the session next to Copilot's premium requests.
+  kept with the session next to Copilot's premium requests. The total is
+  the process's, and a process is ended when idle: the session's actor
+  carries it on (see *Spending*).
 
 ## Conversations outside Shepherd
 
@@ -400,11 +474,75 @@ backend module reads its own format).
   worker's name, every other folder sessions ran in becomes one named after
   the folder, and each session joins the nearest project around its folder.
 
+## Spending
+
+What sessions use is in their traces: a `usage` event per model call, a
+`cost` event with the session's running total. A session's summary adds
+that up for the session. The Spending page needs it over time and across
+sessions — also the deleted ones — so it is kept a second time, as a ledger
+(`spend.rs`, table `spend`).
+
+- **Written with the events it is counted from.** The pass that folds a
+  batch of events into the session's summary also notes what they spent
+  (`Ledger::note`), and that goes into the database in the same transaction
+  as the events and the summary. An event that arrives twice is stored once
+  and counted once; a crash loses the count and the events together, and
+  the worker sends them again.
+- **Per quarter of an hour, project, agent and model.** A day is the
+  owner's day, and that depends on a time zone that can change; time zones
+  differ by as little as a quarter of an hour. So the ledger is kept in
+  quarters of UTC and put into days when it is asked for (`report`), by the
+  zone that is set then. A row per quarter in which something was spent is
+  a few hundred rows a day for someone who works all day: asking for three
+  months reads tens of thousands of small rows, and all time is one pass.
+- **It outlives the sessions.** Deleting a session deletes its trace. What
+  it cost was spent, and stays in the ledger; so does what a removed
+  project cost.
+- **It starts with history.** The migration that makes the table fills it
+  from the events that are there (one pass over them, in SQL).
+- **Units are never added up.** Claude Code reports dollars, Copilot
+  premium requests and AI credits, everyone tokens. What a premium request
+  is worth is between the owner and GitHub, and a made-up rate would make
+  every total wrong. The page shows one unit at a time.
+- **A running total that starts over is carried on by the worker.** An
+  agent counts what a session cost per process, and a process does not live
+  as long as a session: Claude Code's is ended after a quarter of an hour
+  idle and counts from zero when it is started again. The session's actor —
+  where everything an agent says passes, live or from its transcript —
+  keeps what earlier processes came to and adds it (`Costs::carry_on`), so
+  the `cost` events of a session only grow. The server still never lets a
+  total go backwards: the numbers come from a worker.
+- **The page is arithmetic** (`web/src/spend.ts`, tested without a
+  browser), and a tab of Settings rather than a place in the navigation: days into weeks from Monday, series ranked by all they ever
+  used so that a series keeps its colour whatever is shown, at most seven
+  of them and the rest as "other", a scale that ends on a round number. The
+  chart is a row of buttons (`Spend.tsx`): a bar is focusable, says its
+  total and parts to a screen reader, and the same numbers are a table one
+  click away. The palette was checked against both surfaces for the common
+  kinds of colour blindness.
+
 ## Routines
 
-A routine is a prompt that starts a coding session in a project on a
-schedule (`routines.rs`): every weekday at nine, every hour, the first of
-the month.
+A routine is a prompt the owner keeps (`routines.rs`). With a schedule it
+starts a coding session in a project by itself: every weekday at nine,
+every hour, the first of the month. Without one it waits to be used.
+
+- **One kind of thing.** "A prompt I keep saying" and "a prompt that runs
+  every morning" are the same prompt at two moments of its life, so they
+  are one row and one page: a schedule and a project are what a routine may
+  have, not what it is. Every routine is a slash away in a message box (see
+  *Slash commands and the keyboard*), whether or not it also runs by
+  itself. A routine with a schedule needs a project to run in; one without
+  needs neither, and with a project it can be run by hand ("Run now").
+- **Its name is typed as one word.** "Review PR" is `/review-pr`
+  (`slash_name`). The server decides the word and tells the page
+  (`RoutineView::slash`), so there is one implementation; two routines may
+  not come to the same word. A name with no such word is a routine all the
+  same, only not reached with a slash.
+- **A prompt with a place to fill in does not run by itself.** Where a
+  prompt says `$ARGUMENTS`, what is typed after its name goes. Nobody types
+  when a schedule comes up, so such a prompt is refused a schedule, and
+  "Run now".
 
 - **A run is a session.** A routine is a row; what it did is the sessions
   it started, each of which names it (`sessions.routine_id`) and has its
@@ -442,8 +580,9 @@ the month.
   database, to answer two questions. The name of a zone comes from a browser
   and becomes a path, so only names made of what zone names are made of are
   looked up. A server without zone data keeps UTC and says so.
-- **A project that goes takes its routines with it**: a routine without a
-  place to run is nothing.
+- **A project that goes takes its scheduled routines with it**: a schedule
+  without a place to run is nothing. A routine that was only kept stays,
+  without a project: it is still a prompt.
 - **Shepherd makes routines when asked** (`list_routines`, `save_routine`),
   and never on the say-so of a session update: a routine goes on starting
   sessions long after the turn that made it.
@@ -1022,10 +1161,20 @@ link to that line (`#/s/<session>/files/<path>/<line>`).
 
 ## Slash commands and the keyboard
 
-One menu, two sources (`web/src/commands.ts`):
+One menu, three sources (`web/src/commands.ts`):
 
 - **App commands** act through the same API as the buttons and win when a
   name clashes, because they also update the UI's own state.
+- **Routines** are the prompts the owner keeps (see *Routines*), each under
+  its name as one word (`web/src/prompts.ts`). Choosing one puts its prompt
+  in the box, to be read, added to and sent as an ordinary message; a
+  prompt that says `$ARGUMENTS` is completed to its name instead, and what
+  is typed after it is filled in there. The page has them already: routines
+  come with the first answer a page gets and are announced when they
+  change. Nothing is sent by choosing one. The word of an app command
+  stays the app's — the Routines page says so on such a routine — and a
+  routine comes before an agent command of the same name: the owner chose
+  to call it that.
 - **Agent commands** are listed by the session's backend and run on its
   worker (`ToWorker::Command`). The trace records what was typed; what the
   command produces arrives as events: output as a note, or a prompt that
@@ -1100,6 +1249,11 @@ Two rules keep the keyboard from doing what was not meant:
   drawer on the left; everything about the open session is a panel on the
   right; both collapse to rails and become overlays on small screens.
   Toolbars are one row and shorten what does not fit instead of wrapping.
+  The pages of the app are one row of six at the foot of the drawer. A new
+  page has to earn a place there: what is looked at now and then is a tab
+  of a page that is there (Spending, under Settings), and what is another
+  face of something that exists is that thing (a prompt that is kept is a
+  routine).
 - **Material 3**, hand-written in `web/src/styles.css`: colour roles, shape,
   type and state layers as CSS variables, light and dark. The scheme is
   blue on neutral surfaces; green and red are kept for what they mean
@@ -1130,6 +1284,50 @@ answers with what changed, which is exactly what the notice's **Undo**
 restores.
 
 ## Decisions that said no
+
+- **A terminal in the browser.** The obvious way to "run something in the
+  session's folder": a pseudo-terminal on the worker and a terminal emulator
+  in the page. It is a second product — escape sequences, resizing, a
+  stream that must never lag, a session that outlives the page — and what
+  it shows is not a trace: it cannot be stored as what happened, searched,
+  or told to the agent. A command that runs to its end and prints lines is
+  all of that for free. What needs a terminal has one: the machine's.
+- **Running `!` through the agent.** Asking the agent to run the command
+  would need no new path at all. It costs a turn and a model call for
+  something that needs neither, waits for the turn that is running, and the
+  agent may decide to do something else.
+- **Putting a pasted picture in the repository.** Writing the screenshot to
+  a file and telling the agent its path works with every agent, and leaves
+  files in a working copy that someone commits by mistake. The agents take
+  pictures as pictures.
+- **One number for what was spent.** Dollars, premium requests and credits
+  in one total needs a price for a premium request, which depends on a plan
+  the server knows nothing about. A wrong total is worse than three right
+  ones.
+- **Counting what was spent from the traces when asked.** No second place
+  to keep in step: a query over the events. It reads every event of every
+  session for each look at the page, and forgets what a deleted session
+  cost.
+- **A ledger per day.** Simpler to ask, and wrong for everyone east or
+  west of the server by the hours of their offset — and wrong for good,
+  since the day an amount was filed under cannot be undone when the zone
+  is set right.
+- **Saved prompts as a thing of their own.** For a day there was a Prompts
+  page, a table and an API next to routines: a name and a text, to be had
+  with a slash. It was a second list of the same texts — the prompt worth
+  scheduling is the prompt worth keeping — with a second page in a
+  navigation that had no room for it. A routine without a schedule is that
+  prompt.
+- **A page of its own for spending.** It is looked at once a week, and a
+  place in the navigation is paid for every minute. It is a tab of
+  Settings.
+- **Kept prompts in the browser.** No server code at all, and a prompt
+  that is on the laptop and not on the phone, gone with the browser's
+  data.
+- **Kept prompts as the agents' own command files.** Copilot and Claude
+  Code both read prompt files from a repository or a home directory. They
+  are per agent, per machine and per repository; a prompt of the owner's is
+  none of those.
 
 - **Limits per client address.** The obvious defence against someone
   hammering the port. But the server is reached through a TLS proxy

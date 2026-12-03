@@ -38,6 +38,10 @@ const MAX_AUTO_TURNS: u32 = 30;
 const COMPACT_EVERY: Duration = Duration::from_secs(10 * 60);
 /// The first worker version that answers side questions.
 const ASIDE_SINCE: &str = "0.4.0";
+/// The first worker version that takes pictures with a message, and runs
+/// commands of the user's.
+const PICTURES_SINCE: &str = "0.11.0";
+const SHELL_SINCE: &str = "0.11.0";
 
 /// A message for connected browsers.
 #[derive(Clone)]
@@ -799,6 +803,8 @@ impl Hub {
         let Some(highest) = events.iter().map(|e| e.seq).max() else { return };
         let mut became: Option<(String, u64)> = None;
         let mut pictures = Vec::new();
+        let mut ledger = crate::spend::Ledger::default();
+        let now = now_ms();
         let (fresh, snapshot) = {
             let mut sessions = self.sessions.write().unwrap();
             let Some(session) = sessions.get_mut(session_id).filter(|s| s.worker_id == worker_id) else {
@@ -818,6 +824,8 @@ impl Hub {
                 } else {
                     crate::images::check_named(&mut event);
                 }
+                // What it spent is counted against where the session stood.
+                ledger.note(session, &event, now);
                 if let Some(state) = reduce(session, &event) {
                     became = Some((state, event.seq));
                 }
@@ -853,10 +861,12 @@ impl Hub {
             .and_then(|w| w.conn.as_ref())
             .map(|c| (c.tx.clone(), ToWorker::Ack { session_id: session_id.to_owned(), seq: snapshot.last_seq }));
         let owned_id = session_id.to_owned();
+        let spent = ledger.into_entries();
         self.db.write_behind(
             move |c| {
                 store::events_insert(c, &owned_id, &fresh)?;
                 store::image_parts_insert(c, &owned_id, &pictures)?;
+                store::spend_add(c, &spent)?;
                 store::session_upsert(c, &snapshot)
             },
             move |result| match (result, ack) {
@@ -1050,19 +1060,29 @@ impl Hub {
     }
 
     pub fn send_message(&self, session_id: &str, text: &str, mode: Delivery, source: &str) -> Result<(), String> {
-        self.deliver(session_id, text, mode, source, None)
+        self.deliver(session_id, text, mode, source, None, Vec::new())
+    }
+
+    /// A message with pictures: `images` names the ones that were sent to
+    /// the session's worker for it ([`Hub::stage_picture`]). With pictures a
+    /// message needs no words.
+    pub fn send_pictured(&self, session_id: &str, text: &str, mode: Delivery, source: &str, images: Vec<String>) -> Result<(), String> {
+        if images.len() > shepherd_protocol::image::MAX_PER_MESSAGE || !images.iter().all(|id| shepherd_protocol::image::valid_id(id)) {
+            return Err(format!("a message takes at most {} pictures, by their ids", shepherd_protocol::image::MAX_PER_MESSAGE));
+        }
+        self.deliver(session_id, text, mode, source, None, images)
     }
 
     /// What was said in a live voice conversation. `heard`: it was said
     /// while the session's reply was still being read aloud, and that is
     /// how far the reply was heard.
     pub fn send_spoken(&self, session_id: &str, text: &str, mode: Delivery, heard: Option<String>) -> Result<(), String> {
-        self.deliver(session_id, text, mode, "voice", heard)
+        self.deliver(session_id, text, mode, "voice", heard, Vec::new())
     }
 
-    fn deliver(&self, session_id: &str, text: &str, mode: Delivery, source: &str, heard: Option<String>) -> Result<(), String> {
+    fn deliver(&self, session_id: &str, text: &str, mode: Delivery, source: &str, heard: Option<String>, images: Vec<String>) -> Result<(), String> {
         let session = self.session(session_id).ok_or("unknown session")?;
-        if text.trim().is_empty() {
+        if text.trim().is_empty() && images.is_empty() {
             return Err("the message is empty".into());
         }
         if source != "system" {
@@ -1077,8 +1097,71 @@ impl Hub {
             }
             self.set_archived(session_id, false)?;
         }
-        let message = ToWorker::Send { session_id: session_id.to_owned(), text: text.to_owned(), mode, source: source.to_owned(), heard };
+        let message = ToWorker::Send { session_id: session_id.to_owned(), text: text.to_owned(), mode, source: source.to_owned(), heard, images };
         self.send_to_worker(&session.worker_id, message)
+    }
+
+    /// Whether a session's worker is new enough for something that workers
+    /// learned at version `since`; a worker updates itself, so it is a
+    /// matter of a moment.
+    fn worker_can(&self, worker_id: &str, since: &str, what: &str) -> Result<(), String> {
+        let worker = self.worker(worker_id).ok_or("that worker no longer exists")?;
+        if worker.online && shepherd_worker::update::is_newer(since, &worker.info.version) {
+            return Err(format!("worker \"{}\" runs an older version that cannot {what} yet; it updates itself when idle", worker.name));
+        }
+        Ok(())
+    }
+
+    /// Send a picture to the worker of a session, to go with the next
+    /// message there. The bytes are checked here as everywhere: by what they
+    /// are, not by what they are called. Answers with the picture's name.
+    pub async fn stage_picture(&self, session_id: &str, bytes: &[u8]) -> Result<Value, String> {
+        use shepherd_protocol::image;
+        let session = self.session(session_id).ok_or("unknown session")?;
+        if bytes.len() > image::MAX_BYTES {
+            return Err(format!("a picture is at most {} MB", image::MAX_BYTES / (1024 * 1024)));
+        }
+        let mime = image::mime(bytes).ok_or("this is not a picture that can be sent: PNG, JPEG, GIF and WebP are")?;
+        self.worker_can(&session.worker_id, PICTURES_SINCE, "take pictures")?;
+        let id = image::id(bytes);
+        for (n, part) in bytes.chunks(image::PART).enumerate() {
+            let request = Request::Picture {
+                session_id: session_id.to_owned(),
+                id: id.clone(),
+                size: bytes.len() as u64,
+                offset: (n * image::PART) as u64,
+                data: enc::b64(part),
+            };
+            self.request(&session.worker_id, request, Duration::from_secs(30)).await?;
+        }
+        Ok(json!({"id": id, "mime": mime, "size": bytes.len()}))
+    }
+
+    /// Run a command of the user's in the folder of a coding session (what a
+    /// line starting with `!` does). Only ever on the user's own word: no
+    /// tool of Shepherd's leads here. Returns the id of its step in the trace.
+    pub fn shell(&self, session_id: &str, command: &str) -> Result<String, String> {
+        let session = self.session(session_id).ok_or("unknown session")?;
+        if session.kind != SessionKind::Coding {
+            return Err("commands run in the folder of a coding session; Shepherd has none".into());
+        }
+        if session.archived_at.is_some() {
+            return Err("this session is archived; restore it to run something in its folder".into());
+        }
+        shepherd_worker::shell::check(command)?;
+        self.worker_can(&session.worker_id, SHELL_SINCE, "run commands")?;
+        let id = enc::new_id("sh");
+        self.send_to_worker(&session.worker_id, ToWorker::Shell { session_id: session_id.to_owned(), id: id.clone(), command: command.to_owned() })?;
+        Ok(id)
+    }
+
+    /// Stop a command started with [`Hub::shell`].
+    pub fn shell_stop(&self, session_id: &str, id: &str) -> Result<(), String> {
+        let session = self.session(session_id).ok_or("unknown session")?;
+        if id.len() > 64 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return Err("that is not a command".into());
+        }
+        self.send_to_worker(&session.worker_id, ToWorker::ShellStop { session_id: session_id.to_owned(), id: id.to_owned() })
     }
 
     /// Run one of the agent's own slash commands in a session.
@@ -1105,10 +1188,7 @@ impl Hub {
         if question.is_empty() {
             return Err("the question is empty".into());
         }
-        let worker = self.worker(&session.worker_id).ok_or("that worker no longer exists")?;
-        if worker.online && shepherd_worker::update::is_newer(ASIDE_SINCE, &worker.info.version) {
-            return Err(format!("worker \"{}\" runs an older version that cannot answer side questions yet; it updates itself when idle", worker.name));
-        }
+        self.worker_can(&session.worker_id, ASIDE_SINCE, "answer side questions")?;
         let id = enc::new_id("as");
         self.send_to_worker(&session.worker_id, ToWorker::Aside { session_id: session_id.to_owned(), id: id.clone(), question: question.to_owned() })?;
         Ok(id)
@@ -1539,13 +1619,14 @@ fn reduce(session: &mut SessionRow, event: &Event) -> Option<String> {
             }
         }
         kind::COST => {
-            // A running total from the backend; it restarts if the agent
-            // session had to be recreated, so never let it go backwards.
-            session.credits_nano = session.credits_nano.max(number("credits_nano"));
-            session.cost = session.cost.max(data.get("premium_requests").and_then(Value::as_f64).unwrap_or(0.0));
-            // A running total in dollars; anything but a sane number is ignored.
-            let usd = data.get("usd").and_then(Value::as_f64).filter(|x| x.is_finite() && (0.0..1e9).contains(x)).unwrap_or(0.0);
-            session.cost_usd = session.cost_usd.max(usd);
+            // Running totals of the session, which its worker keeps growing
+            // also when the agent starts counting anew. They come from a
+            // worker all the same: never let one go backwards, and anything
+            // but a sane number is ignored.
+            let totals = crate::spend::Totals::of(data);
+            session.credits_nano = session.credits_nano.max(totals.credits_nano);
+            session.cost = session.cost.max(totals.premium);
+            session.cost_usd = session.cost_usd.max(totals.usd);
         }
         _ => {}
     }

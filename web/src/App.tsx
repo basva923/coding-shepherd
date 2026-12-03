@@ -242,6 +242,7 @@ export function App() {
       { keys: 'g r', label: 'Routines', group: 'Go to', run: () => navigate('/routines') },
       { keys: 'g w', label: 'Workers', group: 'Go to', run: () => navigate('/workers') },
       { keys: 'g k', label: 'Skills', group: 'Go to', run: () => navigate('/skills') },
+      { keys: 'g $', label: 'Spending', group: 'Go to', run: () => navigate('/settings/spending') },
       { keys: 'g ,', label: 'Settings', group: 'Go to', run: () => navigate('/settings') },
       { keys: '/', label: 'Type a message', group: 'In a session', run: focusBox },
       { keys: '1', label: 'Conversation', group: 'In a session', run: view('chat') },
@@ -269,7 +270,9 @@ export function App() {
       { keys: 'Enter', label: 'Send — or steer while the agent works', group: 'Message box', passive: true },
       { keys: 'alt+Enter', label: 'Queue for after the current turn', group: 'Message box', passive: true },
       { keys: 'ArrowUp', label: 'Earlier messages (in an empty box)', group: 'Message box', passive: true },
-      { keys: 'Tab', label: 'Complete a slash command', group: 'Message box', passive: true },
+      { keys: 'Tab', label: 'Complete a slash command or the name of a routine', group: 'Message box', passive: true },
+      { keys: '!', label: 'Run a command in the session’s folder (at the start of a line)', group: 'Message box', passive: true },
+      { keys: 'mod+v', label: 'Paste a screenshot into the message', group: 'Message box', passive: true },
       { keys: 'Escape', label: 'Leave the message box', group: 'Message box', passive: true },
     ];
   }, [sessionId, coding, prefs.navCollapsed, prefs.panelCollapsed]);
@@ -286,9 +289,10 @@ export function App() {
       { id: 'a-new-shepherd', label: 'New Shepherd conversation', icon: 'crook', run: () => void openShepherd(true) },
       { id: 'a-board', label: 'Board', detail: 'all sessions side by side', icon: 'grid', keys: 'g b', run: () => navigate('/board') },
       { id: 'a-projects', label: 'Projects', detail: 'the folders sessions run in', icon: 'folder', keys: 'g p', run: () => navigate('/projects') },
-      { id: 'a-routines', label: 'Routines', detail: 'sessions that start on a schedule', icon: 'clock', keys: 'g r', run: () => navigate('/routines') },
+      { id: 'a-routines', label: 'Routines', detail: 'prompts you keep: a slash away, or on a schedule', icon: 'clock', keys: 'g r', run: () => navigate('/routines') },
       { id: 'a-workers', label: 'Workers', detail: 'the machines they are on', icon: 'server', keys: 'g w', run: () => navigate('/workers') },
       { id: 'a-skills', label: 'Skills', detail: 'how Shepherd works', icon: 'book', keys: 'g k', run: () => navigate('/skills') },
+      { id: 'a-spending', label: 'Spending', detail: 'per project, by day and by week', icon: 'chart', keys: 'g $', run: () => navigate('/settings/spending') },
       { id: 'a-settings', label: 'Settings', icon: 'settings', keys: 'g ,', run: () => navigate('/settings') },
       { id: 'a-shortcuts', label: 'Keyboard shortcuts', icon: 'keyboard', keys: '?', run: () => setShortcutHelp(true) },
       { id: 'a-archive-done', label: 'Archive every finished session', icon: 'archive', run: () => void attempt(() => archiveSessions({ done: true })) },
@@ -343,7 +347,7 @@ export function App() {
           {route.page === 'routines' && <Routines />}
           {route.page === 'workers' && <Workers />}
           {route.page === 'skills' && <Skills selected={route.name} />}
-          {route.page === 'settings' && <Settings />}
+          {route.page === 'settings' && <Settings section={route.section} />}
           {route.page === 'home' && <Home onNew={() => openNew()} />}
         </main>
       )}

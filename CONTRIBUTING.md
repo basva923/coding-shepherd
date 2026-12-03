@@ -39,6 +39,28 @@ Add tests with your change: Rust unit tests next to the code, a check in
 and a Playwright test in `e2e/tests/` for anything a person does in the UI.
 Every feature in [docs/FEATURES.md](docs/FEATURES.md) names its test.
 
+The browser tests share one server and one account, and run one after
+another. A test that lasts keeps to a few rules:
+
+- **What only computes is tested without a browser.** Logic of the UI lives
+  in modules that do not touch the page (`web/src/slash.ts`, `prompts.ts`,
+  `spend.ts`) and is tested in `e2e/tests/logic.spec.ts`; the browser test
+  of a feature checks what the page does with it.
+- **Say what is meant, once.** `e2e/support.ts` names what a conversation
+  shows (`replies`, `said`, `ran`, `sessionPanel`, `navigation`, `notice`)
+  and what tests do often (`idleSession`, `tell`, `trace`, `enrollWorker`).
+  Use those rather than a class name or a copy of a loop; elsewhere, find
+  things by role and name, as a person does.
+- **Wait for what you wait for.** No fixed sleeps: `expect(...)` and
+  `expect.poll` in the browser tests, `until(...)` in `scripts/smoke.mjs`.
+  An action that needs the one before it waits for its effect first.
+- **Assume nothing about the rest.** Other tests leave sessions, projects
+  and spending behind. Name what you make after the run (`makeRepo` does),
+  look for your own rows, and do not count what is on a page.
+- **Put back what you change, also when you fail.** Settings in an
+  `afterEach` (`restoreSettings`), workers in an `afterAll`
+  (`removeWorker`): not at the end of the last test.
+
 ## Documentation
 
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) explains the design and the

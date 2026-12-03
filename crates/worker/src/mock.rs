@@ -11,7 +11,12 @@
 //! whatever is said to it meanwhile is answered after it, as a real agent
 //! finishes the message it is writing before it reads on), `picture` (looks
 //! at a picture, as an agent that reads an image file does; with `large` it
-//! is megabytes, and with `twice` it looks at the same one again).
+//! is megabytes, and with `twice` it looks at the same one again), `invoice`
+//! (reports what the session cost so far, in every unit there is: a quarter
+//! of a dollar, a premium request and one and a half credits per such turn).
+//! Pictures that come with a message are part of what it says it was told
+//! (`[with 1 image: image/png, 2048 bytes]` — "image", since `picture` is
+//! one of the words above).
 //!
 //! As an orchestrator it follows simple instructions by calling the real
 //! orchestration tools, so the whole chain can be tested end to end:
@@ -22,7 +27,7 @@
 //! `routine <name> in <project> at <cron schedule>: <prompt>`,
 //! `remove routine <name>`, and `show instructions` (what it was told to be).
 
-use crate::backend::{BackendEvent, EventSink, ToolHost};
+use crate::backend::{BackendEvent, EventSink, Picture, ToolHost};
 use serde_json::{Value, json};
 use shepherd_protocol::{CommandInfo, Delivery, SessionKind, SessionState, kind};
 use std::collections::HashMap;
@@ -38,6 +43,8 @@ struct Shared {
     auto_approve: AtomicBool,
     counter: AtomicU64,
     turns: AtomicU64,
+    /// Turns that were asked to say what they cost.
+    invoiced: AtomicU64,
     abort: Notify,
     aborted: AtomicBool,
     waiting: Mutex<HashMap<String, oneshot::Sender<String>>>,
@@ -74,6 +81,7 @@ impl MockSession {
             auto_approve: AtomicBool::new(options.auto_approve),
             counter: AtomicU64::new(0),
             turns: AtomicU64::new(0),
+            invoiced: AtomicU64::new(0),
             abort: Notify::new(),
             aborted: AtomicBool::new(false),
             waiting: Mutex::new(HashMap::new()),
@@ -112,10 +120,11 @@ impl MockSession {
         &self.shared.native_id
     }
 
-    pub async fn send(&self, text: &str, mode: Delivery) -> Result<(), String> {
+    pub async fn send(&self, text: &str, mode: Delivery, pictures: Vec<Picture>) -> Result<(), String> {
+        let text = with_pictures(text, &pictures);
         match mode {
-            Delivery::Steer => self.shared.steering.lock().unwrap().push(text.to_owned()),
-            Delivery::Enqueue => self.queue.send(text.to_owned()).map_err(|_| "mock session ended".to_owned())?,
+            Delivery::Steer => self.shared.steering.lock().unwrap().push(text),
+            Delivery::Enqueue => self.queue.send(text).map_err(|_| "mock session ended".to_owned())?,
         }
         Ok(())
     }
@@ -202,6 +211,16 @@ impl MockSession {
     pub async fn close(&self) {
         let _ = self.abort().await;
     }
+}
+
+/// A message as the scripted agent reads it: it has no eyes, so the pictures
+/// that came along are said in words.
+fn with_pictures(text: &str, pictures: &[Picture]) -> String {
+    if pictures.is_empty() {
+        return text.to_owned();
+    }
+    let seen: Vec<String> = pictures.iter().map(|picture| format!("{}, {} bytes", picture.mime, picture.bytes.len())).collect();
+    format!("{text} [with {} image{}: {}]", pictures.len(), if pictures.len() == 1 { "" } else { "s" }, seen.join("; ")).trim_start().to_owned()
 }
 
 /// A reply long enough to be interrupted.
@@ -491,6 +510,11 @@ impl Shared {
         let reply = if has("parrot") { prompt.to_owned() } else { format!("Done. You said: {prompt}") };
         self.say(&reply, pace).await;
         self.usage(prompt);
+        if has("invoice") {
+            // Running totals, as agents report them: of this process.
+            let turns = self.invoiced.fetch_add(1, Ordering::Relaxed) + 1;
+            self.persist(kind::COST, json!({"usd": 0.25 * turns as f64, "premium_requests": turns, "credits_nano": 1_500_000_000 * turns}));
+        }
         Ok(())
     }
 }

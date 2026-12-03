@@ -1,9 +1,12 @@
-// The message box: multi-line text, slash commands, dictation and live voice.
+// The message box: multi-line text, slash commands and the prompts of routines,
+// pictures, commands for the session's folder (`!`), dictation and live voice.
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { api, errorMessage } from '../api';
-import { appCommands, commandsFor, loadAgentCommands, matching, parseCommand, type CommandContext, type MenuEntry } from '../commands';
+import { attach, MAX_PICTURES, PICTURE_TYPES, pictureFiles, release, type Attachment } from '../attachments';
+import { appCommands, commandsFor, loadAgentCommands, matching, parseCommand, parseShell, runShell, type CommandContext, type MenuEntry } from '../commands';
 import { isActive, modKey, usePrefs, wasGlanced } from '../lib';
+import { fillPrompt, kept } from '../prompts';
 import { attempt, notify, useStore } from '../store';
 import type { AgentCommand, Delivery, Session, Worker } from '../types';
 import { Button, Dialog, Icon, IconButton } from '../ui';
@@ -61,7 +64,20 @@ function CommandHelp({ entries, onClose }: { entries: MenuEntry[]; onClose: () =
       <div className="help">
         <p className="muted">Type a slash at the start of a message; Tab completes, Enter runs. The keyboard shortcuts are under /shortcuts (or press ?).</p>
         {group('app', 'Coding Shepherd')}
+        {group('prompt', 'Your routines')}
         {group('agent', 'The agent')}
+        <section>
+          <h3>In a coding session</h3>
+          <dl className="help-list">
+            <div>
+              <dt>
+                <b>!</b>
+                <i>command</i>
+              </dt>
+              <dd>Run a command in the session's folder yourself. The agent is told what it printed with your next message.</dd>
+            </div>
+          </dl>
+        </section>
       </div>
     </Dialog>
   );
@@ -86,6 +102,9 @@ function remember(sessionId: string, text: string) {
   }
 }
 
+/** The pictures waiting in each session's message box: like a draft, they stay when another session is looked at. */
+const waiting = new Map<string, Attachment[]>();
+
 interface Props {
   session: Session;
   worker?: Worker;
@@ -96,8 +115,13 @@ interface Props {
 
 export function Composer({ session, worker, onNewSession, onToggleTrace, onShortcuts }: Props) {
   const voice = useStore((s) => s.voice);
+  const routines = useStore((s) => s.routines);
+  // Every routine is a prompt that can be had here with a slash.
+  const prompts = useMemo(() => kept(Object.values(routines)), [routines]);
   const prefs = usePrefs();
   const [text, setText] = useState('');
+  const [pictures, setPictures] = useState<Attachment[]>([]);
+  const picker = useRef<HTMLInputElement>(null);
   const [sending, setSending] = useState(false);
   const [dictation, setDictation] = useState<Dictation | null>(null);
   const [transcribing, setTranscribing] = useState(false);
@@ -121,6 +145,7 @@ export function Composer({ session, worker, onNewSession, onToggleTrace, onShort
   // Each session keeps its own draft.
   useEffect(() => {
     setText(sessionStorage.getItem(`draft.${session.id}`) ?? '');
+    setPictures(waiting.get(session.id) ?? []);
     setAgentCommands([]);
     setRecalled(-1);
     if (!wasGlanced(session.id)) input.current?.focus();
@@ -136,7 +161,7 @@ export function Composer({ session, worker, onNewSession, onToggleTrace, onShort
 
   // The command menu is open while the first word, starting with a slash, is being typed.
   const typing = /^\/[\w-]*$/.test(text) && !menuDismissed;
-  const entries = useMemo(() => commandsFor(session, agentCommands), [session, agentCommands]);
+  const entries = useMemo(() => commandsFor(session, agentCommands, prompts), [session, agentCommands, prompts]);
   const matches = useMemo(() => (typing ? matching(entries, text) : []), [typing, entries, text]);
   useEffect(() => {
     if (text.startsWith('/') && online) void loadAgentCommands(session.id).then(setAgentCommands);
@@ -146,14 +171,44 @@ export function Composer({ session, worker, onNewSession, onToggleTrace, onShort
     if (!text.startsWith('/')) setMenuDismissed(false);
   }, [text]);
 
+  /** Keep the pictures of this session's box, here and for when it is looked at again. */
+  const keep = (list: Attachment[]) => {
+    if (list.length) waiting.set(session.id, list);
+    else waiting.delete(session.id);
+    setPictures(list);
+  };
+
+  /** Pictures that were pasted, dropped or chosen join the message. */
+  const addPictures = async (files: Blob[]) => {
+    const room = MAX_PICTURES - pictures.length;
+    if (files.length > room) notify('info', `A message takes at most ${MAX_PICTURES} pictures.`);
+    const added: Attachment[] = [];
+    for (const file of files.slice(0, Math.max(0, room))) {
+      const picture = await attempt(() => attach(file));
+      if (picture) added.push(picture);
+    }
+    if (added.length) keep([...(waiting.get(session.id) ?? []), ...added]);
+    input.current?.focus();
+  };
+
+  const removePicture = (picture: Attachment) => {
+    release([picture]);
+    keep(pictures.filter((p) => p.key !== picture.key));
+  };
+
+  /** Send a message, with the pictures that wait in the box: they go first, the message names them. */
   const post = async (message: string, mode: Delivery, source = 'user') => {
-    await api.post(`/api/sessions/${session.id}/messages`, { text: message, mode, source });
+    const images: string[] = [];
+    for (const picture of pictures) images.push((await api.upload<{ id: string }>(`/api/sessions/${session.id}/pictures`, picture.blob)).id);
+    await api.post(`/api/sessions/${session.id}/messages`, { text: message, mode, source, images });
+    release(pictures);
+    keep([]);
   };
 
   const context: CommandContext = {
     session,
     worker,
-    send: (message, mode) => (message.trim() ? post(message.trim(), mode) : Promise.resolve(notify('info', 'Add the message after the command.'))),
+    send: (message, mode) => (message.trim() || pictures.length ? post(message.trim(), mode) : Promise.resolve(notify('info', 'Add the message after the command.'))),
     openNewSession: onNewSession,
     toggleFullTrace: onToggleTrace,
     startVoice: () => (voiceReady ? startLive(session.id) : notify('info', 'Enable voice under Settings first.')),
@@ -162,12 +217,20 @@ export function Composer({ session, worker, onNewSession, onToggleTrace, onShort
   };
 
   /** Run a command if the text is one. Returns false for an ordinary message. */
-  const runCommand = async (message: string): Promise<boolean> => {
+  const runCommand = async (message: string, mode: Delivery): Promise<boolean> => {
+    // A line for the session's folder, not for the agent.
+    if (await runShell(session, message)) return true;
     const command = parseCommand(message);
     if (!command) return false;
     const app = appCommands.find((c) => c.name === command.name && !(c.codingOnly && session.kind !== 'coding'));
     if (app) {
       await app.run(context, command.input);
+      return true;
+    }
+    // A routine's name typed out in full is sent as the prompt it stands for.
+    const prompt = entries.find((e) => e.source === 'prompt' && e.name === command.name) && prompts.find((p) => p.name === command.name);
+    if (prompt) {
+      await post(fillPrompt(prompt, command.input), mode);
       return true;
     }
     // The list may not be loaded yet when a command is typed out quickly.
@@ -183,10 +246,10 @@ export function Composer({ session, worker, onNewSession, onToggleTrace, onShort
   };
 
   const send = async (mode: Delivery, message = text.trim()) => {
-    if (!message || sending) return;
+    if ((!message && pictures.length === 0) || sending) return;
     setSending(true);
     try {
-      if (!(await runCommand(message))) await post(message, mode);
+      if (!(await runCommand(message, mode))) await post(message, mode);
       remember(session.id, message);
       setRecalled(-1);
       setText('');
@@ -198,7 +261,10 @@ export function Composer({ session, worker, onNewSession, onToggleTrace, onShort
   };
 
   const complete = (entry: MenuEntry) => {
-    setText(`/${entry.name} `);
+    // A routine's prompt that needs nothing more is put in the box as its text,
+    // to be read, added to and sent; anything else is completed to its name.
+    const prompt = entry.source === 'prompt' && !entry.hint ? prompts.find((p) => p.name === entry.name) : undefined;
+    setText(prompt ? fillPrompt(prompt) : `/${entry.name} `);
     setMenuDismissed(true);
     input.current?.focus();
   };
@@ -265,7 +331,8 @@ export function Composer({ session, worker, onNewSession, onToggleTrace, onShort
         event.preventDefault();
         const entry = matches[selected]!;
         // Enter on a command that takes nothing runs it; otherwise fill it in.
-        if (event.key === 'Enter' && !entry.hint) void send('enqueue', `/${entry.name}`);
+        // (A routine's prompt is filled in too: it is sent when it was read.)
+        if (event.key === 'Enter' && !entry.hint && entry.source !== 'prompt') void send('enqueue', `/${entry.name}`);
         else complete(entry);
         return;
       }
@@ -297,7 +364,14 @@ export function Composer({ session, worker, onNewSession, onToggleTrace, onShort
     }
   };
 
-  const hint = dictation ? 'Recording… click the microphone again to finish' : enterSends ? 'Enter to send · Shift+Enter for a new line · / for commands' : `${modKey}+Enter to send · / for commands`;
+  const shell = parseShell(text) !== null || /^!\s*$/.test(text);
+  const coding = session.kind === 'coding';
+  const hint = dictation
+    ? 'Recording… click the microphone again to finish'
+    : shell && coding
+      ? 'Runs in the session\u2019s folder, as you · the agent is told what it printed with your next message'
+      : `${enterSends ? 'Enter to send · Shift+Enter for a new line' : `${modKey}+Enter to send`} · / for commands${coding ? ' · ! to run a command' : ''}`;
+  const empty = !text.trim() && pictures.length === 0;
 
   return (
     <div className="composer-wrap">
@@ -318,12 +392,34 @@ export function Composer({ session, worker, onNewSession, onToggleTrace, onShort
               {entry.hint && <i>{entry.hint}</i>}
               <span>{entry.description}</span>
               {entry.source === 'agent' && <span className="chip">agent</span>}
+              {entry.source === 'prompt' && <span className="chip">yours</span>}
             </button>
           ))}
         </div>
       )}
       {live && <LiveBar snapshot={conversation.snapshot} />}
-      <div className={`composer ${dictation ? 'composer-recording' : ''}`}>
+      <div
+        className={`composer ${dictation ? 'composer-recording' : ''} ${shell && coding ? 'composer-shell' : ''}`}
+        onDragOver={(event) => {
+          if ([...event.dataTransfer.types].includes('Files')) event.preventDefault();
+        }}
+        onDrop={(event) => {
+          const dropped = pictureFiles(event.dataTransfer);
+          if (dropped.length === 0) return;
+          event.preventDefault();
+          void addPictures(dropped);
+        }}
+      >
+        {pictures.length > 0 && (
+          <ul className="composer-pictures" aria-label="Pictures to send">
+            {pictures.map((picture, index) => (
+              <li key={picture.key}>
+                <img src={picture.url} alt={`Picture ${index + 1}: ${picture.name}`} />
+                <IconButton icon="x" size={14} label={`Remove picture ${index + 1}`} onClick={() => removePicture(picture)} />
+              </li>
+            ))}
+          </ul>
+        )}
         <textarea
           ref={input}
           rows={2}
@@ -336,9 +432,30 @@ export function Composer({ session, worker, onNewSession, onToggleTrace, onShort
             setText(event.target.value);
           }}
           onKeyDown={onKeyDown}
+          onPaste={(event) => {
+            // A screenshot on the clipboard joins the message; text is pasted as ever.
+            const pasted = pictureFiles(event.clipboardData);
+            if (pasted.length === 0) return;
+            event.preventDefault();
+            void addPictures(pasted);
+          }}
         />
         <div className="composer-bar">
           <span className="composer-hint">{hint}</span>
+          <input
+            ref={picker}
+            type="file"
+            accept={PICTURE_TYPES.join(',')}
+            multiple
+            hidden
+            aria-label="Pictures to add"
+            onChange={(event) => {
+              const chosen = [...(event.target.files ?? [])];
+              event.target.value = '';
+              void addPictures(chosen);
+            }}
+          />
+          <IconButton icon="image" label="Add a picture (or paste one)" onClick={() => picker.current?.click()} disabled={!online || pictures.length >= MAX_PICTURES} />
           {voiceReady && (
             <>
               <IconButton icon="mic" label={dictation ? 'Stop and transcribe' : 'Dictate a message'} className={dictation ? 'recording' : ''} busy={transcribing} onClick={toggleDictation} disabled={!online || !!conversation} />
@@ -358,16 +475,18 @@ export function Composer({ session, worker, onNewSession, onToggleTrace, onShort
           )}
           {steering ? (
             <>
-              <Button variant="text" disabled={!text.trim() || sending || !online} onClick={() => send('enqueue')} title="Handle this after the current turn (Alt+Enter)">
-                Queue
-              </Button>
-              <Button variant="filled" icon="bolt" disabled={!text.trim() || sending || !online} onClick={() => send('steer')} title="Inject into the running turn">
-                Steer
+              {!(shell && coding) && (
+                <Button variant="text" disabled={empty || sending || !online} onClick={() => send('enqueue')} title="Handle this after the current turn (Alt+Enter)">
+                  Queue
+                </Button>
+              )}
+              <Button variant="filled" icon={shell && coding ? 'terminal' : 'bolt'} disabled={empty || sending || !online} onClick={() => send('steer')} title={shell && coding ? 'Run this in the session\u2019s folder' : 'Inject into the running turn'}>
+                {shell && coding ? 'Run' : 'Steer'}
               </Button>
             </>
           ) : (
-            <Button variant="filled" icon="send" disabled={!text.trim() || sending || !online} onClick={() => send('enqueue')}>
-              {waitingOn === 'question' ? 'Answer' : 'Send'}
+            <Button variant="filled" icon={shell && coding ? 'terminal' : 'send'} busy={sending && pictures.length > 0} disabled={empty || sending || !online} onClick={() => send('enqueue')}>
+              {shell && coding ? 'Run' : waitingOn === 'question' ? 'Answer' : 'Send'}
             </Button>
           )}
         </div>

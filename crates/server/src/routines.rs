@@ -1,5 +1,11 @@
-//! Routines: a prompt that starts a coding session in a project on a
-//! schedule — every weekday at nine, every hour, every first of the month.
+//! Routines: a prompt the owner keeps. With a schedule it starts a coding
+//! session in a project by itself — every weekday at nine, every hour, every
+//! first of the month. Without one it waits to be used: a slash and its name
+//! puts the prompt in a message box, and "run now" starts a session with it.
+//!
+//! One kind of thing, not two. A prompt worth scheduling is worth typing
+//! `/` for, and a prompt typed often enough gets a schedule; a second list
+//! of "saved prompts" next to this one would hold the same texts twice.
 //!
 //! A routine is a row, and a run of it is an ordinary session that names
 //! the routine. So there is no second kind of history: what a routine did is
@@ -58,13 +64,41 @@ pub struct Routines {
     min_gap: i64,
 }
 
-/// A routine as the UI and Shepherd see it: with when it runs next.
+/// A routine as the UI and Shepherd see it: with when it runs next, and
+/// what to type to get its prompt.
 #[derive(Serialize)]
 pub struct RoutineView {
     #[serde(flatten)]
     pub row: RoutineRow,
-    /// `None` when it is switched off.
+    /// `None` when it is switched off, or has no schedule.
     pub next_run_at: Option<i64>,
+    /// Its name as the word that is typed after a slash (see [`slash_name`]);
+    /// empty when its name has no such word.
+    pub slash: String,
+}
+
+/// Where what is typed after a routine's name goes in its prompt, as in the
+/// agents' own command files. Such a prompt is filled in by a person, so it
+/// cannot run by itself.
+pub const ARGUMENTS: &str = "$ARGUMENTS";
+/// The longest word a name is typed as.
+const MAX_SLASH: usize = 48;
+
+/// A routine's name as it is typed after a slash: one word of lower-case
+/// letters, digits, `-` and `_` that starts with a letter. "Review PR" is
+/// `review-pr`. Empty when nothing of the name can be typed that way. This
+/// is the one place that decides it; the UI is told the result.
+pub fn slash_name(name: &str) -> String {
+    let mut word = String::new();
+    for c in name.chars().flat_map(char::to_lowercase) {
+        if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' {
+            word.push(c);
+        } else if !word.is_empty() && !word.ends_with('-') {
+            word.push('-');
+        }
+    }
+    let word = word.trim_start_matches(|c: char| !c.is_ascii_lowercase());
+    word.chars().take(MAX_SLASH).collect::<String>().trim_end_matches('-').to_owned()
 }
 
 /// What may be given when a routine is made or changed.
@@ -116,8 +150,9 @@ impl Routines {
     }
 
     fn view(&self, row: RoutineRow, zone: &Zone, now: i64) -> RoutineView {
-        let next_run_at = row.enabled.then(|| Schedule::parse(&row.schedule).ok()?.next_after(now, zone)).flatten();
-        RoutineView { row, next_run_at }
+        let scheduled = row.enabled && !row.schedule.is_empty();
+        let next_run_at = scheduled.then(|| Schedule::parse(&row.schedule).ok()?.next_after(now, zone)).flatten();
+        RoutineView { slash: slash_name(&row.name), row, next_run_at }
     }
 
     pub fn views(&self) -> Vec<RoutineView> {
@@ -199,7 +234,7 @@ impl Routines {
             row.prompt = prompt.replace("\r\n", "\n").trim().to_owned();
         }
         if row.prompt.is_empty() {
-            return Err("a routine needs a prompt: what the agent should do each time".into());
+            return Err("a routine needs a prompt: what the agent is asked to do".into());
         }
         if row.prompt.len() > MAX_PROMPT {
             return Err(format!("the prompt is longer than {} kB", MAX_PROMPT / 1000));
@@ -214,14 +249,24 @@ impl Routines {
         if let Some(schedule) = change.schedule {
             row.schedule = schedule.split_whitespace().collect::<Vec<_>>().join(" ");
         }
-        if existing.as_ref().is_none_or(|before| before.schedule != row.schedule) {
+        // Without a schedule it does not run by itself: it is used by hand.
+        let scheduled = !row.schedule.is_empty();
+        if scheduled && existing.as_ref().is_none_or(|before| before.schedule != row.schedule) {
             self.check_schedule(&row.schedule, &self.zone(), 0)?;
         }
         if let Some(project) = change.project_id {
             row.project_id = project;
         }
-        if app().hub.project(&row.project_id).is_none() {
-            return Err(if row.project_id.is_empty() { "a routine needs a project to run in".into() } else { "unknown project".into() });
+        if !row.project_id.is_empty() && app().hub.project(&row.project_id).is_none() {
+            return Err("unknown project".into());
+        }
+        if scheduled && row.project_id.is_empty() {
+            return Err("a routine with a schedule needs a project to run in".into());
+        }
+        if scheduled && row.prompt.contains(ARGUMENTS) {
+            return Err(format!(
+                "this prompt has a place for what you type after its name ({ARGUMENTS}), so it cannot run by itself: take the schedule off, or that place out"
+            ));
         }
         row.worktree = change.worktree.unwrap_or(row.worktree);
         row.enabled = change.enabled.unwrap_or(row.enabled);
@@ -239,6 +284,11 @@ impl Routines {
             if list.values().any(|other| other.id != row.id && other.name.eq_ignore_ascii_case(&row.name)) {
                 return Err(format!("there is a routine called \"{}\" already", row.name));
             }
+            // And so does what is typed after a slash.
+            let slash = slash_name(&row.name);
+            if let Some(other) = list.values().find(|other| other.id != row.id && !slash.is_empty() && slash_name(&other.name) == slash) {
+                return Err(format!("\"{}\" is typed as /{slash} too; give this one a name that differs in more than capitals and punctuation", other.name));
+            }
         }
         if existing.as_ref() == Some(&row) {
             return Ok(self.view(row, &self.zone(), now));
@@ -255,13 +305,21 @@ impl Routines {
         Ok(())
     }
 
-    /// A project is gone: so is every routine that ran in it. Returns how many.
+    /// A project is gone. A routine that ran in it on a schedule has nowhere
+    /// to run and goes with it; one without a schedule is a prompt that was
+    /// kept, and stays, without a project. Returns how many were removed.
     pub async fn project_removed(&self, project_id: &str) -> usize {
-        let ids: Vec<String> = self.list.read().unwrap().values().filter(|r| r.project_id == project_id).map(|r| r.id.clone()).collect();
-        for id in &ids {
-            let _ = self.remove(id).await;
+        let there: Vec<RoutineRow> = self.list.read().unwrap().values().filter(|r| r.project_id == project_id).cloned().collect();
+        let mut removed = 0;
+        for mut routine in there {
+            if routine.schedule.is_empty() {
+                routine.project_id.clear();
+                self.put(routine);
+            } else if self.remove(&routine.id).await.is_ok() {
+                removed += 1;
+            }
         }
-        ids.len()
+        removed
     }
 
     /// Start a run: a session in the routine's project, with its prompt.
@@ -269,6 +327,12 @@ impl Routines {
         let app = app();
         if app.hub.routine_busy(&routine.id) {
             return Err("its previous run is still working".into());
+        }
+        if routine.project_id.is_empty() {
+            return Err("it has no project to run in: give it one, or use it from a message box".into());
+        }
+        if routine.prompt.contains(ARGUMENTS) {
+            return Err(format!("its prompt has a place to fill in ({ARGUMENTS}): use it from a message box"));
         }
         let project = app.hub.project(&routine.project_id).ok_or("its project was removed")?;
         let settings = app.settings.get();
@@ -365,6 +429,10 @@ impl Routines {
             .iter()
             .map(|view| {
                 let r = &view.row;
+                if r.schedule.is_empty() {
+                    // Kept to be used by hand: there is nothing to say about when.
+                    return format!("- \"{}\" — no schedule: the user uses it themselves", r.name);
+                }
                 let project = hub.project(&r.project_id).map(|p| p.name).unwrap_or_else(|| "a removed project".into());
                 let when = match view.next_run_at {
                     Some(next) => format!("next run {}", local_time(next, &zone)),
@@ -378,7 +446,7 @@ impl Routines {
             })
             .collect();
         if lines.is_empty() {
-            return "There are no routines. A routine starts a session in a project on a schedule; save_routine makes one.".into();
+            return "There are no routines. A routine is a prompt the user keeps; with a schedule it starts a session in a project by itself. save_routine makes one.".into();
         }
         format!("Routines (times in {}):\n{}", zone_name(), lines.join("\n"))
     }
@@ -504,6 +572,27 @@ mod tests {
         assert_eq!(due(&behind, &frequent, &zone, at(1, 9, 12)), Some(at(1, 9, 5)));
         let caught_up = routine(made, Some(at(1, 9, 12)));
         assert_eq!(due(&caught_up, &frequent, &zone, at(1, 9, 13)), None);
+    }
+
+    #[test]
+    fn a_name_is_typed_after_a_slash_as_one_word() {
+        for (name, typed) in [
+            ("Review PR", "review-pr"),
+            ("review-pr", "review-pr"),
+            ("  Nightly: update the dependencies!  ", "nightly-update-the-dependencies"),
+            ("fix_it 2", "fix_it-2"),
+            ("2nd pass", "nd-pass"),
+            ("Étude in C", "tude-in-c"),
+            ("日本語", ""),
+            ("---", ""),
+            ("42", ""),
+        ] {
+            assert_eq!(slash_name(name), typed, "{name}");
+        }
+        let long = slash_name(&"word ".repeat(30));
+        assert!(long.len() <= MAX_SLASH && !long.ends_with('-') && long.starts_with("word-word"), "{long}");
+        // What the page takes for a command is what this makes: a letter, then letters, digits, - and _.
+        assert!(long.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'));
     }
 
     #[test]

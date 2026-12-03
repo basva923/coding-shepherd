@@ -1,7 +1,7 @@
 // Shepherd's skills: the instructions it reads when a request calls for
 // them, shown where they can be changed and added to.
 import { expect, test } from '@playwright/test';
-import { api, composer, openSession, startSession, waitForState } from '../support';
+import { api, composer, navigation, openSession, replies, startSession, waitForState } from '../support';
 
 test.describe('skills', () => {
   test.describe.configure({ mode: 'serial' });
@@ -21,17 +21,17 @@ test.describe('skills', () => {
     // The conversation is on the page once its first message is, and at rest once nothing is being written.
     await expect(page.locator('.msg-user').first()).toBeVisible();
     await expect(page.locator('.msg-streaming')).toHaveCount(0);
-    const before = await page.locator('.msg-assistant').count();
+    const before = await replies(page).count();
     await composer(page).fill(text);
     await composer(page).press('Enter');
-    await expect(page.locator('.msg-assistant')).toHaveCount(before + 1);
+    await expect(replies(page)).toHaveCount(before + 1);
     await expect(page.locator('.msg-streaming')).toHaveCount(0);
-    return page.locator('.msg-assistant').last();
+    return replies(page).last();
   };
 
   test('the shipped skills are listed and can be read', async ({ page }) => {
     await page.goto('/');
-    await page.getByRole('complementary', { name: 'Navigation' }).getByRole('link', { name: 'Skills' }).click();
+    await navigation(page).getByRole('link', { name: 'Skills' }).click();
     await expect(page).toHaveURL(/#\/skills$/);
     await expect(page.getByText('Skills teach Shepherd how you work')).toBeVisible();
     const list = page.locator('.skills .tree');

@@ -2,9 +2,9 @@
 // Shepherd's lists short: one click (or `e`) per session, one for all that
 // are done, undo from the notice, and Shepherd can do it when asked.
 import { expect, test, type Page } from '@playwright/test';
-import { api, composer, makeRepo, openSession, startSession, waitForState } from '../support';
+import { api, composer, makeRepo, navigation, openSession, startSession, waitForState } from '../support';
 
-const nav = (page: Page) => page.getByRole('complementary', { name: 'Navigation' });
+const nav = (page: Page) => navigation(page);
 const archivedAt = async (request: import('@playwright/test').APIRequestContext, id: string) =>
   (await api(request, 'get', `/api/sessions/${id}/events?limit=1`)).session.archived_at;
 

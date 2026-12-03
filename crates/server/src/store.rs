@@ -390,14 +390,18 @@ pub fn skill_delete(conn: &Connection, name: &str) -> Sql<bool> {
 // routines
 // ---------------------------------------------------------------------------
 
-/// A prompt that starts a session in a project on a schedule.
+/// A prompt the owner keeps: to use by hand, or to start a session in a
+/// project on a schedule.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct RoutineRow {
     pub id: String,
     pub name: String,
     pub prompt: String,
-    /// A cron schedule (see `cron.rs`), in the owner's time zone.
+    /// A cron schedule (see `cron.rs`), in the owner's time zone. Empty: it
+    /// does not run by itself.
     pub schedule: String,
+    /// The project its runs work in. Empty: none, which a routine without a
+    /// schedule may be.
     pub project_id: String,
     /// Each run works in a git worktree of its own.
     pub worktree: bool,
@@ -463,6 +467,88 @@ pub fn routine_upsert(conn: &Connection, r: &RoutineRow) -> Sql<()> {
 
 pub fn routine_delete(conn: &Connection, id: &str) -> Sql<()> {
     conn.execute("DELETE FROM routines WHERE id = ?1", [id]).map(drop)
+}
+
+// ---------------------------------------------------------------------------
+// spending
+// ---------------------------------------------------------------------------
+
+/// No count in the ledger grows beyond this, whatever a worker reports.
+const SPEND_MAX: i64 = 4_000_000_000_000_000_000;
+
+/// Add what a batch of events spent to the ledger (see `crate::spend`).
+pub fn spend_add(conn: &Connection, entries: &[(crate::spend::Key, crate::spend::Amount)]) -> Sql<()> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let mut add = conn.prepare_cached(&format!(
+        "INSERT INTO spend (bucket, project_id, backend, model, calls, input, output, cache_read, cache_write, reasoning, premium, credits_nano, usd)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+         ON CONFLICT (bucket, project_id, backend, model) DO UPDATE SET
+            calls = min(calls + excluded.calls, {SPEND_MAX}), input = min(input + excluded.input, {SPEND_MAX}),
+            output = min(output + excluded.output, {SPEND_MAX}), cache_read = min(cache_read + excluded.cache_read, {SPEND_MAX}),
+            cache_write = min(cache_write + excluded.cache_write, {SPEND_MAX}), reasoning = min(reasoning + excluded.reasoning, {SPEND_MAX}),
+            premium = premium + excluded.premium, credits_nano = min(credits_nano + excluded.credits_nano, {SPEND_MAX}), usd = usd + excluded.usd"
+    ))?;
+    let count = |n: u64| n.min(SPEND_MAX as u64) as i64;
+    for (key, amount) in entries {
+        add.execute(params![
+            key.bucket,
+            key.project_id,
+            key.backend,
+            key.model,
+            count(amount.calls),
+            count(amount.input),
+            count(amount.output),
+            count(amount.cache_read),
+            count(amount.cache_write),
+            count(amount.reasoning),
+            amount.premium,
+            count(amount.credits_nano),
+            amount.usd
+        ])?;
+    }
+    Ok(())
+}
+
+fn spend_from_row(row: &rusqlite::Row<'_>, first: usize) -> Sql<crate::spend::Amount> {
+    let count = |index: usize| -> Sql<u64> { Ok(row.get::<_, i64>(first + index)?.max(0) as u64) };
+    Ok(crate::spend::Amount {
+        calls: count(0)?,
+        input: count(1)?,
+        output: count(2)?,
+        cache_read: count(3)?,
+        cache_write: count(4)?,
+        reasoning: count(5)?,
+        premium: row.get(first + 6)?,
+        credits_nano: count(7)?,
+        usd: row.get(first + 8)?,
+    })
+}
+
+/// The ledger from `bucket` on, as it is kept.
+pub fn spend_since(conn: &Connection, bucket: i64) -> Sql<Vec<(crate::spend::Key, crate::spend::Amount)>> {
+    conn.prepare_cached(
+        "SELECT bucket, project_id, backend, model, calls, input, output, cache_read, cache_write, reasoning, premium, credits_nano, usd
+         FROM spend WHERE bucket >= ?1",
+    )?
+    .query_map([bucket], |row| {
+        Ok((crate::spend::Key { bucket: row.get(0)?, project_id: row.get(1)?, backend: row.get(2)?, model: row.get(3)? }, spend_from_row(row, 4)?))
+    })?
+    .collect()
+}
+
+/// Everything ever spent, per project, agent and model. (`total` and not
+/// `sum`: a sum that does not fit is an error, and then there is no answer.)
+pub fn spend_totals(conn: &Connection) -> Sql<Vec<(crate::spend::Key, crate::spend::Amount)>> {
+    conn.prepare_cached(
+        "SELECT project_id, backend, model, CAST(total(calls) AS INTEGER), CAST(total(input) AS INTEGER), CAST(total(output) AS INTEGER),
+                CAST(total(cache_read) AS INTEGER), CAST(total(cache_write) AS INTEGER), CAST(total(reasoning) AS INTEGER),
+                total(premium), CAST(total(credits_nano) AS INTEGER), total(usd)
+         FROM spend GROUP BY project_id, backend, model",
+    )?
+    .query_map([], |row| Ok((crate::spend::Key { bucket: 0, project_id: row.get(0)?, backend: row.get(1)?, model: row.get(2)? }, spend_from_row(row, 3)?)))?
+    .collect()
 }
 
 // ---------------------------------------------------------------------------

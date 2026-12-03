@@ -88,7 +88,7 @@ export async function waitForState(request: APIRequestContext, id: string, state
   await expect.poll(() => sessionState(request, id), { timeout: 30_000 }).toBe(state);
 }
 
-export async function api<T = any>(request: APIRequestContext, method: 'get' | 'post' | 'delete' | 'patch', url: string, data?: unknown): Promise<T> {
+export async function api<T = any>(request: APIRequestContext, method: 'get' | 'post' | 'delete' | 'patch' | 'put', url: string, data?: unknown): Promise<T> {
   const response = await request[method](url, { headers, data });
   expect(response.ok(), `${method} ${url}: ${await response.text()}`).toBeTruthy();
   return response.json();
@@ -97,10 +97,9 @@ export async function api<T = any>(request: APIRequestContext, method: 'get' | '
 /** Open a session's page and wait until its conversation is there. */
 export async function openSession(page: Page, id: string, view: '' | 'files' | 'changes' = '') {
   await page.goto(`/#/s/${id}${view ? `/${view}` : ''}`);
-  await expect(page.getByRole('complementary', { name: 'Session' })).toBeVisible();
+  await expect(sessionPanel(page)).toBeVisible();
 }
 
-/** The message box of the open conversation. */
 /** What a session's trace shows, from top to bottom: 'user', 'reasoning', 'tools', 'question', … */
 export async function traceOrder(page: Page): Promise<string[]> {
   return page.evaluate(() =>
@@ -111,7 +110,71 @@ export async function traceOrder(page: Page): Promise<string[]> {
   );
 }
 
+/** The message box of the open conversation. */
 export const composer = (page: Page) => page.getByRole('textbox', { name: 'Message', exact: true });
+
+// What a conversation shows, by what it is: named here once, so that a test
+// says "the agent's replies" and a change to the markup is a change here.
+/** What the agent said, message by message. */
+export const replies = (page: Page) => page.locator('.msg-assistant');
+/** What was said to the agent, message by message. */
+export const said = (page: Page) => page.locator('.msg-user .bubble');
+/** A command the user ran in the session's folder (`!command`), by how it starts. */
+export const ran = (page: Page, command: string) => page.getByRole('group', { name: `Command: ${command}`, exact: false });
+/** The navigation drawer, and the panel of the open session. */
+export const navigation = (page: Page) => page.getByRole('complementary', { name: 'Navigation' });
+export const sessionPanel = (page: Page) => page.getByRole('complementary', { name: 'Session' });
+/** A notice at the bottom of the window. */
+export const notice = (page: Page, text: string | RegExp) => page.getByRole('status').filter({ hasText: text });
+
+export interface TraceEvent {
+  seq: number;
+  ts: number;
+  kind: string;
+  data: any;
+}
+
+/** The stored events of a session, oldest first (the last `limit` of them). */
+export async function trace(request: APIRequestContext, id: string, limit = 1000): Promise<TraceEvent[]> {
+  return (await api(request, 'get', `/api/sessions/${id}/events?limit=${limit}`)).events;
+}
+
+/** A session as the lists have it: its state, title, usage and the rest. */
+export async function sessionInfo(request: APIRequestContext, id: string): Promise<Record<string, any>> {
+  return (await api(request, 'get', `/api/sessions/${id}/events?limit=1`)).session;
+}
+
+/** A session with the scripted agent that is ready and has had no turn yet. */
+export async function idleSession(request: APIRequestContext, name: string, files: Record<string, string | Buffer> = {}): Promise<SessionInfo & { cwd: string }> {
+  const cwd = makeRepo(name, files);
+  const session = await startSession(request, { cwd, title: name });
+  await waitForState(request, session.id, 'idle');
+  return { ...session, cwd };
+}
+
+/** Say something to a session without the page, and wait for the turn to end. */
+export async function tell(request: APIRequestContext, id: string, text: string) {
+  const before = (await sessionInfo(request, id)).last_seq as number;
+  await api(request, 'post', `/api/sessions/${id}/messages`, { text });
+  await expect.poll(async () => (await trace(request, id, 50)).some((event) => event.seq > before && event.kind === 'state' && event.data.state === 'idle'), { timeout: 30_000 }).toBeTruthy();
+}
+
+/** Send a message with a picture, as the message box does: the picture first, then the message that names it. */
+export async function tellWithPicture(request: APIRequestContext, id: string, text: string, picture: Buffer) {
+  const uploaded = await request.post(`/api/sessions/${id}/pictures`, { headers: { ...headers, 'content-type': 'application/octet-stream' }, data: picture });
+  expect(uploaded.ok(), await uploaded.text()).toBeTruthy();
+  await api(request, 'post', `/api/sessions/${id}/messages`, { text, images: [(await uploaded.json()).id] });
+}
+
+/** Put pictures on the clipboard's way into the message box, as pasting a screenshot does. */
+export async function paste(page: Page, files: { name: string; type: string; bytes: Buffer }[]) {
+  const encoded = files.map((file) => ({ name: file.name, type: file.type, base64: file.bytes.toString('base64') }));
+  await composer(page).evaluate((box, list) => {
+    const data = new DataTransfer();
+    for (const file of list) data.items.add(new File([Uint8Array.from(atob(file.base64), (c) => c.charCodeAt(0))], file.name, { type: file.type }));
+    box.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }));
+  }, encoded);
+}
 
 export async function send(page: Page, text: string) {
   await composer(page).fill(text);
@@ -136,6 +199,42 @@ export function joinWorker(dir: string, args: string[], env: Record<string, stri
   const id = / as (wrk_[a-z0-9]+)/.exec(out)?.[1];
   if (!id) throw new Error(`the worker did not join: ${out}`);
   return { id, process: runWorker(dir, env) };
+}
+
+/**
+ * Add a machine as a worker, the way its owner does: a one-time code from
+ * the server, joined with it, and running. Answers once it is online.
+ */
+export async function enrollWorker(request: APIRequestContext, name: string, args: string[] = [], env: Record<string, string> = {}): Promise<{ id: string; process: ChildProcess }> {
+  const { command } = await api<{ command: string }>(request, 'post', '/api/workers/enroll', { name });
+  const worker = joinWorker(workerDir(name.replace(/\W+/g, '-')), ['--code', /--code ([a-z0-9]+)/.exec(command)![1]!, ...args], env);
+  const online = async () => (await api<{ workers: { id: string; online: boolean }[] }>(request, 'get', '/api/workers')).workers.some((w) => w.id === worker.id && w.online);
+  await expect.poll(online, { timeout: 30_000 }).toBe(true);
+  return worker;
+}
+
+/**
+ * Stop the workers of this file and take one out of the server's list, in an
+ * `afterAll`: also when a test failed half way. Other tests look at which
+ * workers are offline, and one left behind would be one.
+ */
+export async function removeWorker(request: APIRequestContext, id: string) {
+  stopWorkers();
+  // Gone already is as good as removed.
+  if (id) await request.delete(`/api/workers/${id}`, { headers });
+}
+
+/** The owner's settings on the server, as they are now. */
+export async function settingsNow(request: APIRequestContext): Promise<Record<string, unknown>> {
+  return (await api(request, 'get', '/api/settings')).settings;
+}
+
+/**
+ * Put the settings back as they were (in an `afterEach`): a test that
+ * changes them and fails must not change what every later test runs with.
+ */
+export async function restoreSettings(request: APIRequestContext, settings: Record<string, unknown>) {
+  await api(request, 'put', '/api/settings', settings);
 }
 
 /** In the "Add a project" dialog: go to a folder of the worker. */

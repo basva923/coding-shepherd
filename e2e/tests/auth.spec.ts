@@ -1,6 +1,7 @@
 // Signing in: passkeys only. These tests use their own browser state and a
 // virtual authenticator, so they do not disturb the shared login.
 import { expect, test, type BrowserContext, type Page } from '@playwright/test';
+import { navigation } from '../support';
 import { registrationToken } from '../global-setup';
 
 test.use({ storageState: { cookies: [], origins: [] } });
@@ -35,7 +36,7 @@ test('a new device registers with a token, signs out and signs in again', async 
 
   await page.getByLabel('Registration token').fill(registrationToken());
   await page.getByRole('button', { name: 'Create passkey' }).click();
-  await expect(page.getByRole('complementary', { name: 'Navigation' })).toBeVisible();
+  await expect(navigation(page)).toBeVisible();
 
   // The new passkey is listed, and can be removed since it is not the only one.
   await page.goto('/#/settings');

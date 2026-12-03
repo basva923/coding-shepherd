@@ -7,7 +7,7 @@ import { chromium, expect, test, type Browser, type Page } from '@playwright/tes
 import fs from 'node:fs';
 import path from 'node:path';
 import { BASE_URL, STATE_FILE, TMP } from '../playwright.config';
-import { makeRepo, startSession, waitForState } from '../support';
+import { makeRepo, navigation, replies, startSession, waitForState } from '../support';
 
 const models = process.env.SHEPHERD_VOICE_MODELS;
 
@@ -144,7 +144,7 @@ test.describe('voice', () => {
     const session = await startSession(request, { cwd: makeRepo('voice'), prompt: 'hello', title: 'Voice' });
     await waitForState(request, session.id, 'idle');
     await page.goto(`/#/s/${session.id}`);
-    await page.locator('.msg-assistant').hover();
+    await replies(page).hover();
     const read = page.waitForResponse((response) => response.url().endsWith('/api/voice/tts'));
     await page.getByRole('button', { name: 'Read aloud' }).click();
     expect((await read).status()).toBe(200);
@@ -230,7 +230,7 @@ test.describe('voice', () => {
       // ...arrives in the session as a spoken message...
       await expect(page.locator('.bubble').filter({ hasText: /tests for the shopping cart/i })).toContainText('spoken', { timeout: 30_000 });
       // The agent is told the message was spoken (the scripted agent repeats what it got).
-      await expect(page.locator('.msg-assistant').filter({ hasText: 'You said: [voice] Please run the tests' }).first()).toBeVisible({ timeout: 30_000 });
+      await expect(replies(page).filter({ hasText: 'You said: [voice] Please run the tests' }).first()).toBeVisible({ timeout: 30_000 });
       // ...and the reply comes back as speech, one sentence per download, and is shown while it is said.
       const clip = await spoken;
       expect(clip.status()).toBe(200);
@@ -248,7 +248,7 @@ test.describe('voice', () => {
       page.on('request', (r) => r.method() === 'POST' && r.url().endsWith('/api/voice/live') && opens.push(r.url()));
       await page.evaluate(() => (location.hash = '#/workers'));
       await expect(page.getByRole('heading', { name: 'Workers' }).first()).toBeVisible();
-      const dock = page.getByRole('complementary', { name: 'Navigation' }).getByRole('status', { name: 'Voice conversation' });
+      const dock = navigation(page).getByRole('status', { name: 'Voice conversation' });
       await expect(dock).toContainText('Talking with Live voice');
       // Another session shows its own page, and offers to take the conversation over.
       const other = await startSession(request, { cwd: makeRepo('live-voice-other'), title: 'Elsewhere' });
@@ -299,10 +299,10 @@ test.describe('voice', () => {
       await expect(page.locator('.bubble').filter({ hasText: /what about the linter/i })).toContainText('interrupting');
       // The agent finishes the message it was writing (as agents do) and then answers what was said.
       // It was told that it was interrupted, and where.
-      const answer = page.locator('.msg-assistant').filter({ hasText: 'Understood, adjusting course' });
+      const answer = replies(page).filter({ hasText: 'Understood, adjusting course' });
       await expect(answer).toContainText(/\[voice\] \(they interrupted you; of your last reply they heard only up to: "Once there was a shepherd[^"]*"\) Wait, what about the linter/, { timeout: 60_000 });
       // The story went on being written after the interruption — it is all in the conversation...
-      await expect(page.locator('.msg-assistant').filter({ hasText: 'never went looking for oats again' })).toBeVisible();
+      await expect(replies(page).filter({ hasText: 'never went looking for oats again' })).toBeVisible();
       // ...but none of it was read aloud any more: after the first words, the next thing said is the answer.
       await expect(bar).toContainText('Understood, adjusting course', { timeout: 30_000 });
       const all = await said();
@@ -349,7 +349,7 @@ test.describe('voice', () => {
       await expect(bar).not.toHaveClass(/live-speaking/);
       // What is said next tells the agent that its story was cut short.
       await page.evaluate(() => window.mic.say('cart'));
-      await expect(page.locator('.msg-assistant').filter({ hasText: /You said: \[voice\] \(they interrupted you; of your last reply they heard only up to: "Once[^"]*"\) Please run the tests/ })).toBeVisible({ timeout: 30_000 });
+      await expect(replies(page).filter({ hasText: /You said: \[voice\] \(they interrupted you; of your last reply they heard only up to: "Once[^"]*"\) Please run the tests/ })).toBeVisible({ timeout: 30_000 });
       await expect(bar).toContainText('Listening', { timeout: 30_000 });
 
       // With the microphone off nothing is heard; the keyboard does it too.
@@ -383,7 +383,7 @@ test.describe('voice', () => {
       await page.evaluate(() => window.mic.say('cart'));
       await expect(bar).toContainText('Speaking', { timeout: 30_000 });
       await expect(bar).toContainText('Listening', { timeout: 30_000 });
-      const answers = page.locator('.msg-assistant').filter({ hasText: 'You said: [voice] Please run the tests' });
+      const answers = replies(page).filter({ hasText: 'You said: [voice] Please run the tests' });
       await expect(answers).toHaveCount(1);
       // The stream breaks; the conversation does not.
       await page.evaluate(() => window.breakVoiceStream());

@@ -4,7 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { expect, test } from '@playwright/test';
-import { api, chooseFolder, joinWorker, makeRepo, runWorker, startSession, stopWorkers, waitForState, workerDir } from '../support';
+import { api, chooseFolder, joinWorker, makeRepo, navigation, notice, runWorker, startSession, stopWorkers, waitForState, workerDir } from '../support';
 
 interface Project {
   id: string;
@@ -85,7 +85,7 @@ test.describe('workers', () => {
     // When it goes away the navigation says a worker is offline.
     worker.process.kill('SIGKILL');
     await expect(renamed).toContainText('last seen');
-    await expect(page.getByRole('complementary', { name: 'Navigation' }).getByTitle('1 offline')).toBeVisible();
+    await expect(navigation(page).getByTitle('1 offline')).toBeVisible();
     const back = runWorker(dir);
     await expect(renamed).toContainText('online');
 
@@ -99,7 +99,7 @@ test.describe('workers', () => {
     await expect(remove.getByText('joined with a join key')).toHaveCount(0);
     await remove.getByRole('button', { name: 'Uninstall' }).click();
     await expect(remove).toHaveCount(0);
-    await expect(page.getByRole('status').filter({ hasText: 'Build machine is uninstalling itself on' })).toBeVisible();
+    await expect(notice(page, 'Build machine is uninstalling itself on')).toBeVisible();
     await expect(renamed).toHaveCount(0);
     // On the machine: the worker stopped by itself and left nothing behind.
     await expect.poll(() => back.exitCode, { timeout: 20_000 }).toBe(0);
@@ -158,7 +158,7 @@ test.describe('workers', () => {
     await expect(remove.getByText('It is offline now. It is removed here at once, and uninstalls itself the next time it connects.')).toBeVisible();
     await expect(remove).toContainText('Here, the worker is removed;');
     await remove.getByRole('button', { name: 'Uninstall' }).click();
-    await expect(page.getByRole('status').filter({ hasText: 'old laptop is removed. It uninstalls itself when it next connects.' })).toBeVisible();
+    await expect(notice(page, 'old laptop is removed. It uninstalls itself when it next connects.')).toBeVisible();
     await expect(card).toHaveCount(0);
     expect(fs.existsSync(path.join(dir, 'config', 'identity.key'))).toBe(true);
 
@@ -256,7 +256,7 @@ test.describe('workers', () => {
     await expect(dialog.getByText('The page is at example.com.')).toBeVisible();
     // The worker reports back by itself once the sign-in is done.
     await expect(dialog.getByText('Test agent on laptop is signed in.')).toBeVisible();
-    await expect(page.getByRole('status').filter({ hasText: 'laptop: Signed in as mock-user.' })).toBeVisible();
+    await expect(notice(page, 'laptop: Signed in as mock-user.')).toBeVisible();
     await dialog.getByRole('button', { name: 'Done' }).click();
     await expect(agent.getByText('ready', { exact: true })).toBeVisible();
     await expect(agent.getByRole('button', { name: 'Sign in' })).toHaveCount(0);

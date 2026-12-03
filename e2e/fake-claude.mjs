@@ -13,6 +13,7 @@
 //   show instructions repeats the instructions it was given
 //   /context          a slash command with output and no model turn
 //   show version      says which version its process is
+//   (pictures)        a message that comes with pictures is answered with what they are
 //   list sessions     (Shepherd) calls the list_sessions tool of the host
 //   start: <task>     (Shepherd) starts a session with the scripted mock agent
 //
@@ -282,7 +283,15 @@ lines.on('line', (line) => {
     }
   }
   if (message.type === 'user') {
-    const text = typeof message.message.content === 'string' ? message.message.content : '';
+    // A message with pictures comes as blocks; what was shown is said in words.
+    const content = message.message.content;
+    const blocks = Array.isArray(content) ? content : [{ type: 'text', text: typeof content === 'string' ? content : '' }];
+    const images = blocks.filter((block) => block.type === 'image').map((block) => `${block.source?.media_type}, ${Buffer.from(block.source?.data ?? '', 'base64').length} bytes`);
+    const said = blocks
+      .filter((block) => block.type === 'text')
+      .map((block) => block.text)
+      .join('\n');
+    const text = images.length ? `${said} [with ${images.length} image${images.length === 1 ? '' : 's'}: ${images.join('; ')}]`.trim() : said;
     // A message during a turn is folded into it by the real CLI; here it waits.
     if (busy) queue.push(text);
     else void turn(text);

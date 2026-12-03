@@ -1,6 +1,14 @@
 // Settings: updates and what's new, appearance, typing, passkeys, the log.
 import { expect, test } from '@playwright/test';
-import { api, composer, makeRepo, openSession, startSession, waitForState } from '../support';
+import { api, composer, makeRepo, notice, openSession, replies, restoreSettings, sessionPanel, settingsNow, startSession, waitForState } from '../support';
+
+// These tests change the owner's settings. One that fails half way must not
+// leave them changed for every test that runs after it.
+let baseline: Record<string, unknown> = {};
+test.beforeAll(async ({ request }) => {
+  baseline = await settingsNow(request);
+});
+test.afterEach(({ request }) => restoreSettings(request, baseline));
 
 test('updates: the running version, what is available and what is new', async ({ page }) => {
   await page.goto('/#/settings');
@@ -50,7 +58,7 @@ test('Enter can be made to break the line instead of sending', async ({ page, re
   await composer(page).pressSequentially('two');
   await expect(composer(page)).toHaveValue('one\ntwo');
   await composer(page).press('Control+Enter');
-  await expect(page.locator('.msg-assistant')).toContainText('two');
+  await expect(replies(page)).toContainText('two');
   await waitForState(request, session.id, 'idle');
   await page.goto('/#/settings');
   await page.getByText('Enter sends the message').click();
@@ -90,7 +98,7 @@ test('GitHub Copilot and Claude Code are offered as the default agent', async ({
   await models.getByLabel('Coding sessions: agent').selectOption({ label: 'Claude Code' });
   await models.getByLabel('Shepherd: agent').selectOption({ label: 'GitHub Copilot' });
   await models.getByRole('button', { name: 'Save' }).click();
-  await expect(page.getByRole('status').filter({ hasText: 'Saved.' })).toBeVisible();
+  await expect(notice(page, 'Saved.')).toBeVisible();
   await page.reload();
   await expect(models.getByLabel('Coding sessions: agent')).toHaveValue('claude');
   await expect(models.getByLabel('Shepherd: agent')).toHaveValue('copilot');
@@ -112,7 +120,7 @@ test('default models are set once and shown when a session starts', async ({ pag
   await models.getByLabel('Coding sessions: reasoning').selectOption('high');
   await models.getByLabel('Shepherd: model').selectOption('mock-1');
   await models.getByRole('button', { name: 'Save' }).click();
-  await expect(page.getByRole('status').filter({ hasText: 'Saved.' })).toBeVisible();
+  await expect(notice(page, 'Saved.')).toBeVisible();
 
   // The new-session dialog starts from them, and says so.
   await page.keyboard.press('n');
@@ -125,7 +133,7 @@ test('default models are set once and shown when a session starts', async ({ pag
   expect((await (await request.get(`/api/sessions/${plain.id}/events?limit=1`)).json()).session.spec).toMatchObject({ model: 'mock-2', effort: 'high' });
   // A new Shepherd conversation uses its own default.
   await page.getByRole('button', { name: 'New Shepherd conversation' }).click();
-  await expect(page.getByRole('complementary', { name: 'Session' }).getByLabel('Model')).toHaveValue('mock-1');
+  await expect(sessionPanel(page).getByLabel('Model')).toHaveValue('mock-1');
 
   // They survive a reload, and can be taken back.
   await page.goto('/#/settings');
@@ -158,14 +166,14 @@ test('Shepherd is given standing instructions and a context limit', async ({ pag
 
   // Shepherd works under them from its next message, also in the conversation that was already open.
   await openSession(page, conversation.id);
-  await expect(page.locator('.msg-assistant')).toHaveCount(1);
-  await expect(page.locator('.msg-assistant').last()).toContainText('what and why, never how');
-  await expect(page.locator('.msg-assistant').last()).not.toContainText('Always answer in Dutch.');
+  await expect(replies(page)).toHaveCount(1);
+  await expect(replies(page).last()).toContainText('what and why, never how');
+  await expect(replies(page).last()).not.toContainText('Always answer in Dutch.');
   await composer(page).fill('show instructions');
   await composer(page).press('Enter');
-  await expect(page.locator('.msg-assistant')).toHaveCount(2);
-  await expect(page.locator('.msg-assistant').last()).toContainText('Always answer in Dutch.');
-  await expect(page.locator('.msg-assistant').last()).toContainText('what and why, never how');
+  await expect(replies(page)).toHaveCount(2);
+  await expect(replies(page).last()).toContainText('Always answer in Dutch.');
+  await expect(replies(page).last()).toContainText('what and why, never how');
 
   await page.goto('/#/settings');
   await shepherd.getByLabel('Standing instructions').fill('');
@@ -203,7 +211,7 @@ test('other browsers can be signed out', async ({ page }) => {
   await page.goto('/#/settings');
   const passkeys = page.getByRole('region', { name: 'Passkeys' });
   await passkeys.getByRole('button', { name: 'Sign out everywhere else' }).click();
-  await expect(page.getByRole('status').filter({ hasText: /No other browser was signed in|Signed out \d+ other browser/ })).toBeVisible();
+  await expect(notice(page, /No other browser was signed in|Signed out \d+ other browser/)).toBeVisible();
   // This browser stays signed in.
   await page.reload();
   await expect(page.getByRole('heading', { name: 'Settings' })).toBeVisible();

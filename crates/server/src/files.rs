@@ -34,7 +34,7 @@ fn session_and_path(req: &Request) -> Result<(String, String), ApiError> {
 
 /// Worker-side refusals are the caller's problem; an unreachable worker is
 /// a temporary condition.
-fn worker_error(message: String) -> ApiError {
+pub(crate) fn worker_error(message: String) -> ApiError {
     if message.contains("offline") || message.contains("did not answer") || message.contains("disconnected") {
         ApiError::unavailable(message)
     } else if message.contains("No such file") || message.contains("is not in the commit") {

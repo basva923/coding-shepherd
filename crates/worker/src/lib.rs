@@ -23,8 +23,11 @@ pub mod install;
 pub mod link;
 pub mod mock;
 pub mod net;
+pub mod pictures;
+pub mod proc;
 pub mod rpc;
 pub mod session;
+pub mod shell;
 pub mod tls;
 pub mod update;
 mod workspace;
@@ -38,7 +41,7 @@ use session::{Cmd, Meta};
 use shepherd_protocol::{BackendInfo, Folder, FoundConversation, LoginPrompt, ModelInfo, Request, SessionSpec, ToServer, ToWorker, WorkerInfo, kind};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot};
 
@@ -123,6 +126,13 @@ pub struct Shared {
     /// Agents whose CLI is being updated.
     updating: Mutex<HashSet<String>>,
     watching: AtomicBool,
+    /// Pictures that wait for the message they go with.
+    pub(crate) staged: Mutex<pictures::Staged>,
+    /// Commands of the user that are running, on the whole worker.
+    pub(crate) shells: AtomicUsize,
+    /// What a terminal on this machine has in its environment that this
+    /// process lacks, asked once (see [`cli::shell_env`]).
+    terminal_env: tokio::sync::OnceCell<Vec<(String, String)>>,
 }
 
 /// A conversation of an agent that a session of this worker continues.
@@ -147,6 +157,21 @@ impl Shared {
 
     pub(crate) fn forget(&self, session_id: &str) {
         self.sessions.lock().unwrap().remove(session_id);
+        self.staged.lock().unwrap().forget(session_id);
+    }
+
+    /// Tell whoever is watching a session about something that could not be
+    /// done for it. It is said in the moment and not kept in the trace.
+    pub(crate) fn report(&self, session_id: &str, message: impl Into<String>) {
+        self.send(ToServer::Live { session_id: session_id.to_owned(), kind: kind::ERROR.into(), data: json!({"message": message.into()}) });
+    }
+
+    /// The environment a command of the user's runs with, on top of this
+    /// process's own: what their terminal would give it.
+    pub(crate) async fn terminal_env(&self) -> Vec<(String, String)> {
+        // The tests run what they run with what they have.
+        let ask = async { if cfg!(test) { Vec::new() } else { cli::shell_env().await } };
+        self.terminal_env.get_or_init(|| ask).await.clone()
     }
 
     /// Whether sessions may run in `dir` (a resolved path).
@@ -341,6 +366,9 @@ impl Worker {
             updating: Mutex::new(HashSet::new()),
             watching: AtomicBool::new(false),
             look: Arc::default(),
+            staged: Mutex::default(),
+            shells: AtomicUsize::new(0),
+            terminal_env: tokio::sync::OnceCell::new(),
         });
         // Uploads that were cut off by a restart are of no use to anyone.
         let _ = std::fs::remove_dir_all(shared.staging_dir());
@@ -349,9 +377,9 @@ impl Worker {
     }
 
     /// True while restarting would interrupt something: a session in the
-    /// middle of a turn, or an agent being updated.
+    /// middle of a turn, a command of the user's, or an agent being updated.
     pub fn busy(&self) -> bool {
-        !self.shared.active.lock().unwrap().is_empty() || !self.shared.updating.lock().unwrap().is_empty()
+        !self.shared.active.lock().unwrap().is_empty() || !self.shared.updating.lock().unwrap().is_empty() || self.shared.shells.load(Ordering::SeqCst) > 0
     }
 
     /// The proxy settings changed (see `shepherd_protocol::proxy`): let the
@@ -488,7 +516,7 @@ impl Worker {
 
     /// Tell the server about a command that could not reach a session.
     fn report(&self, session_id: &str, message: impl Into<String>) {
-        self.shared.send(ToServer::Live { session_id: session_id.to_owned(), kind: kind::ERROR.into(), data: json!({"message": message.into()}) });
+        self.shared.report(session_id, message);
     }
 
     fn to_session(&self, session_id: &str, command: Cmd) {
@@ -508,13 +536,21 @@ impl Worker {
                 match self.create(&session_id, spec, prompt.is_some()) {
                     Ok(mailbox) => {
                         if let Some(text) = prompt {
-                            let _ = mailbox.send(Cmd::Send { text, mode: Default::default(), source, heard: None });
+                            let _ = mailbox.send(Cmd::Send { text, mode: Default::default(), source, heard: None, images: Vec::new() });
                         }
                     }
                     Err(message) => self.report(&session_id, message),
                 }
             }
-            ToWorker::Send { session_id, text, mode, source, heard } => self.to_session(&session_id, Cmd::Send { text, mode, source, heard }),
+            ToWorker::Send { session_id, text, mode, source, heard, images } => self.to_session(&session_id, Cmd::Send { text, mode, source, heard, images }),
+            ToWorker::Shell { session_id, id, command } => self.to_session(&session_id, Cmd::Shell { id, command }),
+            ToWorker::ShellStop { session_id, id } => {
+                // A command only runs in a session that is loaded.
+                let mailbox = self.shared.sessions.lock().unwrap().get(&session_id).cloned();
+                if let Some(mailbox) = mailbox {
+                    let _ = mailbox.send(Cmd::ShellStop { id });
+                }
+            }
             ToWorker::Command { session_id, name, input, source } => self.to_session(&session_id, Cmd::Command { name, input, source }),
             ToWorker::Aside { session_id, id, question } => self.to_session(&session_id, Cmd::Aside { id, question }),
             ToWorker::Refresh { session_id } => {
@@ -709,6 +745,13 @@ impl Worker {
                 let root = self.session_root(&session_id).await?;
                 value(root.write(&self.shared.staging_dir(), &path, &upload_id, offset, &data, done, expect_mtime).await?)
             }
+            Request::Picture { session_id, id, size, offset, data } => {
+                // Only for a session there is: nothing waits for one that is not.
+                self.mailbox(&session_id).ok_or("this session is not known on the worker")?;
+                let bytes = shepherd_protocol::enc::unb64(&data).ok_or("malformed picture data")?;
+                self.shared.staged.lock().unwrap().add(&session_id, &id, size, offset, &bytes)?;
+                Ok(Value::Null)
+            }
             Request::FsDelete { session_id, path } => {
                 self.session_root(&session_id).await?.delete(&path).await?;
                 Ok(Value::Null)
@@ -846,6 +889,11 @@ mod tests {
         SessionSpec { backend: "mock".into(), cwd: cwd.to_string_lossy().into_owned(), ..Default::default() }
     }
 
+    /// A message typed to a session.
+    fn say(session_id: &str, text: &str) -> ToWorker {
+        ToWorker::Send { session_id: session_id.into(), text: text.into(), mode: Delivery::Enqueue, source: "user".into(), heard: None, images: Vec::new() }
+    }
+
     /// Collect stored events until the session reaches `until`.
     async fn drain(rx: &mut mpsc::UnboundedReceiver<ToServer>, until: SessionState) -> Vec<Event> {
         let mut all = Vec::new();
@@ -974,7 +1022,7 @@ mod tests {
         // The server only stored the first three events, then the link dropped.
         worker.handle(ToWorker::Ack { session_id: "ses_a".into(), seq: 3 }).await;
         worker.disconnected();
-        worker.handle(ToWorker::Send { session_id: "ses_a".into(), text: "again".into(), mode: Delivery::Enqueue, source: "user".into(), heard: None }).await;
+        worker.handle(say("ses_a", "again")).await;
         tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
         assert!(rx.try_recv().is_err(), "nothing is sent while disconnected");
 
@@ -1030,12 +1078,142 @@ mod tests {
         assert_eq!(streamed, stored[1].data["text"].as_str().unwrap(), "the answer is streamed while it is written");
         // The agent is attached anew when its instructions change, and keeps working.
         worker.handle(ToWorker::Refresh { session_id: "ses_s".into() }).await;
-        worker
-            .handle(ToWorker::Send { session_id: "ses_s".into(), text: "and now?".into(), mode: Delivery::Enqueue, source: "user".into(), heard: None })
-            .await;
+        worker.handle(say("ses_s", "and now?")).await;
         let events = drain(&mut rx, SessionState::Idle).await;
         assert!(!events.iter().any(|e| e.kind == kind::ASIDE), "{events:?}");
         assert!(events.iter().any(|e| e.kind == kind::ASSISTANT && e.data["text"] == "Done. You said: and now?"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A session that is ready and has had no turn; the events so far are read.
+    async fn idle_session(worker: &Arc<Worker>, rx: &mut mpsc::UnboundedReceiver<ToServer>, id: &str, dir: &Path) {
+        worker.handle(ToWorker::Start { session_id: id.into(), spec: spec(dir), prompt: None, source: String::new() }).await;
+        drain(rx, SessionState::Idle).await;
+    }
+
+    #[tokio::test]
+    async fn a_command_of_the_user_is_a_step_of_the_trace_and_the_agent_hears_of_it() {
+        let dir = std::env::temp_dir().join(format!("shepherd-worker-test-{}", shepherd_protocol::enc::random_b32(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (worker, mut rx) = test_worker(&dir);
+        worker.connected(HashMap::new());
+        let project = dir.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("notes.txt"), "x").unwrap();
+        idle_session(&worker, &mut rx, "ses_sh", &project).await;
+
+        let command = "echo counted: $(ls | wc -l); exit 3";
+        worker.handle(ToWorker::Shell { session_id: "ses_sh".into(), id: "sh_1".into(), command: command.into() }).await;
+        let (mut stored, mut streamed) = (Vec::new(), String::new());
+        while !stored.iter().any(|e: &Event| e.kind == kind::TOOL_END) {
+            match tokio::time::timeout(std::time::Duration::from_secs(20), rx.recv()).await.expect("timed out").expect("closed") {
+                ToServer::Events { events, .. } => stored.extend(events),
+                ToServer::Live { kind: live, data, .. } if live == kind::TOOL_DELTA => streamed.push_str(data["text"].as_str().unwrap()),
+                _ => {}
+            }
+        }
+        let kinds: Vec<&str> = stored.iter().map(|e| e.kind.as_str()).collect();
+        assert_eq!(kinds, [kind::TOOL_START, kind::TOOL_END], "no message, no state change, no turn");
+        assert_eq!(stored[0].data, json!({"id": "sh_1", "name": "shell", "by": "user", "args": {"command": command}}));
+        assert_eq!(stored[1].data, json!({"id": "sh_1", "ok": false, "output": "counted: 1\n", "exit_code": 3}));
+        assert!(streamed.contains("counted: 1"), "{streamed}");
+        assert!(!worker.busy(), "a command that ended holds nothing up");
+
+        // The agent is told with the next message, once; the trace keeps what was typed.
+        worker.handle(say("ses_sh", "parrot this")).await;
+        let events = drain(&mut rx, SessionState::Idle).await;
+        let said = |events: &[Event], wanted: &str| events.iter().find(|e| e.kind == wanted).map(|e| e.data["text"].as_str().unwrap().to_owned()).unwrap();
+        assert_eq!(said(&events, kind::USER), "parrot this");
+        let heard = said(&events, kind::ASSISTANT);
+        assert!(heard.contains(&format!("$ {command}\ncounted: 1\n[exit code 3]")) && heard.ends_with("[The user's message:]\nparrot this"), "{heard}");
+        worker.handle(say("ses_sh", "parrot that")).await;
+        assert_eq!(said(&drain(&mut rx, SessionState::Idle).await, kind::ASSISTANT), "parrot that");
+
+        // What cannot be run is said to whoever is watching, and leaves no step.
+        worker.handle(ToWorker::Shell { session_id: "ses_sh".into(), id: "sh_2".into(), command: "  ".into() }).await;
+        assert!(
+            matches!(rx.recv().await, Some(ToServer::Live { kind, data, .. }) if kind == "error" && data["message"].as_str().unwrap().contains("no command"))
+        );
+
+        // A command that is stopped ends, with what it started; so does one whose session closes.
+        for (id, stop) in [
+            ("sh_3", ToWorker::ShellStop { session_id: "ses_sh".into(), id: "sh_3".into() }),
+            ("sh_4", ToWorker::Close { session_id: "ses_sh".into(), delete: false }),
+        ] {
+            worker.handle(ToWorker::Shell { session_id: "ses_sh".into(), id: id.into(), command: "echo started; sleep 60".into() }).await;
+            let mut ended = None;
+            while ended.is_none() {
+                match tokio::time::timeout(std::time::Duration::from_secs(20), rx.recv()).await.expect("timed out").expect("closed") {
+                    ToServer::Live { kind: live, data, .. } if live == kind::TOOL_DELTA && data["recap"].is_null() => {
+                        assert!(worker.busy(), "a worker does not restart under a running command");
+                        worker.handle(stop.clone()).await;
+                    }
+                    ToServer::Events { events, .. } => ended = events.into_iter().find(|e| e.kind == kind::TOOL_END),
+                    _ => {}
+                }
+            }
+            let ended = ended.unwrap().data;
+            assert_eq!((ended["id"].as_str(), ended["ok"].as_bool(), ended["exit_code"].is_null()), (Some(id), Some(false), true));
+            assert!(ended["output"].as_str().unwrap().starts_with("started\n[stopped"), "{ended}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn pictures_come_with_a_message() {
+        use shepherd_protocol::image;
+        let dir = std::env::temp_dir().join(format!("shepherd-worker-test-{}", shepherd_protocol::enc::random_b32(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (worker, mut rx) = test_worker(&dir);
+        worker.connected(HashMap::new());
+        idle_session(&worker, &mut rx, "ses_p", &dir).await;
+
+        let mut picture = b"\x89PNG\r\n\x1a\n".to_vec();
+        picture.extend((0..image::PART + 500).map(|n| (n % 251) as u8));
+        let id = image::id(&picture);
+        let stage = async |session: &str| {
+            for (n, part) in picture.chunks(image::PART).enumerate() {
+                let (offset, data) = ((n * image::PART) as u64, shepherd_protocol::enc::b64(part));
+                worker.request(Request::Picture { session_id: session.into(), id: id.clone(), size: picture.len() as u64, offset, data }).await?;
+            }
+            Ok::<(), String>(())
+        };
+        assert!(stage("ses_unknown").await.is_err());
+        stage("ses_p").await.unwrap();
+        let with = |text: &str| ToWorker::Send {
+            session_id: "ses_p".into(),
+            text: text.into(),
+            mode: Delivery::Enqueue,
+            source: "user".into(),
+            heard: None,
+            images: vec![id.clone()],
+        };
+        worker.handle(with("what is this")).await;
+        let events = drain(&mut rx, SessionState::Idle).await;
+        // The bytes go first, in parts; the message names the picture.
+        let kinds: Vec<&str> = events.iter().take(3).map(|e| e.kind.as_str()).collect();
+        assert_eq!(kinds, [kind::IMAGE, kind::IMAGE, kind::USER]);
+        let sent: Vec<u8> = events[..2].iter().flat_map(|e| shepherd_protocol::enc::unb64(e.data["data"].as_str().unwrap()).unwrap()).collect();
+        assert_eq!(sent, picture);
+        assert_eq!(
+            events[2].data,
+            json!({"text": "what is this", "source": "user", "mode": "enqueue", "images": [{"id": id, "mime": "image/png", "size": picture.len()}]})
+        );
+        // And the agent got it.
+        let reply = events.iter().find(|e| e.kind == kind::ASSISTANT).unwrap().data["text"].as_str().unwrap().to_owned();
+        assert_eq!(reply, format!("Done. You said: what is this [with 1 image: image/png, {} bytes]", picture.len()));
+
+        // A picture goes with one message. One that names a picture that is not there is not sent.
+        worker.handle(with("and again")).await;
+        assert!(
+            matches!(rx.recv().await, Some(ToServer::Live { kind, data, .. }) if kind == "error" && data["message"].as_str().unwrap().contains("was not sent"))
+        );
+        // The same picture sent again is named again, and its bytes are not sent twice.
+        stage("ses_p").await.unwrap();
+        worker.handle(with("")).await;
+        let events = drain(&mut rx, SessionState::Idle).await;
+        assert_eq!(events[0].kind, kind::USER, "{:?}", events[0]);
+        assert_eq!((events[0].data["text"].as_str(), events[0].data["images"][0]["id"].as_str()), (Some(""), Some(id.as_str())));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1048,9 +1226,7 @@ mod tests {
         worker.handle(ToWorker::Start { session_id: "ses_q".into(), spec: spec(&dir), prompt: Some("ask me a question".into()), source: "user".into() }).await;
         let events = drain(&mut rx, SessionState::Waiting).await;
         assert!(events.iter().any(|e| e.kind == kind::QUESTION));
-        worker
-            .handle(ToWorker::Send { session_id: "ses_q".into(), text: "Proper refactor".into(), mode: Delivery::Enqueue, source: "user".into(), heard: None })
-            .await;
+        worker.handle(say("ses_q", "Proper refactor")).await;
         let events = drain(&mut rx, SessionState::Idle).await;
         assert!(events.iter().any(|e| e.kind == kind::QUESTION_DONE && e.data["answer"] == "Proper refactor"));
         assert!(events.iter().any(|e| e.kind == kind::ASSISTANT && e.data["text"].as_str().unwrap().contains("Going with: Proper refactor")));

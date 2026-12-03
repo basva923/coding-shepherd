@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { expect, test } from '@playwright/test';
-import { api, makeRepo, openSession, startSession, waitForState } from '../support';
+import { api, makeRepo, openSession, replies, said, startSession, waitForState } from '../support';
 
 /** A repository whose `post-checkout` hook is `script`; `$0.go` is a file next to it. */
 function repoWithHook(name: string, script: string): { repo: string; go: () => void } {
@@ -30,7 +30,7 @@ test.describe('setting up a worktree', () => {
     // Printed before the page was opened, and what was asked is there too.
     await page.reload();
     await expect(step.locator('.tool-live')).toContainText('npm install: 12 packages');
-    await expect(page.locator('.bubble')).toContainText('hello there');
+    await expect(said(page)).toContainText('hello there');
     await expect(page.locator('.trace .working')).toContainText('Fetching');
     await expect(page.getByText('No messages yet')).toHaveCount(0);
 
@@ -39,7 +39,7 @@ test.describe('setting up a worktree', () => {
     expect(await files.text()).toContain('not ready');
 
     go();
-    await expect(page.locator('.msg-assistant')).toContainText('Done. You said: hello there');
+    await expect(replies(page)).toContainText('Done. You said: hello there');
     await expect(page.getByText(/Working in its own worktree on branch shepherd\//)).toBeVisible();
     await step.locator('.tool-head').click();
     const output = step.locator('.tool-output');
@@ -69,7 +69,7 @@ test.describe('setting up a worktree', () => {
     await expect(page.getByRole('alert').filter({ hasText: 'stopped while its worktree was being set up' })).toBeVisible();
     // One error, and what was asked is still there to copy.
     await expect(page.getByRole('alert')).toHaveCount(1);
-    await expect(page.locator('.bubble')).toContainText('hello');
+    await expect(said(page)).toContainText('hello');
     await waitForState(request, session.id, 'error');
     expect(worktrees(repo)).toBe(1);
     expect(branches(repo)).toBe('');

@@ -3,6 +3,7 @@
 //! to [`BackendSession`] and a module that turns its native stream into
 //! [`BackendEvent`]s — nothing else in the worker or the server changes.
 
+pub use crate::pictures::Picture;
 use serde_json::Value;
 use shepherd_protocol::{CommandInfo, Delivery, SessionKind, SessionState};
 use std::future::Future;
@@ -90,11 +91,12 @@ impl BackendSession {
         }
     }
 
-    pub async fn send(&self, text: &str, mode: Delivery) -> Result<(), String> {
+    /// Give the agent a message, with the pictures that came with it.
+    pub async fn send(&self, text: &str, mode: Delivery, pictures: Vec<Picture>) -> Result<(), String> {
         match self {
-            Self::Copilot(s) => s.send(text, mode).await,
-            Self::Claude(s) => s.send(text, mode).await,
-            Self::Mock(s) => s.send(text, mode).await,
+            Self::Copilot(s) => s.send(text, mode, pictures).await,
+            Self::Claude(s) => s.send(text, mode, pictures).await,
+            Self::Mock(s) => s.send(text, mode, pictures).await,
         }
     }
 

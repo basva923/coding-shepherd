@@ -1,15 +1,20 @@
 // Slash commands for the composer.
 //
-// Two sources share one menu:
+// Three sources share one menu:
 // - app commands, defined here, act on the app or the session through the
 //   same API the buttons use (`/model`, `/stop`, `/files`, …);
+// - routines, the prompts the owner keeps (`prompts.ts`), put their prompt
+//   in the box under their name as one word;
 // - agent commands come from the session's agent (`/compact`, `/review`, …)
 //   and are run by it on its worker.
-// An app command wins when both have the same name, because the app's
-// version also updates the UI's own state.
+// One name is one thing. An app command wins, because the app's version
+// also updates the UI's own state; the owner's own prompt comes before a
+// command of the agent, which they chose to name it after.
 
 import { api } from './api';
 import { navigate, sessionPath, type SessionView } from './lib';
+import { expandPrompt, kept, summary, takesInput, type KeptPrompt } from './prompts';
+import { parseShell, type MenuEntry } from './slash';
 import { archiveSessions, deleteSession, getState, notify, patchSession } from './store';
 import type { AgentCommand, Delivery, Session, Worker } from './types';
 
@@ -123,46 +128,53 @@ export const appCommands: AppCommand[] = [
   { name: 'projects', description: 'Open the projects', run: () => navigate('/projects') },
   { name: 'workers', description: 'Open the workers', run: () => navigate('/workers') },
   { name: 'skills', description: "Open Shepherd's skills", run: () => navigate('/skills') },
+  { name: 'routines', description: 'Open your routines: the prompts you keep', run: () => navigate('/routines') },
+  { name: 'spending', description: 'Show what was spent', run: () => navigate('/settings/spending') },
   { name: 'shortcuts', description: 'Show the keyboard shortcuts', run: (c) => c.showShortcuts() },
   { name: 'settings', description: 'Open the settings', run: () => navigate('/settings') },
 ];
 
-/** One line of the command menu. */
-export interface MenuEntry {
-  name: string;
-  description: string;
-  hint?: string;
-  source: 'app' | 'agent';
-  /** Usable while the agent is in the middle of a turn. */
-  whileBusy: boolean;
-}
+export { matching, parseCommand, parseShell, type MenuEntry } from './slash';
 
-/** The commands offered in a session, app commands first. */
-export function commandsFor(session: Session, agent: AgentCommand[]): MenuEntry[] {
-  const app = appCommands.filter((c) => !(c.codingOnly && session.kind !== 'coding'));
-  const taken = new Set(app.map((c) => c.name));
-  return [
-    ...app.map((c): MenuEntry => ({ name: c.name, description: c.description, hint: c.hint, source: 'app', whileBusy: true })),
-    ...agent.filter((c) => !taken.has(c.name)).map((c): MenuEntry => ({ name: c.name, description: c.description, hint: c.hint, source: 'agent', whileBusy: c.while_busy })),
-  ];
+/**
+ * Run a line in the session's folder when it is one for it (`!command`):
+ * such a line is the user's own command, not a message to the agent. True
+ * when the line was one, whether or not it could be run.
+ */
+export async function runShell(session: Session, text: string): Promise<boolean> {
+  const command = parseShell(text);
+  if (command === null) return false;
+  if (session.kind !== 'coding') notify('info', 'Commands run in the folder of a coding session; Shepherd has none.');
+  else await api.post(`/api/sessions/${session.id}/shell`, { command });
+  return true;
 }
 
 /**
- * Split `/name the rest` into its parts. Only text that starts with a slash
- * and a command-like word counts, so a path such as `/etc/hosts is wrong`
- * stays a message unless `etc` happens to be a command.
+ * What a line typed in a quick reply box is sent as: the text of a saved
+ * prompt when it is `/name` of one, itself otherwise; `null` when it was a
+ * command for the folder and nothing is left to send. (The message box of a
+ * conversation does the same and has the whole menu besides.)
  */
-export function parseCommand(text: string): { name: string; input: string } | null {
-  const found = /^\/([A-Za-z][\w-]*)(?:\s+([\s\S]*))?$/.exec(text.trim());
-  return found ? { name: found[1]!.toLowerCase(), input: found[2] ?? '' } : null;
+export async function quickLine(session: Session, text: string): Promise<string | null> {
+  if (await runShell(session, text)) return null;
+  return expandPrompt(text, kept(Object.values(getState().routines))) ?? text;
 }
 
-/** The entries matching what has been typed so far (`/mo` → model, …). */
-export function matching(entries: MenuEntry[], typed: string): MenuEntry[] {
-  const prefix = typed.slice(1).toLowerCase();
-  const starts = entries.filter((e) => e.name.startsWith(prefix));
-  const contains = entries.filter((e) => !e.name.startsWith(prefix) && e.name.includes(prefix));
-  return [...starts, ...contains];
+/** The names that are the app's own commands: a routine typed that way is not reached with a slash. */
+export const RESERVED_NAMES = appCommands.map((c) => c.name);
+
+/** The commands offered in a session: the app's, then the owner's prompts, then the agent's. */
+export function commandsFor(session: Session, agent: AgentCommand[], prompts: KeptPrompt[] = []): MenuEntry[] {
+  const app = appCommands.filter((c) => !(c.codingOnly && session.kind !== 'coding'));
+  // A name the app has is the app's everywhere, also where the command is not offered.
+  const taken = new Set(RESERVED_NAMES);
+  const own = prompts.filter((p) => !taken.has(p.name));
+  own.forEach((p) => taken.add(p.name));
+  return [
+    ...app.map((c): MenuEntry => ({ name: c.name, description: c.description, hint: c.hint, source: 'app', whileBusy: true })),
+    ...own.map((p): MenuEntry => ({ name: p.name, description: summary(p.text), hint: takesInput(p) ? 'what to fill in' : undefined, source: 'prompt', whileBusy: true })),
+    ...agent.filter((c) => !taken.has(c.name)).map((c): MenuEntry => ({ name: c.name, description: c.description, hint: c.hint, source: 'agent', whileBusy: c.while_busy })),
+  ];
 }
 
 // ---- the agent's commands, fetched once per session -----------------------------------

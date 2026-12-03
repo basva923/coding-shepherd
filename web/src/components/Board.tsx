@@ -4,6 +4,7 @@
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api';
+import { quickLine } from '../commands';
 import { costLabel, isActive, sessionPath, setPrefs, stateLabel, timeAgo, useNow, usePrefs } from '../lib';
 import { archiveSessions, attempt, useStore, watch } from '../store';
 import type { Session } from '../types';
@@ -30,7 +31,11 @@ function Tile({ session }: { session: Session }) {
     const message = text.trim();
     if (!message) return;
     setText('');
-    await attempt(() => api.post(`/api/sessions/${session.id}/messages`, { text: message, mode: busy && session.state_reason !== 'question' ? 'steer' : 'enqueue' }));
+    await attempt(async () => {
+      // `!command` runs in the session's folder and `/name` of a routine is its prompt, here as in the conversation.
+      const line = await quickLine(session, message);
+      if (line !== null) await api.post(`/api/sessions/${session.id}/messages`, { text: line, mode: busy && session.state_reason !== 'question' ? 'steer' : 'enqueue' });
+    });
   };
   const cost = costLabel(session);
   return (

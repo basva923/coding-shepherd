@@ -6,6 +6,50 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Spending.** A new tab of Settings shows what your sessions used and what
+  their agents say it cost: per project and in all, today, this week, the last
+  thirty days and ever, with a bar per day or per week. Split it by project
+  or by model, and switch between dollars (Claude Code), premium requests
+  and AI credits (GitHub Copilot) and tokens. Days are days in your time
+  zone. What was spent before this version is counted from the stored
+  conversations, and what a session cost stays when the session is deleted.
+- **Routines without a schedule: prompts you keep.** A routine no longer
+  needs a schedule, or a project. Keep what you say often as one, and type
+  `/` and its name in any message box — "Review PR" is `/review-pr` — to
+  have its prompt there, ready to send or to add to. Every routine is
+  offered that way, the scheduled ones too. Make one on the Routines page,
+  or from a message you sent ("Keep as a routine"). A prompt that says
+  `$ARGUMENTS` takes what you type after its name. A routine with a project
+  can also be run by hand, and its prompt starts a new session.
+- **Paste a screenshot.** Paste a picture into the message box — or drop
+  one on it, or use the picture button — and it goes with your message: the
+  agent sees it, and so does the conversation. Up to eight a message.
+  Pictures the agents do not take as they are (very large ones, other
+  formats) are converted by the browser.
+- **Run a command yourself with `!`.** A line that starts with `!` runs in
+  the session's folder, in your shell on that machine: `!npm test`,
+  `!git status`. It needs no turn of the agent, runs while the agent works,
+  shows what it prints as it prints it and can be stopped. The agent is
+  told what you ran and what it printed with your next message.
+- `/spending` and the keys `g $` lead to the spending tab, `/routines` to
+  the routines.
+
+### Changed
+
+- Removing a project no longer removes the routines of that project that
+  have no schedule: they are prompts, and stay without a project.
+
+### Fixed
+
+- **What a session cost no longer falls behind.** Claude Code counts cost
+  per process, and a process that was idle for a quarter of an hour is
+  started again and counts from zero: until it passed its earlier total,
+  the session's cost stood still. The total now goes on from where it was.
+- The mark that says whose command it is ("agent") in the `/` menu no
+  longer stretches over the line.
+
 ## [0.10.1] - 2026-12-02
 
 ### Fixed

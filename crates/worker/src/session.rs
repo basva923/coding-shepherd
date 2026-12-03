@@ -8,12 +8,12 @@
 //! restart) whatever is still in the spool is sent again — the server
 //! ignores duplicates by `(session, seq)`.
 
-use crate::backend::{BackendEvent, BackendSession};
-use crate::{Shared, external, git, worktree};
+use crate::backend::{BackendEvent, BackendSession, Picture};
+use crate::{Shared, external, git, proc, shell, worktree};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use shepherd_protocol::{CommandInfo, Delivery, DiffMode, DiffResult, Event, PermissionMode, SessionSpec, SessionState, ToServer, enc, image, kind, now_ms};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -109,6 +109,8 @@ pub enum Cmd {
         source: String,
         /// For a spoken message that cut the reply short: how far it was heard.
         heard: Option<String>,
+        /// The pictures that go with it, by id (see [`crate::pictures`]).
+        images: Vec<String>,
     },
     /// A message that is in the trace already, because it came while the
     /// worktree was made: only the agent still has to get it.
@@ -117,6 +119,15 @@ pub enum Cmd {
         mode: Delivery,
         source: String,
         heard: Option<String>,
+        pictures: Vec<Picture>,
+    },
+    /// Run a command of the user's in the session's folder (see [`shell`]).
+    Shell {
+        id: String,
+        command: String,
+    },
+    ShellStop {
+        id: String,
     },
     /// Run one of the agent's own slash commands.
     Command {
@@ -200,6 +211,62 @@ pub struct Meta {
     /// attached here (see `crate::external`).
     #[serde(default)]
     pub transcript_offset: u64,
+    /// Commands of the user that were started and have not ended yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shells: Vec<String>,
+    /// What the session cost, as the agent counted it (see [`Costs`]).
+    #[serde(default)]
+    pub costs: Costs,
+}
+
+/// A total an agent keeps of what a session cost. It counts per process:
+/// when the agent is started again for the conversation, it counts from
+/// zero again. So what it reports is carried on here, and the session's
+/// total only ever grows.
+#[derive(Serialize, Deserialize, Default, Clone, Copy, Debug, PartialEq)]
+pub struct Total {
+    /// What earlier processes of the agent came to.
+    before: f64,
+    /// What the agent reported last.
+    last: f64,
+}
+
+impl Total {
+    /// The session's total, now that the agent reports `reported`.
+    fn running(&mut self, reported: f64) -> f64 {
+        if reported < self.last {
+            self.before += self.last;
+        }
+        self.last = reported;
+        self.before + reported
+    }
+}
+
+/// The totals of a session, in the units agents count in.
+#[derive(Serialize, Deserialize, Default, Clone, Copy, Debug, PartialEq)]
+pub struct Costs {
+    #[serde(default)]
+    usd: Total,
+    #[serde(default)]
+    credits_nano: Total,
+    #[serde(default)]
+    premium_requests: Total,
+}
+
+impl Costs {
+    /// Make the totals of a `cost` event those of the session. What is not
+    /// a sane amount is left out of the event.
+    fn carry_on(&mut self, data: &mut Value) {
+        let Some(fields) = data.as_object_mut() else { return };
+        for (name, total, whole) in
+            [("usd", &mut self.usd, false), ("credits_nano", &mut self.credits_nano, true), ("premium_requests", &mut self.premium_requests, false)]
+        {
+            let Some(reported) = fields.remove(name) else { continue };
+            let Some(reported) = reported.as_f64().filter(|amount| amount.is_finite() && (0.0..1e15).contains(amount)) else { continue };
+            let running = total.running(reported);
+            fields.insert(name.into(), if whole { json!(running as u64) } else { json!(running) });
+        }
+    }
 }
 
 impl Meta {
@@ -302,11 +369,9 @@ struct Setup {
     /// No first message follows (see [`Cmd::Init`]).
     idle: bool,
     /// What was printed so far.
-    output: String,
+    output: proc::Printed,
     /// The line that rewrites itself.
     status: String,
-    /// When viewers are next told where it is.
-    recap: Instant,
 }
 
 impl Setup {
@@ -317,11 +382,21 @@ impl Setup {
     }
 }
 
+/// A command of the user's that is running (see [`shell`]).
+struct Running {
+    command: String,
+    /// Taken to stop it.
+    stop: Option<oneshot::Sender<()>>,
+    /// What it printed so far.
+    output: proc::Printed,
+}
+
 /// The id of the trace's step that makes the worktree: there is one.
 const WORKTREE_STEP: &str = "worktree";
 /// Streamed output is not stored: whoever opens the session while the
-/// worktree is made is told this often what was printed. (An install can
-/// print one line and then nothing for minutes.)
+/// worktree is made, or a command of the user's runs, is told this often
+/// what was printed. (An install can print one line and then nothing for
+/// minutes.)
 const RECAP_EVERY: Duration = Duration::from_secs(2);
 
 struct Delta {
@@ -363,6 +438,14 @@ pub struct Actor {
     /// The pictures of this session that were sent since the actor started:
     /// one that is shown again is only named again.
     pictures: HashSet<String>,
+    /// The commands of the user that are running, by the id of their step.
+    shells: HashMap<String, Running>,
+    /// Where they report to.
+    shell_steps: mpsc::Sender<(String, shell::Step)>,
+    /// What the user ran since the agent was last told.
+    told: shell::Told,
+    /// When viewers are next told what the running steps printed.
+    recap_at: Instant,
 }
 
 /// Start the actor for a session directory and return its mailbox.
@@ -370,6 +453,7 @@ pub struct Actor {
 pub fn spawn(shared: Arc<Shared>, id: String, dir: PathBuf, meta: Meta, known_seq: u64, fresh_process: bool) -> mpsc::UnboundedSender<Cmd> {
     let (tx, rx) = mpsc::unbounded_channel();
     let (sink, events) = mpsc::unbounded_channel();
+    let (shell_steps, shell_output) = mpsc::channel(256);
     let spool = Spool::open(&dir);
     let next_seq = meta.next_seq.max(known_seq + 1).max(spool.last_seq() + 1).max(1);
     let mut actor = Actor {
@@ -393,6 +477,10 @@ pub fn spawn(shared: Arc<Shared>, id: String, dir: PathBuf, meta: Meta, known_se
         setup: None,
         deferred: VecDeque::new(),
         pictures: HashSet::new(),
+        shells: HashMap::new(),
+        shell_steps,
+        told: shell::Told::default(),
+        recap_at: Instant::now() + RECAP_EVERY,
     };
     tokio::spawn(async move {
         // A turn cannot survive a worker restart: say so instead of leaving
@@ -404,15 +492,23 @@ pub fn spawn(shared: Arc<Shared>, id: String, dir: PathBuf, meta: Meta, known_se
             for id in std::mem::take(&mut actor.meta.asides) {
                 actor.persist(kind::ASIDE_DONE, json!({"id": id, "error": "the worker restarted before this was answered"}));
             }
+            for id in std::mem::take(&mut actor.meta.shells) {
+                actor.persist(kind::TOOL_END, json!({"id": id, "ok": false, "output": "[the worker restarted while this ran]"}));
+            }
             actor.save_meta();
         }
-        actor.run(rx, events).await;
+        actor.run(rx, events, shell_output).await;
     });
     tx
 }
 
 impl Actor {
-    async fn run(&mut self, mut commands: mpsc::UnboundedReceiver<Cmd>, mut events: mpsc::UnboundedReceiver<BackendEvent>) {
+    async fn run(
+        &mut self,
+        mut commands: mpsc::UnboundedReceiver<Cmd>,
+        mut events: mpsc::UnboundedReceiver<BackendEvent>,
+        mut shell_output: mpsc::Receiver<(String, shell::Step)>,
+    ) {
         'run: loop {
             // What waited for the worktree, in order.
             while self.setup.is_none()
@@ -424,7 +520,7 @@ impl Actor {
             }
             let deadline = self.delta.as_ref().map(|d| d.deadline);
             let settle = self.settle;
-            let recap = self.setup.as_ref().map(|setup| setup.recap);
+            let recap = (self.setup.is_some() || !self.shells.is_empty()).then_some(self.recap_at);
             tokio::select! {
                 command = commands.recv() => {
                     let Some(command) = command else { break };
@@ -433,6 +529,7 @@ impl Actor {
                     }
                 }
                 step = async { self.setup.as_mut().unwrap().steps.recv().await }, if self.setup.is_some() => self.on_setup(step).await,
+                Some((id, step)) = shell_output.recv() => self.on_shell(id, step),
                 _ = async { tokio::time::sleep_until(recap.unwrap()).await }, if recap.is_some() => self.recap(),
                 Some(event) = events.recv() => {
                     self.on_backend(event);
@@ -446,6 +543,7 @@ impl Actor {
             }
         }
         self.flush_delta();
+        self.end_shells("the session ended");
         self.detach().await;
         self.shared.mark_active(&self.id, false);
         self.shared.forget(&self.id);
@@ -484,6 +582,11 @@ impl Actor {
 
     /// Number an event and spool it.
     fn stored(&mut self, kind: &str, mut data: Value, ts: i64) -> Event {
+        // Whatever the agent, and whether it is followed live or read from
+        // its transcript, what it says a session cost passes here.
+        if kind == kind::COST {
+            self.meta.costs.carry_on(&mut data);
+        }
         if data.to_string().len() > MAX_EVENT {
             shrink(&mut data);
         }
@@ -683,9 +786,10 @@ impl Actor {
                     setup.stop();
                     return true;
                 }
-                Cmd::Send { text, mode, source, heard } => {
-                    self.record(&text, mode, &source, heard.is_some());
-                    self.deferred.push_back(Cmd::Deliver { text, mode, source, heard });
+                Cmd::Send { text, mode, source, heard, images } => {
+                    let Some(pictures) = self.pictures_of(&images) else { return true };
+                    self.record(&text, mode, &source, heard.is_some(), &pictures);
+                    self.deferred.push_back(Cmd::Deliver { text, mode, source, heard, pictures });
                     return true;
                 }
                 Cmd::Close { .. } => {
@@ -708,8 +812,14 @@ impl Actor {
                 }
             }
             Cmd::Sync => self.sync().await,
-            Cmd::Send { text, mode, source, heard } => self.send(text, mode, source, heard).await,
-            Cmd::Deliver { text, mode, source, heard } => self.deliver(text, mode, source, heard).await,
+            Cmd::Send { text, mode, source, heard, images } => self.send(text, mode, source, heard, images).await,
+            Cmd::Deliver { text, mode, source, heard, pictures } => self.deliver(text, mode, source, heard, pictures).await,
+            Cmd::Shell { id, command } => self.shell(id, command),
+            Cmd::ShellStop { id } => {
+                if let Some(stop) = self.shells.get_mut(&id).and_then(|running| running.stop.take()) {
+                    let _ = stop.send(());
+                }
+            }
             Cmd::Command { name, input, source } => self.command(name, input, source).await,
             Cmd::Aside { id, question } => self.aside(id, question).await,
             Cmd::Refresh => {
@@ -741,6 +851,7 @@ impl Actor {
             Cmd::Answer { request_id, answer } => self.answer(request_id, answer).await,
             Cmd::Close { delete } => {
                 self.flush_delta();
+                self.end_shells("the session was closed");
                 self.detach().await;
                 self.set_state(SessionState::Closed, None);
                 if delete {
@@ -820,8 +931,8 @@ impl Actor {
                 json!({"id": WORKTREE_STEP, "name": "worktree", "title": format!("Set up the worktree on branch {}", order.branch), "args": {"branch": order.branch}}),
             );
             let (steps, stop) = worktree::start(order.clone());
-            self.setup =
-                Some(Setup { steps, stop: Some(stop), order, cwd, idle, output: String::new(), status: String::new(), recap: Instant::now() + RECAP_EVERY });
+            self.setup = Some(Setup { steps, stop: Some(stop), order, cwd, idle, output: proc::Printed::new(worktree::MAX_OUTPUT), status: String::new() });
+            self.recap_at = Instant::now() + RECAP_EVERY;
             return Ok(());
         }
         self.ready(requested, idle).await;
@@ -833,7 +944,7 @@ impl Actor {
         let Some(setup) = self.setup.as_mut() else { return };
         let result = match step {
             Some(worktree::Step::Line(line)) => {
-                worktree::keep(&mut setup.output, &line);
+                setup.output.push(&line);
                 let over = !std::mem::take(&mut setup.status).is_empty();
                 self.live(kind::TOOL_DELTA, json!({"id": WORKTREE_STEP, "text": line}));
                 if over {
@@ -851,7 +962,7 @@ impl Actor {
         };
         let Some(setup) = self.setup.take() else { return };
         self.live(kind::INTENT, json!({"text": ""}));
-        self.persist(kind::TOOL_END, json!({"id": WORKTREE_STEP, "ok": result.is_ok(), "output": setup.output}));
+        self.persist(kind::TOOL_END, json!({"id": WORKTREE_STEP, "ok": result.is_ok(), "output": setup.output.into_text()}));
         match result {
             Ok(()) => {
                 let (path, branch) = (setup.order.target, setup.order.branch);
@@ -872,21 +983,105 @@ impl Actor {
         }
     }
 
-    /// Tell whoever started watching what was printed so far.
+    /// Tell whoever started watching what the running steps printed so far.
     fn recap(&mut self) {
-        let Some(setup) = self.setup.as_mut() else { return };
-        setup.recap = Instant::now() + RECAP_EVERY;
-        let (text, status) = (worktree::recent(&setup.output).to_owned(), setup.status.clone());
+        self.recap_at = Instant::now() + RECAP_EVERY;
+        let mut printed: Vec<(String, String)> = self.shells.iter().map(|(id, running)| (id.clone(), running.output.recent().to_owned())).collect();
+        let status = self.setup.as_ref().map(|setup| setup.status.clone()).unwrap_or_default();
+        printed.extend(self.setup.as_ref().map(|setup| (WORKTREE_STEP.to_owned(), setup.output.recent().to_owned())));
         self.flush_delta();
-        if !text.is_empty() {
+        for (id, text) in printed.into_iter().filter(|(_, text)| !text.is_empty()) {
             self.shared.send(ToServer::Live {
                 session_id: self.id.clone(),
                 kind: kind::TOOL_DELTA.into(),
-                data: json!({"id": WORKTREE_STEP, "text": text, "recap": true}),
+                data: json!({"id": id, "text": text, "recap": true}),
             });
         }
         if !status.is_empty() {
             self.live(kind::INTENT, json!({"text": status}));
+        }
+    }
+
+    // ---- commands of the user (see `crate::shell`) -------------------------------
+
+    /// Tell whoever is watching why something they asked for is not done.
+    fn refuse(&self, message: impl Into<String>) {
+        self.shared.report(&self.id, message);
+    }
+
+    /// Run a command of the user's in the session's folder. It is a step of
+    /// the trace like a tool call — it streams, is stored and is shown the
+    /// same way — that says it was the user's. No turn is involved: the
+    /// state of the session stays what it is.
+    fn shell(&mut self, id: String, command: String) {
+        let folder = if self.meta.spec.kind != shepherd_protocol::SessionKind::Coding {
+            Err("commands run in the folder of a coding session; this conversation has none".to_owned())
+        } else if !self.meta.initialized {
+            Err("the session's working directory is not ready".to_owned())
+        } else if self.shells.len() >= shell::MAX_RUNNING {
+            Err(format!("{} commands are still running here; wait for one to end, or stop one", shell::MAX_RUNNING))
+        } else if self.shells.contains_key(&id) || id.is_empty() || id.len() > 64 {
+            Err("that command was started already".to_owned())
+        } else {
+            shell::check(&command).and_then(|()| shell::folder(&self.meta.cwd))
+        };
+        let folder = match folder {
+            Ok(folder) => folder,
+            Err(message) => return self.refuse(message),
+        };
+        self.persist(kind::TOOL_START, json!({"id": id, "name": "shell", "by": "user", "args": {"command": command}}));
+        self.meta.shells.push(id.clone());
+        self.save_meta();
+        let (stop, stopped) = oneshot::channel();
+        let (shared, steps) = (self.shared.clone(), self.shell_steps.clone());
+        let (step, line) = (id.clone(), command.clone());
+        shared.shells.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        tokio::spawn(async move {
+            let env = shared.terminal_env().await;
+            shell::run(step, folder, line, env, steps, stopped).await;
+            shared.shells.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        if self.shells.is_empty() && self.setup.is_none() {
+            self.recap_at = Instant::now() + RECAP_EVERY;
+        }
+        self.shells.insert(id, Running { command, stop: Some(stop), output: proc::Printed::new(shell::MAX_OUTPUT) });
+    }
+
+    /// A command of the user's printed something, or ended.
+    fn on_shell(&mut self, id: String, step: shell::Step) {
+        match step {
+            shell::Step::Line(line) => {
+                // One that was ended with its session still reports for a moment.
+                let Some(running) = self.shells.get_mut(&id) else { return };
+                running.output.push(&line);
+                self.live(kind::TOOL_DELTA, json!({"id": id, "text": line}));
+            }
+            shell::Step::Done(ended) => {
+                let Some(mut running) = self.shells.remove(&id) else { return };
+                if let Some(note) = &ended.note {
+                    running.output.push(&format!("[{note}]\n"));
+                }
+                // The agent hears of it with the next message.
+                self.told.add(&running.command, &ended, &running.output);
+                self.shell_ended(&id, ended.ok, ended.exit_code, running.output.into_text());
+            }
+        }
+    }
+
+    fn shell_ended(&mut self, id: &str, ok: bool, exit_code: Option<i32>, output: String) {
+        self.meta.shells.retain(|open| open != id);
+        self.persist(kind::TOOL_END, json!({"id": id, "ok": ok, "output": output, "exit_code": exit_code}));
+        self.save_meta();
+    }
+
+    /// End the commands that still run: their session does.
+    fn end_shells(&mut self, why: &str) {
+        let running: Vec<(String, Running)> = self.shells.drain().collect();
+        for (id, mut running) in running {
+            // Dropping `stop` ends the command and what it started.
+            drop(running.stop.take());
+            running.output.push(&format!("[stopped: {why}]\n"));
+            self.shell_ended(&id, false, None, running.output.into_text());
         }
     }
 
@@ -1069,27 +1264,53 @@ impl Actor {
         }
     }
 
-    async fn send(&mut self, text: String, mode: Delivery, source: String, heard: Option<String>) {
+    /// The pictures a message names, which arrived before it. `None` when
+    /// one is missing: the message is not sent then, and its sender is told.
+    fn pictures_of(&mut self, images: &[String]) -> Option<Vec<Picture>> {
+        if images.is_empty() {
+            return Some(Vec::new());
+        }
+        match self.shared.staged.lock().unwrap().take(&self.id, images) {
+            Ok(pictures) => Some(pictures),
+            Err(message) => {
+                self.refuse(format!("the message was not sent: {message}"));
+                None
+            }
+        }
+    }
+
+    async fn send(&mut self, text: String, mode: Delivery, source: String, heard: Option<String>, images: Vec<String>) {
+        let Some(pictures) = self.pictures_of(&images) else { return };
         // A reply to a session that is waiting on a question answers it.
         if let Some(question) = self.questions.first().cloned() {
+            if !pictures.is_empty() {
+                self.persist(
+                    kind::INFO,
+                    json!({"sub": "pictures", "text": "An answer to a question is text: the pictures were left out. Send them with a message."}),
+                );
+            }
             self.answer(question, text).await;
             return;
         }
-        self.record(&text, mode, &source, heard.is_some());
-        self.deliver(text, mode, source, heard).await;
+        self.record(&text, mode, &source, heard.is_some(), &pictures);
+        self.deliver(text, mode, source, heard, pictures).await;
     }
 
-    /// Put what was said in the trace.
-    fn record(&mut self, text: &str, mode: Delivery, source: &str, interrupted: bool) {
+    /// Put what was said in the trace, with the pictures that came along:
+    /// they leave the event there as any picture does (see [`take_pictures`]).
+    fn record(&mut self, text: &str, mode: Delivery, source: &str, interrupted: bool, pictures: &[Picture]) {
         let mut said = json!({"text": text, "source": source, "mode": mode});
         if interrupted {
             said["interrupted"] = json!(true);
+        }
+        if !pictures.is_empty() {
+            said["images"] = pictures.iter().map(|picture| json!({"mime": picture.mime, "data": picture.base64()})).collect();
         }
         self.persist(kind::USER, said);
     }
 
     /// Give it to the agent.
-    async fn deliver(&mut self, text: String, mode: Delivery, source: String, heard: Option<String>) {
+    async fn deliver(&mut self, text: String, mode: Delivery, source: String, heard: Option<String>, pictures: Vec<Picture>) {
         if let Err(message) = self.attach().await {
             self.fail(message);
             return;
@@ -1097,12 +1318,13 @@ impl Actor {
         if !self.state.is_some_and(SessionState::is_active) {
             self.set_state(SessionState::Running, None);
         }
-        // The trace keeps what was said; the agent is also told it was spoken,
-        // so it can answer in a way that works when read aloud — and how
-        // much of its last reply was heard, when this cut it short.
-        let wire_text = shepherd_protocol::voice::wire_text(&text, &source, heard.as_deref());
+        // The trace keeps what was said. The agent is also told what the
+        // user ran themselves since its last turn; that a message was
+        // spoken, so it can answer in a way that works when read aloud; and
+        // how much of its last reply was heard, when this cut it short.
+        let wire_text = shepherd_protocol::voice::wire_text(&self.told.before(&text), &source, heard.as_deref());
         let result = match &self.backend {
-            Some(backend) => backend.send(&wire_text, mode).await,
+            Some(backend) => backend.send(&wire_text, mode, pictures).await,
             None => Err("no agent attached".into()),
         };
         if let Err(message) = result {
@@ -1275,6 +1497,35 @@ mod tests {
         meta.save(&dir);
         assert_eq!(Meta::load(&dir).unwrap().transcript_offset, 18);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn what_a_session_cost_goes_on_when_its_agent_counts_from_zero_again() {
+        let carried = |costs: &mut Costs, mut event: Value| {
+            costs.carry_on(&mut event);
+            event
+        };
+        let mut costs = Costs::default();
+        assert_eq!(carried(&mut costs, json!({"usd": 0.25})), json!({"usd": 0.25}));
+        assert_eq!(carried(&mut costs, json!({"usd": 0.5})), json!({"usd": 0.5}));
+        // The agent was started again for the conversation: its total starts over.
+        assert_eq!(carried(&mut costs, json!({"usd": 0.125})), json!({"usd": 0.625}));
+        assert_eq!(carried(&mut costs, json!({"usd": 0.25})), json!({"usd": 0.75}));
+        // Each unit on its own; one that is not reported stays where it is.
+        assert_eq!(carried(&mut costs, json!({"credits_nano": 500, "premium_requests": 2})), json!({"credits_nano": 500, "premium_requests": 2.0}));
+        assert_eq!(carried(&mut costs, json!({"credits_nano": 200, "premium_requests": null})), json!({"credits_nano": 700}));
+        assert_eq!(carried(&mut costs, json!({"premium_requests": 1})), json!({"premium_requests": 3.0}));
+        // What is not an amount is not passed on, and changes nothing.
+        for nonsense in [json!("a lot"), json!(-1), json!(f64::MAX), json!([1])] {
+            assert_eq!(carried(&mut costs, json!({"usd": nonsense, "other": 1})), json!({"other": 1}));
+        }
+        assert_eq!(carried(&mut costs, json!({"usd": 0.5})), json!({"usd": 1.0}));
+        // It survives a restart of the worker, and a session from before has none.
+        let meta = Meta { costs, ..Default::default() };
+        let stored: Meta = serde_json::from_slice(&serde_json::to_vec(&meta).unwrap()).unwrap();
+        assert_eq!(stored.costs, costs);
+        let old: Meta = serde_json::from_str(r#"{"spec":{"backend":"claude","cwd":"/w"}}"#).unwrap();
+        assert_eq!(old.costs, Costs::default());
     }
 
     #[test]

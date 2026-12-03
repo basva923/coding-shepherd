@@ -67,6 +67,17 @@
   --diff-add-text: #93d5a4;
   --diff-del-text: #ffb4ab;
 
+  /* Series of a chart, in the fixed order that keeps neighbours apart for
+     every kind of colour vision (checked against this surface). */
+  --series-1: #338ced;
+  --series-2: #e76624;
+  --series-3: #00a888;
+  --series-4: #d28e05;
+  --series-5: #e24d8b;
+  --series-6: #0aac23;
+  --series-7: #9887ef;
+  --series-other: #6f7480;
+
   --radius-xs: 4px;
   --radius-sm: 8px;
   --radius-md: 12px;
@@ -130,6 +141,14 @@
     --diff-del: rgb(210 60 50 / 0.13);
     --diff-add-text: #1c6b34;
     --diff-del-text: #a3261c;
+    --series-1: #257de0;
+    --series-2: #f47230;
+    --series-3: #00b894;
+    --series-4: #f2a600;
+    --series-5: #ee7fac;
+    --series-6: #008a17;
+    --series-7: #6a4ce2;
+    --series-other: #9a9da6;
   }
 }
 
@@ -183,6 +202,14 @@
   --diff-del: rgb(210 60 50 / 0.13);
   --diff-add-text: #1c6b34;
   --diff-del-text: #a3261c;
+  --series-1: #257de0;
+  --series-2: #f47230;
+  --series-3: #00b894;
+  --series-4: #f2a600;
+  --series-5: #ee7fac;
+  --series-6: #008a17;
+  --series-7: #6a4ce2;
+  --series-other: #9a9da6;
 }
 
 /* ---- base ------------------------------------------------------------------ */
@@ -1003,6 +1030,10 @@ body:has(.composer-wrap) .snackbars {
   color: var(--on-surface-variant);
   font-size: 13px;
 }
+/* Whose command it is, at the end of its line and no wider than the word. */
+.menu-item .chip {
+  flex: none;
+}
 .menu-label {
   padding: 6px 14px 2px;
   font-size: 11px;
@@ -1687,6 +1718,72 @@ a.nav-item:hover {
   animation: pulse 1s steps(2) infinite;
 }
 
+/* What a message can be saved as: shown when the message is pointed at. */
+.msg-user .msg-actions .icon-btn {
+  color: inherit;
+}
+.msg-user:hover .msg-actions .icon-btn {
+  opacity: 1;
+}
+
+/* A command the user ran in the session's folder (`!command`). */
+.shell {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--outline-variant);
+  border-left: 3px solid var(--tertiary);
+  background: var(--surface-container-low);
+}
+.shell-failed {
+  border-left-color: var(--error);
+}
+.shell-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-height: 24px;
+}
+.shell-prompt {
+  font: 500 13px/24px var(--mono);
+  color: var(--tertiary);
+  user-select: none;
+}
+.shell-command {
+  flex: 1;
+  min-width: 0;
+  font: 13px/24px var(--mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: none;
+  padding: 0;
+}
+.shell .tool-status {
+  flex: none;
+  min-height: 24px;
+}
+.shell .tool-status .btn {
+  height: 24px;
+  padding: 0 8px;
+}
+.shell-output {
+  max-height: 420px;
+  overflow: auto;
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-container);
+  font: 12px/18px var(--mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.shell .msg-meta {
+  margin-top: 0;
+  color: var(--on-surface-variant);
+}
+
 .command-output {
   border-left: 3px solid var(--outline-variant);
   padding: 4px 12px;
@@ -2150,6 +2247,46 @@ a.nav-item:hover {
 }
 .composer-bar .btn {
   height: 34px;
+}
+/* A line for the session's folder reads as one. */
+.composer-shell textarea {
+  font-family: var(--mono);
+  font-size: 14px;
+}
+.composer-shell:focus-within {
+  border-color: var(--tertiary);
+}
+/* Pictures that go with the message, above its text. */
+.composer-pictures {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0;
+  padding: 12px 16px 0;
+  list-style: none;
+}
+.composer-pictures li {
+  position: relative;
+  height: 64px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-container-highest);
+}
+.composer-pictures img {
+  display: block;
+  height: 64px;
+  min-width: 40px;
+  max-width: 160px;
+  object-fit: cover;
+  border-radius: var(--radius-sm);
+}
+.composer-pictures .icon-btn {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  width: 20px;
+  height: 20px;
+  background: var(--inverse-surface);
+  color: var(--inverse-on-surface);
 }
 .slash-menu {
   position: absolute;
@@ -3231,6 +3368,18 @@ button.live-orb {
   min-width: 0;
   overflow-wrap: anywhere;
 }
+/* What to type in a message box to get a routine's prompt. */
+.routine-slash {
+  font: 500 12px/20px var(--mono);
+  padding: 0 6px;
+  border-radius: var(--radius-xs);
+  background: var(--surface-container-highest);
+  color: var(--primary);
+}
+.routine-slash-shadowed {
+  color: var(--on-surface-variant);
+  text-decoration: line-through;
+}
 .routine-prompt {
   font-size: 13px;
   color: var(--on-surface-variant);
@@ -3983,4 +4132,264 @@ button.live-orb {
     animation-duration: 0.01ms !important;
     transition-duration: 0.01ms !important;
   }
+}
+
+/* ---- spending ----------------------------------------------------------------------------- */
+
+.spend-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+.spend-head h2 {
+  font-size: 18px;
+  line-height: 28px;
+  font-weight: 500;
+}
+.spend-body {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  transition: opacity 0.2s;
+}
+/* While the numbers are asked for again, the ones there stay where they are. */
+.spend-stale {
+  opacity: 0.72;
+}
+.tiles {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 12px;
+  margin: 0;
+}
+.tile-stat {
+  padding: 12px 16px;
+  border-radius: var(--radius-md);
+  background: var(--surface-container-low);
+  border: 1px solid var(--outline-variant);
+}
+.tile-stat dt {
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--on-surface-variant);
+}
+.tile-stat dd {
+  margin: 2px 0 0;
+  font-size: 24px;
+  line-height: 32px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.spend-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin-bottom: 12px;
+}
+
+/* Bars over time. The plot is a row of slots; a bar is a thin stack in the
+   middle of its slot, its segments set apart by the surface showing through. */
+.chart {
+  --plot: 200px;
+  position: relative;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  grid-template-rows: var(--plot) auto;
+  column-gap: 8px;
+  padding-top: 8px;
+}
+.chart-axis {
+  position: relative;
+  min-width: 44px;
+  height: var(--plot);
+}
+.chart-axis span {
+  position: absolute;
+  right: 0;
+  transform: translateY(50%);
+  font-size: 11px;
+  line-height: 14px;
+  color: var(--on-surface-variant);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.chart-plot {
+  position: relative;
+  display: flex;
+  height: var(--plot);
+  border-bottom: 1px solid var(--outline);
+}
+.chart-grid {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 0;
+  border-top: 1px solid var(--outline-variant);
+  opacity: 0.6;
+  pointer-events: none;
+}
+.chart-slot {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: default;
+}
+.chart-slot.active,
+.chart-slot:focus-visible {
+  background: color-mix(in srgb, var(--on-surface) 7%, transparent);
+  outline: none;
+}
+.chart-bar {
+  /* Placed, not laid out: a button does not pass its height on to what is in it. */
+  position: absolute;
+  bottom: 0;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  flex-direction: column-reverse;
+  gap: 2px;
+  width: min(24px, 70%);
+}
+.chart-bar > span {
+  min-height: 1px;
+  flex-basis: 0;
+}
+/* The end that carries the value is rounded; the foot stands on the baseline. */
+.chart-bar > span:last-child {
+  border-radius: 4px 4px 0 0;
+}
+.chart-days {
+  grid-column: 2;
+  display: flex;
+  padding-top: 4px;
+  min-height: 18px;
+}
+.chart-days span {
+  flex: 1;
+  min-width: 0;
+  font-size: 11px;
+  line-height: 14px;
+  color: var(--on-surface-variant);
+  white-space: nowrap;
+  /* A label is wider than its slot: it starts under its bar and runs on. */
+  overflow: visible;
+}
+.chart-tip {
+  position: absolute;
+  z-index: 5;
+  bottom: calc(100% - 28px);
+  transform: translateX(-50%);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 140px;
+  max-width: 280px;
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-container-highest);
+  box-shadow: var(--shadow-2);
+  font-size: 12px;
+  line-height: 18px;
+  pointer-events: none;
+}
+.chart-tip-start {
+  transform: translateX(-12px);
+}
+.chart-tip-end {
+  transform: translateX(calc(-100% + 12px));
+}
+.chart-tip-when {
+  color: var(--on-surface-variant);
+}
+.chart-tip strong {
+  font-size: 15px;
+  line-height: 20px;
+}
+.chart-tip-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--on-surface-variant);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.chart-tip-row i {
+  flex: none;
+  width: 10px;
+  height: 3px;
+  border-radius: 2px;
+}
+.chart-tip-row b {
+  color: var(--on-surface);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+.chart-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  margin: 8px 0 0;
+  padding: 0 0 0 52px;
+  list-style: none;
+  font-size: 12px;
+  color: var(--on-surface-variant);
+}
+.chart-legend li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.chart-legend i,
+.spend-key {
+  flex: none;
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+}
+.spend-key {
+  margin-right: 8px;
+}
+.table-scroll {
+  overflow-x: auto;
+}
+.spend-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+.spend-table th,
+.spend-table td {
+  padding: 6px 10px;
+  text-align: left;
+  white-space: nowrap;
+  border-bottom: 1px solid var(--outline-variant);
+}
+.spend-table thead th {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--on-surface-variant);
+}
+.spend-table tbody th {
+  font-weight: 400;
+}
+.spend-table .num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.spend-table tfoot th,
+.spend-table tfoot td {
+  font-weight: 500;
+  border-bottom: 0;
+}
+.spend-table tbody tr:last-child th,
+.spend-table tbody tr:last-child td {
+  border-bottom-color: var(--outline);
 }

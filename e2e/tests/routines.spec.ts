@@ -6,7 +6,7 @@
 import fs from 'node:fs';
 import { expect, test } from '@playwright/test';
 import { BASE_URL } from '../playwright.config';
-import { api, makeRepo, waitForState } from '../support';
+import { api, makeRepo, replies, sessionPanel, waitForState } from '../support';
 
 interface Routine {
   id: string;
@@ -36,19 +36,19 @@ test.describe('routines', () => {
   test.afterAll(async ({ request }) => {
     const { settings } = await api(request, 'get', '/api/settings');
     await request.put('/api/settings', { headers: { origin: BASE_URL }, data: { ...settings, timezone: '' } });
-    for (const routine of await routines(request)) await api(request, 'delete', `/api/routines/${routine.id}`);
+    // Its own: other tests keep routines of theirs.
+    for (const routine of await routines(request)) if (routine.project_id === project) await api(request, 'delete', `/api/routines/${routine.id}`);
   });
 
   test('a routine is made from a prompt, a project and a schedule', async ({ page, request }) => {
     await page.goto('/#/routines');
     await expect(page.getByRole('heading', { name: 'Routines', exact: true })).toBeVisible();
-    await expect(page.getByText('No routines yet')).toBeVisible();
     // Schedules are in the owner's time zone: this browser's, until another is chosen.
     if (zones) await expect(page.locator('.page-inner > p.muted')).toContainText('Times are in Europe/Brussels');
 
     await page.getByRole('button', { name: 'New routine' }).click();
     const dialog = page.getByRole('dialog', { name: 'New routine' });
-    await dialog.getByLabel('What should the agent do each time?').fill('tidy the changelog');
+    await dialog.getByLabel('What should the agent do?').fill('tidy the changelog');
     await dialog.getByLabel('Project', { exact: true }).selectOption({ label: 'Chores' });
     const schedule = dialog.getByRole('textbox', { name: 'Schedule' });
     const runs = dialog.getByRole('status', { name: 'When it runs' });
@@ -94,8 +94,8 @@ test.describe('routines', () => {
     // The prompt is its first message, and says where it came from.
     await expect(page.locator('.msg-user').first()).toContainText('tidy the changelog');
     await expect(page.locator('.msg-user').first()).toContainText('from a routine');
-    await expect(page.locator('.msg-assistant')).toContainText('Done. You said: tidy the changelog');
-    const panel = page.getByRole('complementary', { name: 'Session' });
+    await expect(replies(page)).toContainText('Done. You said: tidy the changelog');
+    const panel = sessionPanel(page);
     await expect(panel.getByRole('heading', { level: 1 })).toHaveText('Tidy');
     await expect(panel.locator('dl.props')).toContainText('RoutineTidy');
     await expect(panel.locator('dl.props')).toContainText('worktree');
@@ -122,7 +122,7 @@ test.describe('routines', () => {
     await card.getByRole('button', { name: 'Change this routine' }).click();
     const dialog = page.getByRole('dialog', { name: 'Change the routine' });
     await expect(dialog.getByRole('textbox', { name: 'Schedule' })).toHaveValue('0 9 * * 1-5');
-    await dialog.getByLabel('What should the agent do each time?').fill('tidy the changelog and the readme');
+    await dialog.getByLabel('What should the agent do?').fill('tidy the changelog and the readme');
     await dialog.getByRole('button', { name: 'Mondays at 9:00' }).click();
     await dialog.getByRole('button', { name: 'Save' }).click();
     await expect(dialog).toHaveCount(0);
@@ -139,10 +139,9 @@ test.describe('routines', () => {
     page.once('dialog', (confirm) => confirm.accept());
     await card.getByRole('button', { name: 'Remove this routine' }).click();
     await expect(card).toHaveCount(0);
-    await expect(page.getByText('No routines yet')).toBeVisible();
     // The session it started is still there; it only no longer names a routine that exists.
     await page.goto(`/#/s/${run}`);
-    await expect(page.getByRole('complementary', { name: 'Session' }).locator('dl.props')).toContainText('Routineremoved');
+    await expect(sessionPanel(page).locator('dl.props')).toContainText('Routineremoved');
     await api(request, 'delete', `/api/sessions/${run}`);
   });
 

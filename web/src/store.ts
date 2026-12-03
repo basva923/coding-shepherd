@@ -56,7 +56,7 @@ export interface State {
   workers: Record<string, Worker>;
   projects: Record<string, Project>;
   routines: Record<string, Routine>;
-  /** The time zone the schedules of routines are in. */
+  /** The owner's time zone: the one schedules are in, and days of spending. */
   timezone: string;
   sessions: Record<string, Session>;
   traces: Record<string, Trace>;

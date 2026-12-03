@@ -103,7 +103,9 @@ pub mod kind {
     pub const ASSISTANT: &str = "assistant";
     /// `{id, text}` a complete reasoning block.
     pub const REASONING: &str = "reasoning";
-    /// `{id, name, title?, intent?, args}`
+    /// `{id, name, title?, intent?, args, by?: "user"}`. `by: "user"`: not the
+    /// agent's doing but the user's, who ran a command in the session's
+    /// folder themselves (see [`super::ToWorker::Shell`]).
     pub const TOOL_START: &str = "tool_start";
     /// `{id, ok, output, error?, exit_code?, images?: [{id, mime, size}]}`.
     /// `images`: the pictures the result held (see [`super::image`]).
@@ -118,7 +120,9 @@ pub mod kind {
     pub const QUESTION_DONE: &str = "question_done";
     /// `{model, input, output, cache_read, cache_write, reasoning, cost?, duration_ms?}` one model call.
     pub const USAGE: &str = "usage";
-    /// `{credits_nano?, premium_requests?}` running session totals reported by the backend.
+    /// `{credits_nano?, premium_requests?, usd?}` running totals of the
+    /// session. An agent's own total starts over when its process does; the
+    /// worker carries it on, so these only ever grow.
     pub const COST: &str = "cost";
     /// `{state, reason?}` see [`super::SessionState`].
     pub const STATE: &str = "state";
@@ -493,6 +497,10 @@ pub enum ToWorker {
         /// words of that reply the person heard (see [`voice::wire_text`]).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         heard: Option<String>,
+        /// Pictures that go with the message, by id: sent to the worker
+        /// before it, with [`Request::Picture`].
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<String>,
     },
     /// Run one of the agent's own slash commands (see [`Request::Commands`]).
     Command {
@@ -503,6 +511,20 @@ pub enum ToWorker {
         input: String,
         #[serde(default)]
         source: String,
+    },
+    /// Run a command of the user's in the session's folder, in their shell:
+    /// what a line starting with `!` does. It is not a turn and not the
+    /// agent's: the trace shows it as a step `by: "user"` under `id`, and the
+    /// agent is told what it printed with the next message.
+    Shell {
+        session_id: String,
+        id: String,
+        command: String,
+    },
+    /// Stop a command started with [`ToWorker::Shell`], and what it started.
+    ShellStop {
+        session_id: String,
+        id: String,
     },
     /// Ask a side question (see [`kind::ASIDE`]). `id` names it in the trace.
     Aside {
@@ -652,6 +674,17 @@ pub enum Request {
     FsDelete {
         session_id: String,
         path: String,
+    },
+    /// Part of a picture that goes with the next message to a session (see
+    /// [`ToWorker::Send`]): `size` bytes in all, these (base64url) from
+    /// `offset` on, in order. `id` is [`image::id`] of the whole, which the
+    /// worker checks once it has all of it. Held in memory, briefly.
+    Picture {
+        session_id: String,
+        id: String,
+        size: u64,
+        offset: u64,
+        data: String,
     },
     /// Part of a file as it is on one side of a diff, for showing a picture
     /// that changed: in the commit compared with ([`DiffResult::base_id`]),

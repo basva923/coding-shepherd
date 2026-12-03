@@ -1,7 +1,7 @@
 // Shepherd, the orchestrator: one conversation that starts, follows and
 // reports on coding sessions.
 import { expect, test } from '@playwright/test';
-import { api, makeRepo, projectFor, send, startSession } from '../support';
+import { api, makeRepo, navigation, projectFor, replies, said, send, sessionPanel, startSession } from '../support';
 
 test.describe('Shepherd', () => {
   test.describe.configure({ mode: 'serial' });
@@ -13,10 +13,10 @@ test.describe('Shepherd', () => {
 
   test('the navigation opens the Shepherd conversation, creating it once', async ({ page, request }) => {
     await page.goto('/');
-    const nav = page.getByRole('complementary', { name: 'Navigation' });
+    const nav = navigation(page);
     await nav.getByRole('button', { name: /^Shepherd/ }).click();
     await expect(page).toHaveURL(/#\/s\/ses_/);
-    const panel = page.getByRole('complementary', { name: 'Session' });
+    const panel = sessionPanel(page);
     await expect(panel.getByRole('heading', { name: 'Shepherd' })).toBeVisible();
     await expect(page.getByText('Talk to Shepherd')).toBeVisible();
     await expect(page.getByPlaceholder('Tell Shepherd what you want done…')).toBeVisible();
@@ -41,30 +41,30 @@ test.describe('Shepherd', () => {
     await page.goto('/');
     await send(page, 'list workers');
     await expect(page.locator('.tool-label').filter({ hasText: 'Checked the workers' })).toBeVisible();
-    await expect(page.locator('.msg-assistant').filter({ hasText: 'This server' })).toBeVisible();
+    await expect(replies(page).filter({ hasText: 'This server' })).toBeVisible();
   });
 
   test('it starts a session, shows it in its flock and reports when it is done', async ({ page }) => {
     await page.goto('/');
     await send(page, `in ${project} start: write a file for the flock`);
     await expect(page.locator('.tool-label').filter({ hasText: 'Started a session' })).toBeVisible();
-    const panel = page.getByRole('complementary', { name: 'Session' });
+    const panel = sessionPanel(page);
     const child = panel.locator('.flock').getByRole('link', { name: /write a file for the flock/ });
     await expect(child).toBeVisible();
     await expect(panel.getByRole('heading', { name: /Flock · 1/ })).toBeVisible();
 
     // The automatic update arrives when the session settles, and Shepherd reports it.
     await expect(page.locator('.note').filter({ hasText: 'Session update' })).toBeVisible({ timeout: 20_000 });
-    await expect(page.locator('.msg-assistant').filter({ hasText: /^Update:.*write a file for the flock/ })).toBeVisible();
+    await expect(replies(page).filter({ hasText: /^Update:.*write a file for the flock/ })).toBeVisible();
     await page.locator('.note').filter({ hasText: 'Session update' }).getByRole('button').click();
     // The update says how the session ended, so Shepherd need not go and read it.
     await expect(page.locator('.note pre')).toContainText('finished. It said: "Done. You said: write a file for the flock"');
 
     // The tool call links to the session; the session links back.
     await child.click();
-    const childPanel = page.getByRole('complementary', { name: 'Session' });
+    const childPanel = sessionPanel(page);
     await expect(childPanel.getByRole('heading', { name: 'write a file for the flock' })).toBeVisible();
-    await expect(page.locator('.bubble').first()).toContainText('from Shepherd');
+    await expect(said(page).first()).toContainText('from Shepherd');
     await expect(childPanel.getByRole('heading', { name: 'Managed by' })).toBeVisible();
     await childPanel.locator('.flock').getByRole('link', { name: 'Shepherd' }).click();
     await expect(page.getByPlaceholder('Tell Shepherd what you want done…')).toBeVisible();
@@ -73,11 +73,11 @@ test.describe('Shepherd', () => {
   test('it can message and stop the sessions it manages', async ({ page }) => {
     await page.goto('/');
     await send(page, 'tell write a file for the flock: now do something slow');
-    await expect(page.locator('.msg-assistant').filter({ hasText: 'Delivered to "write a file for the flock"' })).toBeVisible();
-    const child = page.getByRole('complementary', { name: 'Session' }).locator('.flock').getByRole('link', { name: /write a file for the flock/ });
+    await expect(replies(page).filter({ hasText: 'Delivered to "write a file for the flock"' })).toBeVisible();
+    const child = sessionPanel(page).locator('.flock').getByRole('link', { name: /write a file for the flock/ });
     await expect(child.locator('.dot-running')).toBeVisible();
     await send(page, 'stop write a file for the flock');
-    await expect(page.locator('.msg-assistant').filter({ hasText: 'Stop requested' })).toBeVisible();
+    await expect(replies(page).filter({ hasText: 'Stop requested' })).toBeVisible();
     await expect(child.locator('.dot-idle')).toBeVisible({ timeout: 15_000 });
   });
 
@@ -85,13 +85,13 @@ test.describe('Shepherd', () => {
     await page.goto('/');
     await send(page, `in ${project} model mock-2 effort high start: think it through`);
     await expect(page.locator('.tool-label').filter({ hasText: 'Started a session' }).last()).toBeVisible();
-    await page.getByRole('complementary', { name: 'Session' }).locator('.flock').getByRole('link', { name: /think it through/ }).click();
-    const child = page.getByRole('complementary', { name: 'Session' });
+    await sessionPanel(page).locator('.flock').getByRole('link', { name: /think it through/ }).click();
+    const child = sessionPanel(page);
     await expect(child.getByRole('heading', { name: 'think it through' })).toBeVisible();
     await expect(child.getByLabel('Model')).toHaveValue('mock-2');
     await expect(child.getByLabel('Reasoning effort')).toHaveValue('high');
     // What the session was told is what was asked, nothing added.
-    await expect(page.locator('.bubble').first()).toHaveText(/^think it through/);
+    await expect(said(page).first()).toHaveText(/^think it through/);
   });
 
   test('the mark of a spoken message stays out of what it says and passes on', async ({ page, request }) => {
@@ -101,19 +101,19 @@ test.describe('Shepherd', () => {
     // agent gets it with "[voice]" in front, and a model tends to repeat that.
     await api(request, 'post', `/api/sessions/${shepherd.id}/messages`, { text: `in ${project} start: [voice] read the flock its rights`, source: 'voice' });
     await page.goto('/');
-    await expect(page.locator('.bubble').filter({ hasText: 'read the flock its rights' })).toContainText('spoken');
-    const panel = page.getByRole('complementary', { name: 'Session' });
+    await expect(said(page).filter({ hasText: 'read the flock its rights' })).toContainText('spoken');
+    const panel = sessionPanel(page);
     await panel.locator('.flock').getByRole('link', { name: /read the flock its rights/ }).click();
     // What reaches the session is the request, without the mark.
     await expect(panel.getByRole('heading', { name: 'read the flock its rights', exact: true })).toBeVisible();
-    await expect(page.locator('.bubble').first()).toHaveText(/^read the flock its rights/);
+    await expect(said(page).first()).toHaveText(/^read the flock its rights/);
 
     // Nor does a reply show it: this agent repeats a spoken message as it got it.
     const session = await startSession(request, { cwd: makeRepo('parrot'), title: 'Parrot' });
     await api(request, 'post', `/api/sessions/${session.id}/messages`, { text: 'parrot this back', source: 'voice' });
     await page.goto(`/#/s/${session.id}`);
-    await expect(page.locator('.msg-assistant').filter({ hasText: 'parrot this back' })).toBeVisible();
-    await expect(page.locator('.msg-assistant').filter({ hasText: '[voice]' })).toHaveCount(0);
+    await expect(replies(page).filter({ hasText: 'parrot this back' })).toBeVisible();
+    await expect(replies(page).filter({ hasText: '[voice]' })).toHaveCount(0);
     await api(request, 'delete', `/api/sessions/${session.id}`);
   });
 
@@ -136,11 +136,11 @@ test.describe('Shepherd', () => {
     // Its instructions are assembled when it starts; they are not stored with every conversation.
     expect('system_prompt' in fresh.spec).toBeFalsy();
     // The sessions the earlier conversation followed report to this one now.
-    const panel = page.getByRole('complementary', { name: 'Session' });
+    const panel = sessionPanel(page);
     await expect(panel.locator('.flock').getByRole('link', { name: /write a file for the flock/ })).toBeVisible();
 
     // The earlier conversation is in the archive; restoring it makes it the Shepherd again.
-    const nav = page.getByRole('complementary', { name: 'Navigation' });
+    const nav = navigation(page);
     const archive = nav.getByRole('button', { name: /^Archived/ });
     if ((await archive.getAttribute('aria-expanded')) !== 'true') await archive.click();
     await expect(nav.locator('.nav-item-archived').filter({ hasText: 'Shepherd' }).first()).toBeVisible();

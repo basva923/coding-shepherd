@@ -1,11 +1,15 @@
-// Routines: prompts that start a coding session in a project on a schedule.
-// This page lists them with when each runs next and what its last runs came
-// to, and makes, changes, runs and removes them. A run is an ordinary
-// session, so its history is where every session's is.
+// Routines: the prompts you keep. With a schedule one starts a coding
+// session in a project by itself; without, it waits to be used — a slash
+// and its name in a message box, or "Run now". This page lists them with
+// when each runs next and what its last runs came to, and makes, changes,
+// runs and removes them. A run is an ordinary session, so its history is
+// where every session's is.
 
 import { useEffect, useMemo, useState } from 'react';
 import { api, errorMessage } from '../api';
+import { RESERVED_NAMES } from '../commands';
 import { navigate, sessionPath, timeAgo, useNow } from '../lib';
+import { ARGUMENTS, takesInput } from '../prompts';
 import { attempt, notify, removeRoutine, runRoutine, saveRoutine, setTimezone, useStore } from '../store';
 import type { Routine, ServerSettings, Session } from '../types';
 import { Banner, Button, Dialog, Empty, Field, FieldGroup, Icon, IconButton, StateDot, Switch } from '../ui';
@@ -54,16 +58,24 @@ function useSchedulePreview(schedule: string): { next: number[]; error: string }
   return preview;
 }
 
-/** Make a routine, or change `routine`. */
-function EditRoutine({ routine, onClose }: { routine?: Routine; onClose: () => void }) {
+/** The schedule a routine made on this page starts with: most are made to run by themselves. */
+const USUAL = '0 9 * * 1-5';
+
+/**
+ * Make a routine, or change `routine`. `prompt`: what a new one starts with —
+ * a message that was sent and is kept from its conversation; such a one
+ * starts without a schedule.
+ */
+export function EditRoutine({ routine, prompt: kept, onClose }: { routine?: Routine; prompt?: string; onClose: () => void }) {
   const projects = useStore((s) => s.projects);
   const workers = useStore((s) => s.workers);
   const timezone = useStore((s) => s.timezone);
   const list = useMemo(() => Object.values(projects).sort((a, b) => a.name.localeCompare(b.name)), [projects]);
   const [name, setName] = useState(routine?.name ?? '');
-  const [prompt, setPrompt] = useState(routine?.prompt ?? '');
-  const [project, setProject] = useState(routine?.project_id ?? list[0]?.id ?? '');
-  const [schedule, setSchedule] = useState(routine?.schedule ?? '0 9 * * 1-5');
+  const [prompt, setPrompt] = useState(routine?.prompt ?? kept ?? '');
+  const [schedule, setSchedule] = useState(routine?.schedule ?? (kept === undefined ? USUAL : ''));
+  const [project, setProject] = useState(routine?.project_id ?? (kept === undefined ? (list[0]?.id ?? '') : ''));
+  const scheduled = schedule.trim() !== '';
   const [worktree, setWorktree] = useState(routine?.worktree ?? false);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -75,7 +87,9 @@ function EditRoutine({ routine, onClose }: { routine?: Routine; onClose: () => v
     setBusy(true);
     setError('');
     try {
-      await saveRoutine(routine?.id ?? '', { name: name.trim(), prompt, schedule, project_id: project, worktree });
+      const saved = await saveRoutine(routine?.id ?? '', { name: name.trim(), prompt, schedule, project_id: project, worktree });
+      // What to type to have it: the server made the word of its name.
+      if (saved.slash && !RESERVED_NAMES.includes(saved.slash)) notify('info', `Saved. Type /${saved.slash} in a message box to use it.`);
       onClose();
     } catch (e) {
       setError(errorMessage(e));
@@ -83,28 +97,8 @@ function EditRoutine({ routine, onClose }: { routine?: Routine; onClose: () => v
     }
   };
 
-  if (list.length === 0) {
-    return (
-      <Dialog title="New routine" onClose={onClose}>
-        <div className="form">
-          <p>A routine runs in a project: a folder on one of your workers. There are no projects yet.</p>
-          <div className="dialog-actions">
-            <Button
-              variant="filled"
-              onClick={() => {
-                onClose();
-                navigate('/projects');
-              }}
-            >
-              Add a project
-            </Button>
-          </div>
-        </div>
-      </Dialog>
-    );
-  }
-
   const chosen = projects[project];
+  const fills = takesInput({ text: prompt });
   return (
     <Dialog title={routine ? 'Change the routine' : 'New routine'} onClose={onClose} wide>
       <form
@@ -114,13 +108,22 @@ function EditRoutine({ routine, onClose }: { routine?: Routine; onClose: () => v
           void save();
         }}
       >
-        <Field label="What should the agent do each time?">
-          <textarea data-autofocus rows={4} value={prompt} onChange={(event) => setPrompt(event.target.value)} placeholder="For example: update the dependencies, run the tests and say what changed." />
+        <Field label="What should the agent do?" hint={scheduled ? undefined : `Where the prompt says ${ARGUMENTS}, what you type after its name is filled in.`}>
+          <textarea data-autofocus rows={kept === undefined ? 4 : 8} value={prompt} onChange={(event) => setPrompt(event.target.value)} placeholder="For example: update the dependencies, run the tests and say what changed." />
         </Field>
         <div className="form-grid">
-          <Field label="Project" hint={chosen && !workers[chosen.worker_id]?.online ? 'Its worker is offline now: a run only starts while the worker is there.' : undefined}>
+          <Field
+            label="Project"
+            hint={
+              chosen && !workers[chosen.worker_id]?.online
+                ? 'Its worker is offline now: a run only starts while the worker is there.'
+                : !chosen && !scheduled
+                  ? 'Not needed to use it in a message box; with one, it can be run from here.'
+                  : undefined
+            }
+          >
             <select value={project} onChange={(event) => setProject(event.target.value)}>
-              {!chosen && <option value="">Choose a project</option>}
+              {(!chosen || !scheduled) && <option value="">{scheduled ? 'Choose a project' : 'No project'}</option>}
               {list.map((p) => (
                 <option key={p.id} value={p.id}>
                   {p.name}
@@ -128,21 +131,35 @@ function EditRoutine({ routine, onClose }: { routine?: Routine; onClose: () => v
               ))}
             </select>
           </Field>
-          <Field label="Name" hint="Taken from the first line when empty">
+          <Field label="Name" hint="A slash and this name, as one word, puts the prompt in a message box. Taken from the first line when empty.">
             <input value={name} onChange={(event) => setName(event.target.value)} />
           </Field>
         </div>
-        <FieldGroup label="Schedule" hint={<>Cron: minute, hour, day of the month, month, day of the week. Times are in {timezone}.</>}>
-          <input value={schedule} aria-label="Schedule" spellCheck={false} autoComplete="off" className="mono" onChange={(event) => setSchedule(event.target.value)} placeholder="0 9 * * 1-5" />
+        <FieldGroup
+          label="Schedule"
+          hint={scheduled ? <>Cron: minute, hour, day of the month, month, day of the week. Times are in {timezone}.</> : <>You use it yourself: a slash and its name in a message box, or “Run now”.</>}
+        >
+          <input value={schedule} aria-label="Schedule" spellCheck={false} autoComplete="off" className="mono" onChange={(event) => setSchedule(event.target.value)} placeholder="No schedule — or cron, such as 0 9 * * 1-5" />
           <div className="chips">
+            <button type="button" className={`chip chip-choice ${scheduled ? '' : 'active'}`} onClick={() => setSchedule('')}>
+              No schedule
+            </button>
             {PRESETS.map((preset) => (
               <button type="button" key={preset.schedule} className={`chip chip-choice ${schedule.trim() === preset.schedule ? 'active' : ''}`} onClick={() => setSchedule(preset.schedule)}>
                 {preset.label}
               </button>
             ))}
           </div>
-          <span className={`field-hint ${preview?.error ? 'field-hint-error' : ''}`} role="status" aria-label="When it runs">
-            {!preview ? ' ' : preview.error ? preview.error : `Runs next: ${preview.next.map((ts) => when(ts, timezone)).join(' · ')}`}
+          <span className={`field-hint ${preview?.error || (scheduled && fills) ? 'field-hint-error' : ''}`} role="status" aria-label="When it runs">
+            {scheduled && fills
+              ? `This prompt has a place to fill in (${ARGUMENTS}), so it cannot run by itself.`
+              : !scheduled
+                ? 'Does not run by itself.'
+                : !preview
+                  ? ' '
+                  : preview.error
+                    ? preview.error
+                    : `Runs next: ${preview.next.map((ts) => when(ts, timezone)).join(' · ')}`}
           </span>
         </FieldGroup>
         <Switch
@@ -156,7 +173,7 @@ function EditRoutine({ routine, onClose }: { routine?: Routine; onClose: () => v
           <Button variant="text" onClick={onClose}>
             Cancel
           </Button>
-          <Button variant="filled" type="submit" icon={routine ? 'check' : 'plus'} busy={busy} disabled={!prompt.trim() || !project || !schedule.trim()}>
+          <Button variant="filled" type="submit" icon={routine ? 'check' : 'plus'} busy={busy} disabled={!prompt.trim() || (scheduled && (!project || fills))}>
             {routine ? 'Save' : 'Add routine'}
           </Button>
         </div>
@@ -184,29 +201,55 @@ function RoutineCard({ routine, runs, now, onEdit }: { routine: Routine; runs: S
     await attempt(() => removeRoutine(routine.id));
   };
   const failed = routine.last_result?.startsWith('not started');
+  const scheduled = routine.schedule !== '';
+  const fills = takesInput({ text: routine.prompt });
+  // The word of its name is the app's own command: that one answers to it.
+  const shadowed = !!routine.slash && RESERVED_NAMES.includes(routine.slash);
+  const cannotRun = !routine.project_id
+    ? 'Give it a project to run it from here'
+    : fills
+      ? `Its prompt has a place to fill in (${ARGUMENTS}): use it from a message box`
+      : !worker?.online
+        ? 'The worker of its project is offline'
+        : '';
 
   return (
-    <article className={`card entity routine ${routine.enabled ? '' : 'entity-offline'}`} aria-label={routine.name}>
+    <article className={`card entity routine ${routine.enabled || !scheduled ? '' : 'entity-offline'}`} aria-label={routine.name}>
       <div className="entity-head">
-        <Icon name="clock" size={18} />
+        <Icon name={scheduled ? 'clock' : 'bookmark'} size={18} />
         <h3 onClick={onEdit} title="Click to change">
           {routine.name}
         </h3>
+        {routine.slash && (
+          <code className={`routine-slash ${shadowed ? 'routine-slash-shadowed' : ''}`} title={shadowed ? `/${routine.slash} is a command of Coding Shepherd: rename this routine to reach it with a slash` : 'Type this in a message box to get the prompt'}>
+            /{routine.slash}
+          </code>
+        )}
         <span className="spacer" />
-        <label className="switch switch-bare" title={routine.enabled ? 'Runs on its schedule' : 'Switched off'}>
-          <input type="checkbox" role="switch" aria-label="On" checked={routine.enabled} onChange={(event) => void attempt(() => saveRoutine(routine.id, { enabled: event.target.checked }))} />
-          <span className="switch-track" aria-hidden="true" />
-        </label>
-        <Button variant="tonal" icon="play" busy={running} disabled={!worker?.online} onClick={run} title="Start a run now, whatever the schedule says">
+        {scheduled && (
+          <label className="switch switch-bare" title={routine.enabled ? 'Runs on its schedule' : 'Switched off'}>
+            <input type="checkbox" role="switch" aria-label="On" checked={routine.enabled} onChange={(event) => void attempt(() => saveRoutine(routine.id, { enabled: event.target.checked }))} />
+            <span className="switch-track" aria-hidden="true" />
+          </label>
+        )}
+        <Button variant="tonal" icon="play" busy={running} disabled={!!cannotRun} onClick={run} title={cannotRun || (scheduled ? 'Start a run now, whatever the schedule says' : 'Start a session with this prompt in its project')}>
           Run now
         </Button>
         <IconButton icon="edit" label="Change this routine" onClick={onEdit} />
         <IconButton icon="trash" label="Remove this routine" danger onClick={remove} />
       </div>
       <div className="entity-meta">
-        <code>{routine.schedule}</code> · {routine.enabled && routine.next_run_at ? `next ${when(routine.next_run_at, timezone)}` : 'switched off'} · in {project?.name ?? 'a removed project'}
+        {scheduled ? (
+          <>
+            <code>{routine.schedule}</code> · {routine.enabled && routine.next_run_at ? `next ${when(routine.next_run_at, timezone)}` : 'switched off'}
+          </>
+        ) : (
+          'no schedule: used by hand'
+        )}
+        {routine.project_id ? ` · in ${project?.name ?? 'a removed project'}` : ''}
         {worker && !worker.online ? ' (worker offline)' : ''}
         {routine.worktree ? ' · own worktree' : ''}
+        {fills ? ' · takes what you type after its name' : ''}
       </div>
       <div className="routine-prompt">{routine.prompt}</div>
       {(runs.length > 0 || failed) && (
@@ -285,12 +328,12 @@ export function Routines() {
           </Button>
         </div>
         <p className="muted">
-          Prompts that start a coding session in a project on a schedule. Times are in {timezone}
+          Prompts you keep. A slash and the name of one puts its prompt in any message box; with a schedule it also starts a coding session in a project by itself. Times are in {timezone}
           {here && here !== timezone ? ` (this browser is in ${here})` : ''}; change that under <a href="#/settings">Settings</a>.
         </p>
         {list.length === 0 ? (
           <Empty icon="clock" title="No routines yet">
-            Have an agent do something every morning, every hour or every Monday: update dependencies, triage what came in, look at what failed overnight.
+            Keep what you say often — how to review a change, the checks before a merge — and have an agent do something every morning, every hour or every Monday: update dependencies, triage what came in, look at what failed overnight.
           </Empty>
         ) : (
           list.map((routine) => <RoutineCard key={routine.id} routine={routine} runs={runs[routine.id] ?? []} now={now} onEdit={() => setEditing(routine)} />)

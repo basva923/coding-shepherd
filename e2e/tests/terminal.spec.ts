@@ -7,7 +7,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { FAKE_CLAUDE, TMP } from '../playwright.config';
-import { api, joinWorker, makeRepo, openSession, png, send, stopWorkers, workerDir } from '../support';
+import { api, enrollWorker, makeRepo, openSession, png, removeWorker, replies, send } from '../support';
 
 /** A conversation as Claude Code keeps it: one JSON entry per line. */
 function conversation(claudeDir: string, cwd: string, id = crypto.randomUUID()) {
@@ -42,7 +42,7 @@ interface Row {
 test.describe('conversations from the terminal', () => {
   test.describe.configure({ mode: 'serial' });
   test.setTimeout(90_000);
-  test.afterAll(() => stopWorkers());
+  test.afterAll(({ request }) => removeWorker(request, worker));
 
   const repo = makeRepo('terminal');
   const claudeDir = path.join(TMP, `claude-terminal-${Date.now().toString(36)}`);
@@ -65,12 +65,8 @@ test.describe('conversations from the terminal', () => {
     fs.mkdirSync(inner, { recursive: true });
     elsewhere.say(60, 'not in this project', 'Right.');
 
-    const { command } = await api<{ command: string }>(request, 'post', '/api/workers/enroll', { name: 'terminal box' });
     // The machine joins with the folder as its project.
-    worker = joinWorker(workerDir('terminal'), ['--code', /--code ([a-z0-9]+)/.exec(command)![1]!, '--project', repo], {
-      CLAUDE_CLI_PATH: FAKE_CLAUDE,
-      CLAUDE_CONFIG_DIR: claudeDir,
-    }).id;
+    worker = (await enrollWorker(request, 'terminal box', ['--project', repo], { CLAUDE_CLI_PATH: FAKE_CLAUDE, CLAUDE_CONFIG_DIR: claudeDir })).id;
 
     await expect.poll(async () => (await sessionsOf(request)).map((s) => s.title).sort(), { timeout: 30_000 }).toEqual(['Health check', 'old task 1', 'old task 2', 'old task 3', 'old task 4', 'old task 5']);
     const rows = await sessionsOf(request);
@@ -87,7 +83,7 @@ test.describe('conversations from the terminal', () => {
     await openSession(page, session);
     const asked = page.locator('.msg-user').filter({ hasText: 'add a health check endpoint' });
     await expect(asked).toContainText('in the terminal');
-    await expect(page.locator('.msg-assistant').filter({ hasText: 'Added a /health endpoint.' })).toBeVisible();
+    await expect(replies(page).filter({ hasText: 'Added a /health endpoint.' })).toBeVisible();
   });
 
   test('the pictures of a conversation come along: what was pasted, and what the agent looked at', async ({ page, request }) => {
@@ -101,7 +97,7 @@ test.describe('conversations from the terminal', () => {
     ]);
     await expect.poll(async () => (await sessionsOf(request)).some((s) => s.spec.resume === looked.id), { timeout: 30_000 }).toBe(true);
     await openSession(page, (await sessionsOf(request)).find((s) => s.spec.resume === looked.id)!.id);
-    await expect(page.locator('.msg-assistant').filter({ hasText: 'The list is hidden.' })).toBeVisible();
+    await expect(replies(page).filter({ hasText: 'The list is hidden.' })).toBeVisible();
     const size = (image: import('@playwright/test').Locator) => image.evaluate((img: HTMLImageElement) => `${img.naturalWidth}x${img.naturalHeight}`);
     await expect.poll(() => size(page.locator('.msg-user').filter({ hasText: 'why is this page empty?' }).locator('img'))).toBe('120x90');
     await expect.poll(() => size(page.locator('.tool').filter({ hasText: 'shots/page.png' }).locator('.trace-pictures img'))).toBe('300x200');
@@ -122,7 +118,7 @@ test.describe('conversations from the terminal', () => {
   test('it is continued here, and what is done in the terminal afterwards follows', async ({ page, request }) => {
     await openSession(page, session);
     await send(page, 'and add a test');
-    await expect(page.locator('.msg-assistant').filter({ hasText: 'Claude heard: and add a test' })).toBeVisible();
+    await expect(replies(page).filter({ hasText: 'Claude heard: and add a test' })).toBeVisible();
     await expect.poll(async () => (await sessionsOf(request)).find((s) => s.id === session)?.state).toBe('idle');
 
     // Back in the terminal (`claude --resume`), the conversation goes on: a
@@ -132,7 +128,7 @@ test.describe('conversations from the terminal', () => {
     recent.say(0, 'rename it to /healthz', 'Renamed to /healthz.');
     const terminalSaid = page.locator('.msg-user').filter({ hasText: 'rename it to /healthz' });
     await expect(terminalSaid).toContainText('in the terminal', { timeout: 30_000 });
-    await expect(page.locator('.msg-assistant').filter({ hasText: 'Renamed to /healthz.' })).toBeVisible();
+    await expect(replies(page).filter({ hasText: 'Renamed to /healthz.' })).toBeVisible();
 
     // What was done here is in the trace once, not again from the transcript.
     const events = await trace(request);
@@ -153,7 +149,7 @@ test.describe('conversations from the terminal', () => {
 
     fs.rmSync(record);
     await send(page, 'one more thing');
-    await expect(page.locator('.msg-assistant').filter({ hasText: 'Claude heard: one more thing' })).toBeVisible();
+    await expect(replies(page).filter({ hasText: 'Claude heard: one more thing' })).toBeVisible();
 
   });
 
@@ -182,9 +178,5 @@ test.describe('conversations from the terminal', () => {
     await page.goto('/#/projects');
     await page.locator('.card').filter({ hasText: 'Terminal again' }).getByTitle('Show its sessions on the board').click();
     await expect(page.locator('.nav-item-archived').filter({ hasText: 'Health check' })).toBeVisible();
-
-    // Leave no offline worker behind for the tests that count them.
-    stopWorkers();
-    await api(request, 'delete', `/api/workers/${worker}`);
   });
 });
