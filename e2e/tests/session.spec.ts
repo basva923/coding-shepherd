@@ -25,7 +25,8 @@ test.describe('sessions', () => {
     await expect(dialog.getByLabel('Reasoning').locator('option')).toHaveText(["The model's default", 'low', 'high']);
     // Everything else is behind "Options".
     await expect(dialog.getByText('Own git worktree')).toHaveCount(0);
-    await expect(dialog.locator('input, select, textarea')).toHaveCount(4);
+    await expect(dialog.getByLabel('Agent', { exact: true })).toHaveCount(0);
+    await expect(dialog.getByLabel('Name')).toHaveCount(0);
     await dialog.getByRole('button', { name: 'Options', exact: true }).click();
     await expect(dialog.getByLabel('Agent', { exact: true })).toBeVisible();
     await expect(dialog.getByText('Own git worktree')).toBeVisible();

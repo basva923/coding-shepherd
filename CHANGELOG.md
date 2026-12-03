@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-03
+
 ### Added
 
 - **Spending.** A new tab of Settings shows what your sessions used and what

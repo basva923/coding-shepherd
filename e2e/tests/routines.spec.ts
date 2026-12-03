@@ -26,11 +26,17 @@ test.describe('routines', () => {
   test.use({ timezoneId: 'Europe/Brussels' });
   const zones = fs.existsSync('/usr/share/zoneinfo/Europe/Brussels');
   const repo = makeRepo('chores');
+  // A project of this run: a run that is tried again must not pick the one of the run before.
+  const chores = `Chores ${Date.now().toString(36)}`;
   const routines = async (request: import('@playwright/test').APIRequestContext) => (await api<{ routines: Routine[]; timezone: string }>(request, 'get', '/api/routines')).routines;
   let project = '';
 
   test.beforeAll(async ({ request }) => {
-    project = (await api(request, 'post', '/api/projects', { worker_id: 'local', dir: repo, name: 'Chores' })).id;
+    project = (await api(request, 'post', '/api/projects', { worker_id: 'local', dir: repo, name: chores })).id;
+    // No time zone chosen yet, whoever looked at the Routines page before: the
+    // first look with this browser is what chooses one.
+    const { settings } = await api(request, 'get', '/api/settings');
+    await api(request, 'put', '/api/settings', { ...settings, timezone: '' });
   });
 
   test.afterAll(async ({ request }) => {
@@ -49,7 +55,7 @@ test.describe('routines', () => {
     await page.getByRole('button', { name: 'New routine' }).click();
     const dialog = page.getByRole('dialog', { name: 'New routine' });
     await dialog.getByLabel('What should the agent do?').fill('tidy the changelog');
-    await dialog.getByLabel('Project', { exact: true }).selectOption({ label: 'Chores' });
+    await dialog.getByLabel('Project', { exact: true }).selectOption({ label: chores });
     const schedule = dialog.getByRole('textbox', { name: 'Schedule' });
     const runs = dialog.getByRole('status', { name: 'When it runs' });
     // The schedule says when it runs, as it is typed.
@@ -74,7 +80,7 @@ test.describe('routines', () => {
     const card = page.getByRole('article', { name: 'Tidy', exact: true });
     await expect(card).toContainText('0 9 * * 1-5');
     await expect(card).toContainText(/next .*09:00/);
-    await expect(card).toContainText('in Chores');
+    await expect(card).toContainText(`in ${chores}`);
     await expect(card).toContainText('own worktree');
     await expect(card).toContainText('tidy the changelog');
     const made = (await routines(request)).find((r) => r.name === 'Tidy')!;
