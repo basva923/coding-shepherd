@@ -4,7 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { expect, test } from '@playwright/test';
-import { api, chooseFolder, joinWorker, makeRepo, navigation, notice, runWorker, startSession, stopWorkers, waitForState, workerDir } from '../support';
+import { api, chooseFolder, enrollWorker, joinWorker, makeRepo, navigation, notice, runWorker, startSession, stopWorkers, waitForState, workerDir } from '../support';
 
 interface Project {
   id: string;
@@ -114,17 +114,21 @@ test.describe('workers', () => {
   });
 
   test('a list that was on its way when a worker went away does not bring it back', async ({ page, request }) => {
-    const { command } = await api<{ command: string }>(request, 'post', '/api/workers/enroll', { name: 'slow line' });
-    const worker = joinWorker(workerDir('slow'), ['--code', /--code ([a-z0-9]+)/.exec(command)![1]!]);
+    // Online before the page opens: every answer the page gets says so, also
+    // the first — the one that is held back below is the only other one that
+    // could, and a worker that connected between the two would stay unseen.
+    const worker = await enrollWorker(request, 'slow line');
     // The page asks for the whole list again once its stream is up. That
     // answer is held back here: it says the worker is online.
     let asked = 0;
+    let answered = 0;
     let release = () => {};
     const held = new Promise<void>((resolve) => (release = resolve));
     await page.route('**/api/bootstrap', async (route) => {
       const response = await route.fetch();
       if (++asked === 2) await held;
       await route.fulfill({ response });
+      answered++;
     });
     await page.goto('/#/workers');
     const card = page.getByRole('article', { name: 'slow line' });
@@ -134,9 +138,10 @@ test.describe('workers', () => {
     await expect(card).toContainText('last seen');
     // The old answer arrives after the news. The page asks once more instead of believing it.
     release();
-    await expect.poll(() => asked).toBe(3);
-    await page.waitForTimeout(300);
+    // Until the page has that third answer, and with it what it shows.
+    await expect.poll(() => answered).toBe(3);
     await expect(card).toContainText('last seen');
+    await expect(card).not.toContainText('online');
     await page.unroute('**/api/bootstrap');
     await api(request, 'delete', `/api/workers/${worker.id}`);
     await expect(card).toHaveCount(0);
