@@ -181,6 +181,10 @@ here has an end-to-end test (named in brackets; `smoke` is
   overwritten without asking [files, smoke].
 - Pictures (PNG, JPEG, GIF, WebP, AVIF, BMP, ICO, SVG) are shown, with
   their dimensions and size, and open at their own size [files, pictures].
+- Markdown follows the usual line rule, in previews and agent answers alike:
+  a single line break inside a paragraph is a space, so text wrapped in the
+  source flows on; a line ending in two spaces or a backslash breaks there
+  [files].
 - The preview of a Markdown file shows the pictures it names, found from
   where the file is, and its `file:line` references are links [pictures].
 - A fenced `mermaid` block — in an agent's answer or a Markdown preview — is

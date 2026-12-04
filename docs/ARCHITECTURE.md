@@ -1273,7 +1273,10 @@ Two rules keep the keyboard from doing what was not meant:
   and a new session starts in the project that is shown.
 - **Model output is never parsed as HTML.** Markdown is rendered straight to
   React elements; links are limited to http, https and mailto, and to
-  places in the session's own files.
+  places in the session's own files. Line breaks inside a paragraph follow
+  CommonMark (a soft break is a space; two trailing spaces or a backslash
+  make a hard break), so a Markdown file wrapped at 80 columns reads as
+  prose and an agent's answer renders as it would on GitHub.
 - **A diagram is a picture** (`web/src/components/Diagram.tsx`). A fenced
   `mermaid` block is drawn by Mermaid, which is a separate chunk imported
   the first time a diagram comes on screen — the app's own bundle does not

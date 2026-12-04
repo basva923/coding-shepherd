@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **Wrapped Markdown flows on.** A single line break inside a paragraph no
+  longer breaks the line in a Markdown preview or an agent's answer; as in
+  standard Markdown it is a space. End a line with two spaces or a
+  backslash to break it there.
+
 ## [0.11.0] - 2026-12-04
 
 ### Added

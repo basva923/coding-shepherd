@@ -274,9 +274,18 @@ function blocks(source: string, session: string | null): ReactNode[] {
     }
     const paragraph: string[] = [];
     while (i < lines.length && lines[i]!.trim() && !/^\s*(`{3,}|~{3,}|#{1,6}\s|>)/.test(lines[i]!) && !LIST.test(lines[i]!)) paragraph.push(lines[i++]!);
+    // As in CommonMark, a single line break inside a paragraph is a space
+    // (text wrapped in the source flows on); only a line that ends in two
+    // spaces or a backslash breaks the line there.
     out.push(
       <p key={key}>
-        {paragraph.flatMap((text, n) => (n === 0 ? inline(text, `${n}.`, session) : [<br key={`br${n}`} />, ...inline(text, `${n}.`, session)]))}
+        {paragraph.flatMap((text, n) => {
+          const last = n === paragraph.length - 1;
+          const hard = !last && /( {2,}|\\)$/.test(text);
+          const line = n === 0 ? text : text.trimStart();
+          const words = inline(last ? line : line.replace(/\s*\\?$/, ''), `${n}.`, session);
+          return last ? words : [...words, hard ? <br key={`br${n}`} /> : ' '];
+        })}
       </p>,
     );
   }

@@ -13,7 +13,7 @@ const FILES: Record<string, string | Buffer> = {
   'src/main.rs': 'fn main() {\n    let count: u32 = 3;\n    println!("{count}");\n}\n',
   'package.json': '{\n  "name": "demo",\n  "private": true,\n  "version": "1.0.0"\n}\n',
   'config.yml': 'server:\n  port: 8080 # the port\n  debug: true\n',
-  'notes.md': '# Notes\n\nSome **bold** text and `code`.\n\n- one\n- two\n',
+  'notes.md': '# Notes\n\nSome **bold** text and `code`.\n\n- one\n- two\n\nA sentence wrapped\nin the source.\n\nA line that ends hard  \nand a backslash\\\nhere.\n',
   'diagram.md': '# Flow\n\n```mermaid\nflowchart LR\n  A[Start] --> B{Ready?}\n  B -->|yes| C[Ship]\n```\n\n```mermaid\nthis is not a diagram\n```\n',
   'data.csv': 'id,name,score\n1,Ada,99\n2,Linus,87\n',
   'logo.png': PNG,
@@ -169,6 +169,12 @@ test.describe('files', () => {
     await expect(preview.getByRole('heading', { name: 'Notes' })).toBeVisible();
     await expect(preview.locator('strong')).toHaveText('bold');
     await expect(preview.locator('li')).toHaveCount(2);
+    // A single line break in a paragraph flows on; two spaces or a backslash break it.
+    await expect(preview.locator('p', { hasText: 'wrapped' })).toHaveText('A sentence wrapped in the source.');
+    await expect(preview.locator('p', { hasText: 'wrapped' }).locator('br')).toHaveCount(0);
+    const hard = preview.locator('p', { hasText: 'ends hard' });
+    await expect(hard.locator('br')).toHaveCount(2);
+    await expect(hard).not.toContainText('\\');
     await page.getByRole('button', { name: 'Edit' }).click();
     await expect(editor(page)).toBeVisible();
   });
