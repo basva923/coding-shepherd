@@ -652,6 +652,16 @@ instructions and tool definitions travel with every model call. Therefore:
   one simple sentence — what the skill is about and when to use it — and a
   second sentence is refused: every description travels with every model
   call, and it is all Shepherd has to choose by.
+- **How the product works is documented once**, in `docs/guide/`, and those
+  pages ship as skills too (`include_str!`, like the changelog). The README
+  links to them instead of repeating them, so a person and Shepherd read
+  the same text and it cannot drift. That shapes how they are written:
+  short (a skill is under 4 kB) and only about how the product is set up,
+  in a neutral voice that serves a reader and Shepherd alike. What Shepherd
+  itself can do is not in them: its tools already say that, and a guide
+  that repeated it would drift from them. A
+  guide names another as `[name](name.md)` — a link on GitHub, a skill
+  name for Shepherd — and a unit test checks every such name is a skill.
 - A conversation whose context grows past the owner's limit is compacted
   (the agent's own `/compact`), at most once every ten minutes.
 

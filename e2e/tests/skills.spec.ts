@@ -35,7 +35,7 @@ test.describe('skills', () => {
     await expect(page).toHaveURL(/#\/skills$/);
     await expect(page.getByText('Skills teach Shepherd how you work')).toBeVisible();
     const list = page.locator('.skills .tree');
-    for (const name of ['delegate', 'overview', 'parallel', 'review', 'ship']) await expect(list.getByRole('link', { name: new RegExp(`^${name}`) })).toBeVisible();
+    for (const name of ['delegate', 'dev-containers', 'overview', 'parallel', 'projects', 'review', 'routines', 'ship', 'workers']) await expect(list.getByRole('link', { name: new RegExp(`^${name}`) })).toBeVisible();
     await list.getByRole('link', { name: /^delegate/ }).click();
     await expect(page.getByLabel('Name', { exact: true })).toHaveValue('delegate');
     await expect(page.getByLabel('Name', { exact: true })).toHaveAttribute('readonly', '');
@@ -45,6 +45,16 @@ test.describe('skills', () => {
     // The instructions can be previewed as they read.
     await page.getByRole('button', { name: 'Preview' }).click();
     await expect(page.locator('.skill-body .md li').first()).toContainText('Pick the worker');
+  });
+
+  // The guides in docs/guide/ ship as skills: Shepherd reads the same pages as the README links to.
+  test('Shepherd reads the guide on adding a machine', async ({ page }) => {
+    await page.goto('/#/skills/workers');
+    await expect(page.getByLabel('Instructions')).toHaveValue(/^# Workers/);
+    await expect(page.getByText('ships with Coding Shepherd')).toBeVisible();
+    const answer = await askShepherd(page, 'use skill workers');
+    await expect(answer).toContainText('Workers → Add worker');
+    await expect(answer).toContainText('as the user the agents should');
   });
 
   test('a shipped skill is changed, and put back', async ({ page }) => {

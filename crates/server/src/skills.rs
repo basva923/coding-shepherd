@@ -29,7 +29,31 @@ struct Shipped {
     body: &'static str,
 }
 
+/// The shipped skills. Two kinds: how Shepherd works (`../skills/`), and how
+/// the product works (`docs/guide/`). The guides are the one copy of that
+/// documentation: the README and the docs link to them, and Shepherd reads
+/// them here, so a guide's file name is its skill's name.
 const SHIPPED: &[Shipped] = &[
+    Shipped {
+        name: "dev-containers",
+        description: "How a dev container joins as a worker at every start with a join key; use it when the user wants a container or rebuilt machine to add itself.",
+        body: include_str!("../../../docs/guide/dev-containers.md"),
+    },
+    Shipped {
+        name: "projects",
+        description: "What projects are and how to add, change or remove one; use it when the user asks about projects or wants one added.",
+        body: include_str!("../../../docs/guide/projects.md"),
+    },
+    Shipped {
+        name: "routines",
+        description: "How routines keep prompts and run them on a schedule; use it when the user wants a prompt kept or work that repeats.",
+        body: include_str!("../../../docs/guide/routines.md"),
+    },
+    Shipped {
+        name: "workers",
+        description: "How to add a machine as a worker, sign its agent in and look after it; use it when the user asks about workers or setting up a machine.",
+        body: include_str!("../../../docs/guide/workers.md"),
+    },
     Shipped {
         name: "delegate",
         description: "How to hand work to a coding session; use it whenever you start a session or give one new work.",
@@ -265,6 +289,20 @@ mod tests {
         }
         let names: std::collections::HashSet<_> = SHIPPED.iter().map(|s| s.name).collect();
         assert_eq!(names.len(), SHIPPED.len());
+    }
+
+    #[test]
+    fn guides_link_to_skills() {
+        // A guide names another as `[name](name.md)`: a link on GitHub, and
+        // for Shepherd the name of the skill to load.
+        for skill in SHIPPED {
+            for link in skill.body.split("](").skip(1) {
+                let target = link.split(')').next().unwrap();
+                if let Some(name) = target.strip_suffix(".md") {
+                    assert!(shipped(name).is_some(), "{} links to {target}, which is not a shipped skill", skill.name);
+                }
+            }
+        }
     }
 
     #[test]

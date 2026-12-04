@@ -37,6 +37,11 @@ here has an end-to-end test (named in brackets; `smoke` is
   sentence: what it is about and when to use it. A few ship with the app; each can be
   read, changed, switched off and put back, and you can write your own
   [skills, smoke].
+- **It knows the product.** The guides in `docs/guide/` (workers, dev
+  containers, projects, routines) ship as skills, so Shepherd can explain
+  how to add a machine, set up a dev container, add a project or make a
+  routine [skills, unit tests in
+  `skills.rs`].
 - Standing instructions that always apply; changes reach conversations that
   are already open [settings, smoke].
 - It can decide a session's tool requests only when you allow that; by

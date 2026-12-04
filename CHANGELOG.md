@@ -8,6 +8,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- **Shepherd knows how the app works.** It now ships with skills on
+  workers, dev containers, projects and routines, so you can ask it how to
+  add a machine or set up a dev container. The same pages are the guides
+  in `docs/guide/`, which the README now links to.
 - **Choose the context window.** Where GitHub Copilot offers a model with a
   larger context window (Claude Opus beyond its standard 200k tokens), the
   window is chosen with the model: when a session starts, in its panel while

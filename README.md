@@ -10,7 +10,7 @@ orchestrator that manages them for you.**
 [![Release](https://img.shields.io/github/v/release/basva923/coding-shepherd?sort=semver)](https://github.com/basva923/coding-shepherd/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-[Install](#install) · [Quick start](#quick-start) · [Workers](#workers) · [Projects](#projects) · [Routines](#routines) · [Dev containers](#dev-containers) · [HTTPS](#https-and-other-devices) · [Proxies](#proxies) · [Updates](#updates) · [Voice](#voice) · [Security](#security-model) · [Development](#development)
+[Install](#install) · [Quick start](#quick-start) · [Workers](docs/guide/workers.md) · [Projects](docs/guide/projects.md) · [Routines](docs/guide/routines.md) · [Dev containers](docs/guide/dev-containers.md) · [HTTPS](#https-and-other-devices) · [Proxies](#proxies) · [Updates](#updates) · [Voice](#voice) · [Security](#security-model) · [Development](#development)
 
 </div>
 
@@ -172,10 +172,8 @@ conversation but does not become part of it. The up arrow brings back
 earlier messages; `?` lists the keyboard shortcuts and Ctrl/⌘ K jumps to
 any session or action.
 
-Your routines are in the same menu: `/` and the name of one, as one word,
-puts its prompt in the box. Where the prompt says `$ARGUMENTS`, what you
-type after the name is filled in. A routine needs no schedule for this: make
-one without, on the Routines page or from a message you sent.
+Your [routines](docs/guide/routines.md) are in the same menu: `/` and the
+name of one puts its prompt in the box.
 
 A line that starts with `!` is not for the agent: `!git status` runs in the
 session's folder, in your shell on that machine, and shows what it printed.
@@ -208,158 +206,19 @@ Run `shepherd token` on the server (for a `--system` install:
 printed token under **New device? Use a registration token** on the sign-in
 page. Signed-in devices can add passkeys under **Settings**.
 
-## Workers
+## Guides
 
-A machine has **one worker**: a small program that runs as a service of the
-user the agents should work as, and connects to your server by itself.
-**Workers → Add worker** in the UI, or `shepherd enroll` on the server,
-produces a command such as
+How to set things up is in [`docs/guide/`](docs/guide/). Shepherd ships
+with the same pages as skills, so it can answer these questions and walk
+you through them too.
 
-```sh
-curl -fsSL https://shepherd.example.com/join.sh | sh -s -- --code <one-time-code>
-```
-
-Run it on the Linux machine, as that user. It downloads the worker from your
-server (checksum verified), creates an Ed25519 key pair on the machine,
-registers the public key using the one-time code, and starts a systemd user
-service, `shepherd-worker.service` (or a background process where systemd is
-not available). The code works once and expires after 15 minutes. It is an
-argument of the script, not part of the address: addresses end up in proxy
-and access logs.
-
-More options for `shepherd-worker join` follow the code:
-
-```sh
-curl -fsSL https://shepherd.example.com/join.sh | sh -s -- --code <code> --name laptop --project ~/code/shop
-```
-
-- `--name <name>` is the name to show; the host name by default.
-- `--project <dir>` adds a folder as a project right away (repeatable). You
-  can also add projects afterwards, in the UI.
-- `--root <dir>` only allows projects inside that folder (repeatable). The
-  folder picker in the UI then does not leave it either.
-- `--proxy <url>` and `--no-proxy <hosts>` make the worker reach the server
-  and its agent's models through an HTTP proxy (see [Proxies](#proxies)).
-- `--env-file <file>` takes the join key (and an agent token, and proxy
-  settings) from a `KEY=VALUE` file.
-- `--mock` adds the scripted test agent; `--no-auto-update` stops the worker
-  from following the server's version.
-- `--dir <dir>` keeps a worker's identity and state in a directory of its
-  own, apart from the machine's worker: for a second worker that belongs to
-  another server. Its service is named after the directory.
-- The server address must be `https://` unless it is on the same machine;
-  `--insecure` accepts plain HTTP if you know the network in between.
-
-`shepherd-worker status` and `update` look after the worker afterwards. Its
-settings are in `~/.config/shepherd-worker/config.json`, its session records
-in `~/.local/state/shepherd-worker`.
-
-**Uninstalling a worker.** Press the bin on its card on the Workers page.
-The worker stops and removes itself from its machine: the service, its
-identity and its session records, and the program. Worktrees of its sessions
-are kept, since they may hold work nobody committed. A worker that is
-offline is removed from the server at once and uninstalls itself the next
-time it connects. On the server its projects go with it, and its sessions
-are archived and stay readable. `shepherd-worker uninstall` on the machine
-does the same from that side.
-
-## Projects
-
-A **project** is a name, a folder and the worker the folder is on. Coding
-sessions run in projects: that is how you say where, and how you find your
-sessions back.
-
-- **Projects → Add project** (or **Add project** on a worker's card): pick
-  the worker, walk to the folder, give it a name. A home directory or `/` is
-  refused — a project is the folder of one project.
-- **New session** asks for the project. The navigation and the board show
-  the sessions of every project, or of the one you choose.
-- Conversations you held in that folder with the agent's own CLI
-  (`claude`, `copilot`) come along, and ones you start there later show up
-  too.
-- Removing a project archives its sessions (they stay readable) and deletes
-  nothing on the machine.
-
-**Signing the agent in.** A worker whose GitHub Copilot CLI is not signed in
-shows a **Sign in** button on the Workers page: it gives you a code to enter
-at GitHub, and the sign-in stays on that machine. Alternatively run
-`copilot login` there, or give the worker a token in `COPILOT_GITHUB_TOKEN`.
-Claude Code is signed in on the machine with `claude auth login`, or with
-`CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) in the worker's
-environment.
-
-## Routines
-
-A routine is a prompt you keep. Under **Routines**, write what the agent
-should do and give it a name: a slash and that name, as one word, puts the
-prompt in any message box ("Review PR" is `/review-pr`). That is all a
-routine has to be — choose **No schedule**.
-
-With a schedule a routine also starts a coding session in a project by
-itself. Choose the project and when: one of the common schedules or any cron
-expression (`0 9 * * 1-5` is weekdays at nine) — the dialog shows the next
-runs as you type. Times are in your time zone (Settings → Routines), which
-starts as your browser's.
-
-Each run is an ordinary session named after the routine, optionally in a git
-worktree of its own, and works unattended with your default agent and model.
-A routine waits for its previous run to finish, skips a run when its worker
-is offline, and makes up for a run the server missed only within a quarter
-of an hour. You can also ask Shepherd: "every Monday at eight, review what
-is open in the shop".
-
-A schedule that runs more often than every five minutes is refused
-(`SHEPHERD_ROUTINE_MIN_MINUTES` changes that).
-
-## Dev containers
-
-A **join key** (Workers → Add worker → Dev containers, or `shepherd join-key`)
-is a reusable secret that lets machines add themselves. There are two places
-to keep it.
-
-**In the project's `.env` file** (listed in `.gitignore`):
-
-```sh
-SHEPHERD_JOIN_KEY=shk_…
-# optional: signs the agents in as well
-COPILOT_GITHUB_TOKEN=…
-CLAUDE_CODE_OAUTH_TOKEN=…
-```
-
-and in `.devcontainer/devcontainer.json`:
-
-```jsonc
-"postStartCommand": "curl -fsSL https://shepherd.example.com/join.sh | sh -s -- --name ${localWorkspaceFolderBasename} --project ${containerWorkspaceFolder} --env-file ${containerWorkspaceFolder}/.env"
-```
-
-Nothing has to be set up outside the project, and the worker warns when git
-would commit the file.
-
-**In your own environment**, passed on by each dev container:
-
-```jsonc
-"containerEnv": {
-  "SHEPHERD_JOIN_KEY": "${localEnv:SHEPHERD_JOIN_KEY}",
-  "COPILOT_GITHUB_TOKEN": "${localEnv:COPILOT_GITHUB_TOKEN}"
-},
-"postStartCommand": "curl -fsSL https://shepherd.example.com/join.sh | sh -s -- --name ${localWorkspaceFolderBasename} --project ${containerWorkspaceFolder}"
-```
-
-Every time the container starts it installs the worker if needed, joins
-under the project's name with its workspace as a project, and connects — no
-terminal, no codes. A rebuilt container comes back as the same worker, with
-the same project and its sessions. The container needs the GitHub
-Copilot CLI (for example `npm install -g @github/copilot` in its Dockerfile);
-the token line signs it in, or leave it out and use **Sign in** on the
-Workers page.
-
-The key is never part of a URL or of the repository: `join.sh` is the same
-for everyone, and the key comes from the environment or the env file.
-Whoever holds the key can add a worker, so treat it like a password; revoke
-it under Workers (the workers that already joined stay). The worker removes
-the key from the environment of the agents it starts — but code running in
-that container as the same user can still read the `.env` file, so use a
-key of its own for containers that run code you do not trust.
+- [Workers](docs/guide/workers.md): add a machine with one command, sign
+  its agent in, look after it and uninstall it.
+- [Dev containers](docs/guide/dev-containers.md): containers that add
+  themselves at every start, with a join key.
+- [Projects](docs/guide/projects.md): the folders sessions run in.
+- [Routines](docs/guide/routines.md): prompts you keep, by hand or on a
+  schedule.
 
 ## HTTPS and other devices
 
