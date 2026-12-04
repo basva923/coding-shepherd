@@ -118,6 +118,8 @@ fn sanitize(info: &mut WorkerInfo) {
             plain(&mut model.name, 100);
             model.efforts.truncate(12);
             model.efforts.iter_mut().for_each(|effort| plain(effort, 30));
+            model.tiers.truncate(6);
+            model.tiers.iter_mut().for_each(|tier| plain(&mut tier.id, 30));
             if let Some(cost) = model.cost.as_mut() {
                 plain(cost, 30);
             }
@@ -1010,6 +1012,7 @@ impl Hub {
             (None, SessionKind::Coding) => return Err("a coding session needs a project".into()),
             (None, SessionKind::Orchestrator) => {}
         }
+        check_choice([&new.spec.model, &new.spec.effort, &new.spec.context_tier])?;
         let worker = self.worker(&new.worker_id).ok_or("unknown worker")?;
         if !worker.online {
             return Err(format!("worker \"{}\" is offline", worker.name));
@@ -1234,14 +1237,32 @@ impl Hub {
         self.send_to_worker(&session.worker_id, ToWorker::Abort { session_id: session_id.to_owned() })
     }
 
-    pub fn configure(&self, session_id: &str, model: Option<String>, effort: Option<String>, permission_mode: Option<PermissionMode>) -> Result<(), String> {
+    pub fn configure(
+        &self,
+        session_id: &str,
+        model: Option<String>,
+        effort: Option<String>,
+        context_tier: Option<String>,
+        permission_mode: Option<PermissionMode>,
+    ) -> Result<(), String> {
         let session = self.session(session_id).ok_or("unknown session")?;
-        if [&model, &effort].iter().any(|value| value.as_ref().is_some_and(|v| v.len() > 100 || v.chars().any(char::is_control))) {
-            return Err("that is not a model or a reasoning effort".into());
-        }
+        check_choice([&model, &effort, &context_tier])?;
+        // A window the new model lacks would make the switch fail: it gets its default.
+        let context_tier = context_tier.or_else(|| {
+            let (model, tier) = (model.as_deref()?, session.spec.context_tier.as_deref()?);
+            let worker = self.worker(&session.worker_id)?;
+            let offered = worker.info.backends.iter().find(|b| b.name == session.spec.backend)?.models.iter().find(|m| m.id == model)?;
+            (!offered.tiers.iter().any(|t| t.id == tier)).then(String::new)
+        });
         self.send_to_worker(
             &session.worker_id,
-            ToWorker::Configure { session_id: session_id.to_owned(), model: model.clone(), effort: effort.clone(), permission_mode },
+            ToWorker::Configure {
+                session_id: session_id.to_owned(),
+                model: model.clone(),
+                effort: effort.clone(),
+                context_tier: context_tier.clone(),
+                permission_mode,
+            },
         )?;
         self.update_session(session_id, |s| {
             if let Some(model) = model {
@@ -1249,6 +1270,9 @@ impl Hub {
             }
             if let Some(effort) = effort {
                 s.spec.effort = Some(effort).filter(|e| !e.is_empty());
+            }
+            if let Some(tier) = context_tier {
+                s.spec.context_tier = Some(tier).filter(|t| !t.is_empty());
             }
             if let Some(mode) = permission_mode {
                 s.spec.permission_mode = mode;
@@ -1701,6 +1725,15 @@ async fn notifier(hub: std::sync::Weak<Hub>, mut updates: mpsc::UnboundedReceive
             }
         }
     }
+}
+
+/// A model, reasoning effort or context tier is a short plain name; it is
+/// passed on to the agent.
+fn check_choice(values: [&Option<String>; 3]) -> Result<(), String> {
+    if values.iter().any(|value| value.as_ref().is_some_and(|v| v.len() > 100 || v.chars().any(char::is_control))) {
+        return Err("that is not a model, reasoning effort or context window".into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]

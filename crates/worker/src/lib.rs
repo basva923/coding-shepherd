@@ -416,6 +416,8 @@ impl Worker {
                         efforts: vec!["low".into(), "high".into()],
                         context: Some(128_000),
                         cost: Some("free".into()),
+                        // One model with a choice of window, one without.
+                        tiers: if *id == "mock-2" { crate::mock::tiers() } else { Vec::new() },
                     })
                     .collect(),
                 ..Default::default()
@@ -561,8 +563,8 @@ impl Worker {
                 }
             }
             ToWorker::Abort { session_id } => self.to_session(&session_id, Cmd::Abort),
-            ToWorker::Configure { session_id, model, effort, permission_mode } => {
-                self.to_session(&session_id, Cmd::Configure { model, effort, permission_mode })
+            ToWorker::Configure { session_id, model, effort, context_tier, permission_mode } => {
+                self.to_session(&session_id, Cmd::Configure { model, effort, context_tier, permission_mode })
             }
             ToWorker::Permission { session_id, request_id, allow, by } => self.to_session(&session_id, Cmd::Permission { request_id, allow, by }),
             ToWorker::Answer { session_id, request_id, answer } => self.to_session(&session_id, Cmd::Answer { request_id, answer }),

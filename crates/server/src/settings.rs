@@ -25,13 +25,15 @@ pub struct Settings {
     /// ("copilot", "claude"); empty picks the first one that is ready.
     pub shepherd_agent: String,
     pub session_agent: String,
-    /// Model and reasoning effort for new Shepherd conversations; empty
-    /// means the agent's own default.
+    /// Model, reasoning effort and context tier for new Shepherd
+    /// conversations; empty means the agent's own default.
     pub shepherd_model: String,
     pub shepherd_effort: String,
+    pub shepherd_context_tier: String,
     /// The same for new coding sessions, wherever their agent offers them.
     pub session_model: String,
     pub session_effort: String,
+    pub session_context_tier: String,
     /// Always part of Shepherd's instructions.
     pub shepherd_instructions: String,
     /// A Shepherd conversation is compacted when its context grows beyond
@@ -57,8 +59,10 @@ impl Default for Settings {
             session_agent: String::new(),
             shepherd_model: String::new(),
             shepherd_effort: String::new(),
+            shepherd_context_tier: String::new(),
             session_model: String::new(),
             session_effort: String::new(),
+            session_context_tier: String::new(),
             shepherd_instructions: String::new(),
             shepherd_context_limit: 60_000,
             shepherd_may_approve: false,
@@ -84,6 +88,8 @@ impl Settings {
         self.shepherd_effort = short(&self.shepherd_effort, "reasoning effort")?;
         self.session_model = short(&self.session_model, "model")?;
         self.session_effort = short(&self.session_effort, "reasoning effort")?;
+        self.shepherd_context_tier = short(&self.shepherd_context_tier, "context window")?;
+        self.session_context_tier = short(&self.session_context_tier, "context window")?;
         self.shepherd_instructions = self.shepherd_instructions.replace("\r\n", "\n").trim().to_owned();
         if self.shepherd_instructions.len() > MAX_INSTRUCTIONS {
             return Err(format!("the instructions for Shepherd are longer than {} kB; move parts into skills", MAX_INSTRUCTIONS / 1000));
@@ -107,23 +113,24 @@ impl Settings {
         }
     }
 
-    /// Fill in the owner's default model and reasoning effort where the
-    /// caller chose none — but only what this agent actually offers, so a
-    /// default never makes a session fail to start.
+    /// Fill in the owner's default model, reasoning effort and context
+    /// tier where the caller chose none — but only what this agent actually
+    /// offers, so a default never makes a session fail to start.
     pub fn apply_defaults(&self, spec: &mut SessionSpec, backend: Option<&BackendInfo>) {
-        let (model, effort) = match spec.kind {
-            SessionKind::Orchestrator => (&self.shepherd_model, &self.shepherd_effort),
-            SessionKind::Coding => (&self.session_model, &self.session_effort),
+        let (model, effort, tier) = match spec.kind {
+            SessionKind::Orchestrator => (&self.shepherd_model, &self.shepherd_effort, &self.shepherd_context_tier),
+            SessionKind::Coding => (&self.session_model, &self.session_effort, &self.session_context_tier),
         };
         let models = backend.map(|b| b.models.as_slice()).unwrap_or_default();
         if spec.model.is_none() && models.iter().any(|m| &m.id == model) {
             spec.model = Some(model.clone());
         }
-        if spec.effort.is_none() && !effort.is_empty() {
-            let serving = spec.model.as_deref().and_then(|id| models.iter().find(|m| m.id == id)).or(models.first());
-            if serving.is_some_and(|m| m.efforts.iter().any(|e| e == effort)) {
-                spec.effort = Some(effort.clone());
-            }
+        let serving = spec.model.as_deref().and_then(|id| models.iter().find(|m| m.id == id)).or(models.first());
+        if spec.effort.is_none() && serving.is_some_and(|m| m.efforts.iter().any(|e| e == effort)) {
+            spec.effort = Some(effort.clone());
+        }
+        if spec.context_tier.is_none() && serving.is_some_and(|m| m.tiers.iter().any(|t| &t.id == tier)) {
+            spec.context_tier = Some(tier.clone());
         }
     }
 
@@ -133,10 +140,13 @@ impl Settings {
         if (&self.shepherd_agent, &self.session_agent) != (&other.shepherd_agent, &other.session_agent) {
             names.push("default agents");
         }
-        if (&self.shepherd_model, &self.shepherd_effort) != (&other.shepherd_model, &other.shepherd_effort) {
+        if (&self.shepherd_model, &self.shepherd_effort, &self.shepherd_context_tier)
+            != (&other.shepherd_model, &other.shepherd_effort, &other.shepherd_context_tier)
+        {
             names.push("shepherd model");
         }
-        if (&self.session_model, &self.session_effort) != (&other.session_model, &other.session_effort) {
+        if (&self.session_model, &self.session_effort, &self.session_context_tier) != (&other.session_model, &other.session_effort, &other.session_context_tier)
+        {
             names.push("session model");
         }
         if self.shepherd_instructions != other.shepherd_instructions {
@@ -233,13 +243,14 @@ pub fn load(conn: &rusqlite::Connection) -> rusqlite::Result<Option<Vec<u8>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use shepherd_protocol::ModelInfo;
+    use shepherd_protocol::{ContextTier, ModelInfo};
 
     fn backend() -> BackendInfo {
         let model = |id: &str, efforts: &[&str]| ModelInfo {
             id: id.into(),
             name: id.into(),
             efforts: efforts.iter().map(|e| e.to_string()).collect(),
+            tiers: if efforts.is_empty() { Vec::new() } else { ["default", "long_context"].map(|id| ContextTier { id: id.into(), context: None }).to_vec() },
             ..Default::default()
         };
         BackendInfo { name: "copilot".into(), ready: true, models: vec![model("small", &[]), model("large", &["low", "high"])], ..Default::default() }
@@ -250,20 +261,25 @@ mod tests {
         let settings = Settings {
             session_model: "large".into(),
             session_effort: "high".into(),
+            session_context_tier: "long_context".into(),
             shepherd_model: "small".into(),
             shepherd_effort: "high".into(),
+            shepherd_context_tier: "long_context".into(),
             ..Default::default()
         };
         let backend = backend();
 
         let mut spec = SessionSpec::default();
         settings.apply_defaults(&mut spec, Some(&backend));
-        assert_eq!((spec.model.as_deref(), spec.effort.as_deref()), (Some("large"), Some("high")));
+        assert_eq!((spec.model.as_deref(), spec.effort.as_deref(), spec.context_tier.as_deref()), (Some("large"), Some("high"), Some("long_context")));
 
-        // What the caller chose is kept; an effort its model lacks is not forced on it.
+        // What the caller chose is kept; an effort or window its model lacks is not forced on it.
         let mut spec = SessionSpec { model: Some("small".into()), ..Default::default() };
         settings.apply_defaults(&mut spec, Some(&backend));
-        assert_eq!((spec.model.as_deref(), spec.effort.as_deref()), (Some("small"), None));
+        assert_eq!((spec.model.as_deref(), spec.effort.as_deref(), spec.context_tier.as_deref()), (Some("small"), None, None));
+        let mut spec = SessionSpec { context_tier: Some("default".into()), ..Default::default() };
+        settings.apply_defaults(&mut spec, Some(&backend));
+        assert_eq!(spec.context_tier.as_deref(), Some("default"));
         let mut spec = SessionSpec { effort: Some("low".into()), ..Default::default() };
         settings.apply_defaults(&mut spec, Some(&backend));
         assert_eq!((spec.model.as_deref(), spec.effort.as_deref()), (Some("large"), Some("low")));

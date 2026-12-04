@@ -6,6 +6,15 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Choose the context window.** Where GitHub Copilot offers a model with a
+  larger context window (Claude Opus beyond its standard 200k tokens), the
+  window is chosen with the model: when a session starts, in its panel while
+  it runs, with `/window`, and as a default in Settings. Shepherd can start
+  a session with the larger window when you ask for it. The larger window
+  costs more per request.
+
 ### Fixed
 
 - **Wrapped Markdown flows on.** A single line break inside a paragraph no

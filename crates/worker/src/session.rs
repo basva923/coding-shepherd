@@ -146,6 +146,7 @@ pub enum Cmd {
     Configure {
         model: Option<String>,
         effort: Option<String>,
+        context_tier: Option<String>,
         permission_mode: Option<PermissionMode>,
     },
     Permission {
@@ -834,7 +835,7 @@ impl Actor {
                 }
                 None => self.set_state(SessionState::Idle, None),
             },
-            Cmd::Configure { model, effort, permission_mode } => self.configure(model, effort, permission_mode).await,
+            Cmd::Configure { model, effort, context_tier, permission_mode } => self.configure(model, effort, context_tier, permission_mode).await,
             Cmd::Permission { request_id, allow, by } => {
                 let result = match &self.backend {
                     Some(backend) => backend.permission(&request_id, allow, &by).await,
@@ -1256,6 +1257,7 @@ impl Actor {
                     kind: spec.kind,
                     cwd: self.meta.cwd.clone(),
                     auto_approve: spec.permission_mode == PermissionMode::Auto,
+                    long_context: spec.context_tier.as_deref() == Some(crate::mock::LONG_CONTEXT),
                     tool_host: self.shared.tool_host.clone(),
                 };
                 Ok(BackendSession::Mock(crate::mock::MockSession::open(resume, options, self.sink.clone())))
@@ -1414,18 +1416,22 @@ impl Actor {
         }
     }
 
-    async fn configure(&mut self, model: Option<String>, effort: Option<String>, permission_mode: Option<PermissionMode>) {
-        if model.is_some() || effort.is_some() {
+    async fn configure(&mut self, model: Option<String>, effort: Option<String>, context_tier: Option<String>, permission_mode: Option<PermissionMode>) {
+        if model.is_some() || effort.is_some() || context_tier.is_some() {
             if let Some(model) = model {
                 self.meta.spec.model = Some(model);
             }
             if let Some(effort) = effort {
                 self.meta.spec.effort = Some(effort).filter(|e| !e.is_empty());
             }
-            let (model, effort) = (self.meta.spec.model.clone().unwrap_or_default(), self.meta.spec.effort.clone());
+            if let Some(tier) = context_tier {
+                self.meta.spec.context_tier = Some(tier).filter(|t| !t.is_empty());
+            }
+            let spec = &self.meta.spec;
+            let (model, effort, tier) = (spec.model.clone().unwrap_or_default(), spec.effort.clone(), spec.context_tier.clone());
             if let Some(backend) = &self.backend
                 && !model.is_empty()
-                && let Err(e) = backend.set_model(&model, effort.as_deref()).await
+                && let Err(e) = backend.set_model(&model, effort.as_deref(), tier.as_deref()).await
             {
                 self.persist(kind::ERROR, json!({"message": format!("could not switch model: {e}")}));
             }

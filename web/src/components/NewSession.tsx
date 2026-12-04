@@ -6,7 +6,7 @@
 
 import { useMemo, useState } from 'react';
 import { errorMessage } from '../api';
-import { agentLabel, defaultAgent, navigate, sessionPath, shortPath, usePrefs } from '../lib';
+import { agentLabel, defaultAgent, navigate, sessionPath, shortPath, tierLabel, usePrefs } from '../lib';
 import { expandPrompt, fillPrompt, kept } from '../prompts';
 import { createSession, useStore } from '../store';
 import type { Worker } from '../types';
@@ -48,6 +48,7 @@ export function NewSession({ prompt: initialPrompt, project: initialProject, onC
   // `null`: not chosen by hand, so the default for this agent applies.
   const [chosenModel, setModel] = useState<string | null>(null);
   const [chosenEffort, setEffort] = useState<string | null>(null);
+  const [chosenTier, setTier] = useState<string | null>(null);
   const [worktree, setWorktree] = useState(false);
   const [ask, setAsk] = useState(false);
   const [title, setTitle] = useState('');
@@ -62,6 +63,10 @@ export function NewSession({ prompt: initialPrompt, project: initialProject, onC
   const model = chosenModel !== null && models.some((m) => m.id === chosenModel) ? chosenModel : (models.find((m) => m.id === defaults.session_model)?.id ?? models[0]?.id ?? '');
   const efforts = models.find((m) => m.id === model)?.efforts ?? [];
   const effort = chosenEffort !== null && (chosenEffort === '' || efforts.includes(chosenEffort)) ? chosenEffort : efforts.includes(defaults.session_effort) ? defaults.session_effort : '';
+  // The context window: one the model offers, your default, else the model's own.
+  const tiers = models.find((m) => m.id === model)?.tiers ?? [];
+  const offers = (id: string | null) => id !== null && tiers.some((t) => t.id === id);
+  const tier = offers(chosenTier) ? chosenTier! : offers(defaults.session_context_tier) ? defaults.session_context_tier : (tiers[0]?.id ?? '');
 
   const create = async () => {
     setBusy(true);
@@ -73,6 +78,7 @@ export function NewSession({ prompt: initialPrompt, project: initialProject, onC
         backend: activeBackend?.name,
         model: model || undefined,
         effort: effort || undefined,
+        context_tier: tier || undefined,
         permission_mode: ask ? 'ask' : 'auto',
         // What is sent is what this dialog showed: the server adds nothing.
         defaults: false,
@@ -193,6 +199,7 @@ export function NewSession({ prompt: initialPrompt, project: initialProject, onC
               onChange={(event) => {
                 setModel(event.target.value);
                 setEffort(null);
+                setTier(null);
               }}
             >
               {models.length === 0 && <option value="">The agent's default</option>}
@@ -214,6 +221,17 @@ export function NewSession({ prompt: initialPrompt, project: initialProject, onC
               ))}
             </select>
           </Field>
+          {tiers.length > 0 && (
+            <Field label="Context window">
+              <select value={tier} onChange={(event) => setTier(event.target.value)}>
+                {tiers.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {tierLabel(t)}
+                  </option>
+                ))}
+              </select>
+            </Field>
+          )}
         </div>
 
         <button type="button" className="link" style={{ alignSelf: 'flex-start' }} aria-expanded={options} onClick={() => setOptions(!options)}>
@@ -229,6 +247,7 @@ export function NewSession({ prompt: initialPrompt, project: initialProject, onC
                     setBackend(event.target.value);
                     setModel(null);
                     setEffort(null);
+                    setTier(null);
                   }}
                 >
                   {backends.map((b) => (

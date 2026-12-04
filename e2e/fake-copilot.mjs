@@ -4,7 +4,9 @@
 // (1.0.117) was seen to: without `enableConfigDiscovery` only the person's own
 // servers are there; with it also the built-in one, and the repository's in a
 // folder that is trusted. A message is answered with the servers the session
-// has. Nothing is started and no credits are spent.
+// has. One model offers a long-context tier (shaped as 1.0.119 lists it);
+// a session reports the context window of the tier it runs with. Nothing is
+// started and no credits are spent.
 //
 // COPILOT_HOME holds its state: config.json with the trusted folders.
 
@@ -20,6 +22,9 @@ const configFile = path.join(process.env.COPILOT_HOME, 'config.json');
 const trusted = () => (fs.existsSync(configFile) ? JSON.parse(fs.readFileSync(configFile, 'utf8')).trustedFolders : []);
 const isTrusted = (dir) => trusted().some((root) => dir === root || dir.startsWith(`${root}/`));
 const sessions = new Map();
+const tiers = new Map();
+// The windows of `big`: its prompt budgets plus its output budget.
+const window = (tier) => (tier === 'long_context' ? 936_000 : 200_000) + 64_000;
 
 const write = (message) => {
   const body = Buffer.from(JSON.stringify({ jsonrpc: '2.0', ...message }));
@@ -28,7 +33,8 @@ const write = (message) => {
 };
 const emit = (sessionId, type, data) => write({ method: 'session.event', params: { sessionId, event: { type, data } } });
 
-function open({ sessionId, workingDirectory, enableConfigDiscovery }) {
+function open({ sessionId, workingDirectory, enableConfigDiscovery, contextTier }) {
+  tiers.set(sessionId, contextTier ?? 'default');
   const servers = ['mine'];
   if (enableConfigDiscovery) servers.push('github-mcp-server');
   const file = path.join(workingDirectory, '.mcp.json');
@@ -44,7 +50,23 @@ function open({ sessionId, workingDirectory, enableConfigDiscovery }) {
 const methods = {
   'status.get': () => ({ version: '1.0.117', protocolVersion: 4 }),
   'auth.getStatus': () => ({ isAuthenticated: true, login: 'tester' }),
-  'models.list': () => ({ models: [{ id: 'auto', name: 'Auto' }] }),
+  'models.list': () => ({
+    models: [
+      { id: 'auto', name: 'Auto' },
+      {
+        id: 'big',
+        name: 'Big',
+        capabilities: { limits: { max_context_window_tokens: 264_000, max_output_tokens: 64_000 } },
+        billing: { multiplier: 3, tokenPrices: { maxPromptTokens: 200_000, longContext: { maxPromptTokens: 936_000 } } },
+      },
+    ],
+  }),
+  'session.model.switchTo': ({ sessionId, modelId, contextTier }) => {
+    // Left out, the tier goes back to the model's default.
+    tiers.set(sessionId, contextTier ?? 'default');
+    emit(sessionId, 'session.model_change', { newModel: modelId });
+    return {};
+  },
   'session.create': open,
   'session.resume': open,
   'session.destroy': ({ sessionId }) => ({ success: sessions.delete(sessionId) }),
@@ -64,6 +86,7 @@ const methods = {
     const blobs = attachments.filter((a) => a.type === 'blob').map((a) => `${a.displayName}: ${a.mimeType}, ${Buffer.from(a.data ?? '', 'base64').length} bytes`);
     const seen = blobs.length ? ` [with ${blobs.length} attachment${blobs.length === 1 ? '' : 's'}: ${blobs.join('; ')}]` : '';
     const reply = () => {
+      emit(sessionId, 'session.usage_info', { currentTokens: 5000, tokenLimit: window(tiers.get(sessionId)) });
       emit(sessionId, 'assistant.message', { messageId: `m${Date.now()}`, content: `Copilot heard: ${prompt.split('\n')[0]}${seen} (servers: ${servers.join(', ')})` });
       emit(sessionId, 'session.idle', {});
     };

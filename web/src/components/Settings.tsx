@@ -4,7 +4,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { api, errorMessage } from '../api';
-import { KNOWN_AGENTS, agentLabel, navigate, setPrefs, usePrefs, type Prefs } from '../lib';
+import { KNOWN_AGENTS, agentLabel, navigate, setPrefs, tierLabel, usePrefs, type Prefs } from '../lib';
 import { Markdown } from '../markdown';
 import { attempt, notificationsEnabled, notify, refreshVoice, setDefaults, setNotifications, setTimezone, signOut, useStore } from '../store';
 import type { ModelInfo, ProxySettings, ServerSettings, UpdateStatus, Worker } from '../types';
@@ -179,6 +179,7 @@ interface Choice {
   agent: string;
   model: string;
   effort: string;
+  tier: string;
 }
 
 function ModelPair({
@@ -199,16 +200,19 @@ function ModelPair({
   choice: Choice;
   onChange: (choice: Choice) => void;
 }) {
-  const { agent, model, effort } = choice;
+  const { agent, model, effort, tier } = choice;
   const models = modelsOf(workers, agent);
   // A stored default stays selectable even while no worker that offers it is connected.
   const options = model && !models.some((m) => m.id === model) ? [{ id: model, name: `${model} (not offered right now)` } as ModelInfo, ...models] : models;
   const efforts = models.find((m) => m.id === model)?.efforts ?? (model ? [] : [...new Set(models.flatMap((m) => m.efforts ?? []))]);
   const effortOptions = effort && !efforts.includes(effort) ? [effort, ...efforts] : efforts;
+  // Without a model, the windows of any model; named, as their sizes differ.
+  const tiers = models.find((m) => m.id === model)?.tiers ?? (model ? [] : [...new Set(models.flatMap((m) => (m.tiers ?? []).map((t) => t.id)))].map((id) => ({ id })));
+  const tierOptions = tier && !tiers.some((t) => t.id === tier) ? [{ id: tier }, ...tiers] : tiers;
   return (
     <FieldGroup label={label} hint={hint}>
       <div className="form-grid">
-        <select aria-label={`${label}: agent`} value={agent} onChange={(event) => onChange({ agent: event.target.value, model: '', effort: '' })}>
+        <select aria-label={`${label}: agent`} value={agent} onChange={(event) => onChange({ agent: event.target.value, model: '', effort: '', tier: '' })}>
           <option value="">The first agent that is ready</option>
           {agentChoices(agents, agent).map((name) => (
             <option key={name} value={name}>
@@ -217,7 +221,7 @@ function ModelPair({
             </option>
           ))}
         </select>
-        <select aria-label={`${label}: model`} value={model} onChange={(event) => onChange({ agent, model: event.target.value, effort: '' })}>
+        <select aria-label={`${label}: model`} value={model} onChange={(event) => onChange({ agent, model: event.target.value, effort: '', tier: '' })}>
           <option value="">The agent's default model</option>
           {options.map((m) => (
             <option key={m.id} value={m.id}>
@@ -226,7 +230,7 @@ function ModelPair({
             </option>
           ))}
         </select>
-        <select aria-label={`${label}: reasoning`} value={effort} disabled={effortOptions.length === 0} onChange={(event) => onChange({ agent, model, effort: event.target.value })}>
+        <select aria-label={`${label}: reasoning`} value={effort} disabled={effortOptions.length === 0} onChange={(event) => onChange({ agent, model, effort: event.target.value, tier })}>
           <option value="">{effortOptions.length === 0 ? 'Reasoning is not adjustable' : "The model's default reasoning"}</option>
           {effortOptions.map((e) => (
             <option key={e} value={e}>
@@ -234,6 +238,16 @@ function ModelPair({
             </option>
           ))}
         </select>
+        {tierOptions.length > 0 && (
+          <select aria-label={`${label}: context window`} value={tier} onChange={(event) => onChange({ agent, model, effort, tier: event.target.value })}>
+            <option value="">The model's default context window</option>
+            {tierOptions.map((t) => (
+              <option key={t.id} value={t.id}>
+                {tierLabel(t)} context window
+              </option>
+            ))}
+          </select>
+        )}
       </div>
     </FieldGroup>
   );
@@ -333,7 +347,16 @@ function ServerSettingsCards() {
       void save(card, fields);
     },
   });
-  const modelFields: (keyof ServerSettings)[] = ['session_agent', 'session_model', 'session_effort', 'shepherd_agent', 'shepherd_model', 'shepherd_effort'];
+  const modelFields: (keyof ServerSettings)[] = [
+    'session_agent',
+    'session_model',
+    'session_effort',
+    'session_context_tier',
+    'shepherd_agent',
+    'shepherd_model',
+    'shepherd_effort',
+    'shepherd_context_tier',
+  ];
   const shepherdFields: (keyof ServerSettings)[] = ['shepherd_instructions', 'shepherd_context_limit', 'shepherd_may_approve'];
   const environment = loaded.proxy_environment;
 
@@ -343,7 +366,7 @@ function ServerSettingsCards() {
         <h2>
           <Icon name="tune" /> Models
         </h2>
-        <p className="muted">What new conversations start with: the agent (GitHub Copilot or Claude Code), its model and how hard it reasons. Where the chosen agent is not ready, the first agent that is takes over. A session's own model and reasoning can still be chosen when it starts and changed while it runs; its agent stays the one it started with.</p>
+        <p className="muted">What new conversations start with: the agent (GitHub Copilot or Claude Code), its model, how hard it reasons and, where the model offers more than one, the size of its context window. Where the chosen agent is not ready, the first agent that is takes over. A session's own model, reasoning and context window can still be chosen when it starts and changed while it runs; its agent stays the one it started with.</p>
         <form {...form('models', modelFields)}>
           <ModelPair
             label="Coding sessions"
@@ -351,8 +374,8 @@ function ServerSettingsCards() {
             agents={agentsOf(sessionWorkers)}
             absent="on no worker online now"
             workers={sessionWorkers}
-            choice={{ agent: draft.session_agent, model: draft.session_model, effort: draft.session_effort }}
-            onChange={(c) => edit({ session_agent: c.agent, session_model: c.model, session_effort: c.effort })}
+            choice={{ agent: draft.session_agent, model: draft.session_model, effort: draft.session_effort, tier: draft.session_context_tier }}
+            onChange={(c) => edit({ session_agent: c.agent, session_model: c.model, session_effort: c.effort, session_context_tier: c.tier })}
           />
           <ModelPair
             label="Shepherd"
@@ -360,8 +383,8 @@ function ServerSettingsCards() {
             agents={agentsOf(shepherdWorkers)}
             absent="not installed on this server"
             workers={shepherdWorkers}
-            choice={{ agent: draft.shepherd_agent, model: draft.shepherd_model, effort: draft.shepherd_effort }}
-            onChange={(c) => edit({ shepherd_agent: c.agent, shepherd_model: c.model, shepherd_effort: c.effort })}
+            choice={{ agent: draft.shepherd_agent, model: draft.shepherd_model, effort: draft.shepherd_effort, tier: draft.shepherd_context_tier }}
+            onChange={(c) => edit({ shepherd_agent: c.agent, shepherd_model: c.model, shepherd_effort: c.effort, shepherd_context_tier: c.tier })}
           />
           {footer('models', modelFields)}
         </form>

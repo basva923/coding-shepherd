@@ -12,6 +12,8 @@ export interface SessionSpec {
   cwd: string;
   model?: string;
   effort?: string;
+  /** One of the model's `tiers`; absent = the model's own default. */
+  context_tier?: string;
   permission_mode: PermissionMode;
   worktree?: { branch?: string; base?: string };
   title?: string;
@@ -97,6 +99,16 @@ export interface ModelInfo {
   efforts?: string[];
   context?: number;
   cost?: string;
+  /** Context windows to choose from, the model's default first; absent when there is one. */
+  tiers?: ContextTier[];
+}
+
+/** One context window a model can run with. */
+export interface ContextTier {
+  /** What the agent calls it: 'default', 'long_context'. */
+  id: string;
+  /** Its size in tokens, when the agent says. */
+  context?: number;
 }
 
 export interface BackendInfo {
@@ -253,15 +265,17 @@ export interface UpdateStatus {
   changelog: string;
 }
 
-/** The model and reasoning effort new conversations start with ('' = the agent's own default). */
+/** The model, reasoning effort and context window new conversations start with ('' = the agent's own default). */
 export interface Defaults {
   /** The agent new Shepherd conversations and coding sessions run on; '' = the first that is ready. */
   shepherd_agent: string;
   session_agent: string;
   shepherd_model: string;
   shepherd_effort: string;
+  shepherd_context_tier: string;
   session_model: string;
   session_effort: string;
+  session_context_tier: string;
 }
 
 export interface ProxySettings {

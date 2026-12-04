@@ -14,7 +14,8 @@ here has an end-to-end test (named in brackets; `smoke` is
   Shepherd follows report to whichever is open [shepherd, smoke].
 - Tools: list projects, list workers and their models, find folders and add
   one as a project, start a session in a project (optionally in its own git
-  worktree, with a chosen agent, model and reasoning effort), message or
+  worktree, with a chosen agent, model, reasoning effort and context
+  window), message or
   steer a session, read how it ended or its
   transcript, wait for it, stop it, read its diff, search all transcripts,
   follow a session it did not start, archive sessions you are done with,
@@ -56,8 +57,10 @@ here has an end-to-end test (named in brackets; `smoke` is
 - Start one by saying what to do and in which project; the project used
   last, or the one the lists show, is offered, and a new project can be
   added from the dialog. The model and its reasoning effort are shown, set
-  to your defaults; agent, own git worktree, approvals and name are optional
-  [session, projects, settings].
+  to your defaults, and the size of its context window where the model
+  offers more than one (GitHub Copilot's long-context tier); agent, own git
+  worktree, approvals and name are optional [session, projects, settings,
+  context, copilot].
 - Live trace: messages, reasoning, tool calls with output, approvals,
   questions, errors, notes; long runs of tool calls fold; a full-trace mode
   shows every stored event; what the agent is thinking streams in where it
@@ -98,7 +101,8 @@ here has an end-to-end test (named in brackets; `smoke` is
 - **Side questions** (`/ask`): answered from a copy of the conversation, so
   neither question nor answer becomes part of what the agent remembers;
   possible while the agent works [session, smoke].
-- Change model, reasoning effort and permission mode at any time; rename;
+- Change model, reasoning effort, context window and permission mode at any
+  time; rename;
   archive and restore; delete [session, smoke].
 - **Archive what is done** in one step: from a session's row in the
   navigation or its tile on the board, with `e` (then on to the next
@@ -130,7 +134,7 @@ here has an end-to-end test (named in brackets; `smoke` is
 - Slash commands from one menu, with keyboard selection and completion
   [commands]:
   - the app's: `/help`, `/ask`, `/new`, `/stop`, `/steer`, `/queue`,
-    `/model`, `/effort`, `/auto`, `/confirm`, `/rename`, `/chat`, `/files`,
+    `/model`, `/effort`, `/window`, `/auto`, `/confirm`, `/rename`, `/chat`, `/files`,
     `/changes`, `/trace`, `/voice`, `/archive`, `/delete`, `/shepherd`,
     `/board`, `/projects`, `/routines`, `/workers`, `/skills`, `/spending`,
     `/shortcuts`, `/settings`;
@@ -433,8 +437,9 @@ here has an end-to-end test (named in brackets; `smoke` is
 
 ## Settings
 
-- Default agent (GitHub Copilot or Claude Code, always offered), model and
-  reasoning effort for coding sessions and for Shepherd. A conversation
+- Default agent (GitHub Copilot or Claude Code, always offered), model,
+  reasoning effort and context window for coding sessions and for
+  Shepherd; a default window is used where the model offers it [context]. A conversation
   keeps the agent it started with [settings, smoke, claude].
 - Shepherd's standing instructions, context limit, and whether it may
   approve tool requests [settings, smoke].

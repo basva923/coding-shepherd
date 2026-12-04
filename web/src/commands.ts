@@ -12,7 +12,7 @@
 // command of the agent, which they chose to name it after.
 
 import { api } from './api';
-import { navigate, sessionPath, type SessionView } from './lib';
+import { navigate, sessionPath, tierLabel, type SessionView } from './lib';
 import { expandPrompt, kept, summary, takesInput, type KeptPrompt } from './prompts';
 import { parseShell, type MenuEntry } from './slash';
 import { archiveSessions, deleteSession, getState, notify, patchSession } from './store';
@@ -87,6 +87,24 @@ export const appCommands: AppCommand[] = [
         return;
       }
       return configure(c.session, { model, effort });
+    },
+  },
+  {
+    // Not `/context`: the agents have their own, which shows what is in it.
+    name: 'window',
+    hint: 'size',
+    description: 'Choose the size of the context window',
+    run: (c, input) => {
+      const model = c.session.spec.model ?? models(c)[0]?.id;
+      const tiers = models(c).find((m) => m.id === model)?.tiers ?? [];
+      // By its name or its size: `long_context`, `1m`, `1M tokens`.
+      const wanted = input.trim().toLowerCase();
+      const tier = tiers.find((t) => t.id === wanted || tierLabel(t).toLowerCase() === wanted || tierLabel(t).toLowerCase() === `${wanted} tokens`);
+      if (!tier) {
+        notify('info', tiers.length ? `Context windows: ${tiers.map((t) => `${t.id} (${tierLabel(t)})`).join(', ')}` : 'This model has one context window.');
+        return;
+      }
+      return configure(c.session, { model, context_tier: tier.id });
     },
   },
   { name: 'auto', description: 'Let the agent run tools without asking', codingOnly: true, run: (c) => configure(c.session, { permission_mode: 'auto' }) },

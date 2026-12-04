@@ -1,12 +1,21 @@
 // Formatting helpers and the hash router.
 
 import { useEffect, useState, useSyncExternalStore } from 'react';
-import type { Session, SessionState } from './types';
+import type { ContextTier, Session, SessionState } from './types';
 
 export function compact(n: number): string {
   if (n < 1000) return String(n);
   if (n < 1_000_000) return `${(n / 1000).toFixed(n < 10_000 ? 1 : 0)}k`;
   return `${(n / 1_000_000).toFixed(n < 10_000_000 ? 2 : 1)}M`;
+}
+
+/** A context window in a picker: its size where the agent says, otherwise its name. */
+export function tierLabel(tier: ContextTier): string {
+  if (tier.context) {
+    const size = tier.context >= 1_000_000 ? `${+(tier.context / 1_000_000).toFixed(2)}M` : `${Math.round(tier.context / 1000)}k`;
+    return `${size} tokens`;
+  }
+  return ({ default: 'Standard', long_context: 'Long context' } as Record<string, string>)[tier.id] ?? tier.id;
 }
 
 /** What an agent (a worker's backend) is called. */

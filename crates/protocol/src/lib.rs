@@ -269,6 +269,10 @@ pub struct SessionSpec {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// The context window the model runs with, one of its
+    /// [`ModelInfo::tiers`]; absent = the model's own default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_tier: Option<String>,
     #[serde(default)]
     pub permission_mode: PermissionMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -321,6 +325,20 @@ pub struct ModelInfo {
     /// Free-form cost hint for the picker ("1x", "low", …).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost: Option<String>,
+    /// Context windows to choose from, the model's default first; empty
+    /// when the model has just the one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tiers: Vec<ContextTier>,
+}
+
+/// One context window a model can run with.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct ContextTier {
+    /// What the agent calls it (`"default"`, `"long_context"`).
+    pub id: String,
+    /// Its size in tokens, when the agent says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -548,6 +566,8 @@ pub enum ToWorker {
         model: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         effort: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context_tier: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         permission_mode: Option<PermissionMode>,
     },

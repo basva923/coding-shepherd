@@ -21,7 +21,7 @@
 //! As an orchestrator it follows simple instructions by calling the real
 //! orchestration tools, so the whole chain can be tested end to end:
 //! `list workers`, `list sessions`,
-//! `[on <worker>] [in <dir>] [model <id>] [effort <level>] start: <task>`,
+//! `[on <worker>] [in <dir>] [model <id>] [effort <level>] [context <tier>] start: <task>`,
 //! `tell <session>: <message>`, `stop <session>`, `diff <session>`,
 //! `approve <session>: <request id>`, `use skill <name>`, `list routines`,
 //! `routine <name> in <project> at <cron schedule>: <prompt>`,
@@ -29,7 +29,7 @@
 
 use crate::backend::{BackendEvent, EventSink, Picture, ToolHost};
 use serde_json::{Value, json};
-use shepherd_protocol::{CommandInfo, Delivery, SessionKind, SessionState, kind};
+use shepherd_protocol::{CommandInfo, ContextTier, Delivery, SessionKind, SessionState, kind};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -41,6 +41,7 @@ struct Shared {
     cwd: String,
     sink: EventSink,
     auto_approve: AtomicBool,
+    long_context: AtomicBool,
     counter: AtomicU64,
     turns: AtomicU64,
     /// Turns that were asked to say what they cost.
@@ -67,7 +68,16 @@ pub struct MockOptions {
     pub kind: SessionKind,
     pub cwd: String,
     pub auto_approve: bool,
+    /// Runs with the larger of [`tiers`].
+    pub long_context: bool,
     pub tool_host: Option<Arc<dyn ToolHost>>,
+}
+
+pub const LONG_CONTEXT: &str = "long_context";
+
+/// The context windows a mock model can offer, as Copilot names them.
+pub fn tiers() -> Vec<ContextTier> {
+    vec![ContextTier { id: "default".into(), context: Some(128_000) }, ContextTier { id: LONG_CONTEXT.into(), context: Some(1_000_000) }]
 }
 
 impl MockSession {
@@ -79,6 +89,7 @@ impl MockSession {
             cwd: options.cwd,
             sink,
             auto_approve: AtomicBool::new(options.auto_approve),
+            long_context: AtomicBool::new(options.long_context),
             counter: AtomicU64::new(0),
             turns: AtomicU64::new(0),
             invoiced: AtomicU64::new(0),
@@ -181,7 +192,8 @@ impl MockSession {
         Ok(())
     }
 
-    pub async fn set_model(&self, model: &str, _effort: Option<&str>) -> Result<(), String> {
+    pub async fn set_model(&self, model: &str, _effort: Option<&str>, tier: Option<&str>) -> Result<(), String> {
+        self.shared.long_context.store(tier == Some(LONG_CONTEXT), Ordering::SeqCst);
         self.shared.persist(kind::MODEL, json!({"model": model}));
         Ok(())
     }
@@ -250,14 +262,15 @@ fn parse_instruction(prompt: &str) -> Instruction {
     if let Some(at) = lower.find("start:") {
         // A scripted orchestrator starts scripted sessions: no credits spent.
         let mut args = json!({"prompt": text[at + 6..].trim(), "agent": "mock"});
-        // `in <project>`, `model <id>` and `effort <level>` may precede
-        // `start:`, in any order.
+        // `in <project>`, `model <id>`, `effort <level>` and `context <tier>`
+        // may precede `start:`, in any order.
         let mut words = text[..at].split_whitespace();
         while let Some(word) = words.next() {
             match (word.to_lowercase().as_str(), words.clone().next()) {
                 ("in", Some(project)) => args["project"] = json!(project),
                 ("model", Some(model)) => args["model"] = json!(model),
                 ("effort", Some(effort)) => args["effort"] = json!(effort),
+                ("context", Some(tier)) => args["context_tier"] = json!(tier),
                 _ => continue,
             }
             words.next();
@@ -418,7 +431,8 @@ impl Shared {
     }
 
     async fn turn(&self, prompt: &str) -> Result<(), String> {
-        self.live(kind::CONTEXT, json!({"tokens": 4200 + prompt.len() as u64 * 3, "limit": 128000}));
+        let limit = if self.long_context.load(Ordering::SeqCst) { 1_000_000 } else { 128_000 };
+        self.live(kind::CONTEXT, json!({"tokens": 4200 + prompt.len() as u64 * 3, "limit": limit}));
         if let Some((host, session_id)) = self.tools.as_ref() {
             return self.orchestrate(host, session_id, prompt).await;
         }

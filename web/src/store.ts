@@ -84,7 +84,7 @@ let state: State = {
   sessions: {},
   traces: {},
   voice: { available: false, state: 'off' },
-  defaults: { shepherd_agent: '', session_agent: '', shepherd_model: '', shepherd_effort: '', session_model: '', session_effort: '' },
+  defaults: { shepherd_agent: '', session_agent: '', shepherd_model: '', shepherd_effort: '', shepherd_context_tier: '', session_model: '', session_effort: '', session_context_tier: '' },
   connection: 'connecting',
   notices: [],
 };
@@ -671,7 +671,18 @@ function applyBootstrap(boot: Bootstrap) {
 
 /** Apply defaults the server just stored, without waiting for the next reload. */
 export function setDefaults(defaults: Defaults) {
-  set({ defaults: { shepherd_agent: defaults.shepherd_agent, session_agent: defaults.session_agent, shepherd_model: defaults.shepherd_model, shepherd_effort: defaults.shepherd_effort, session_model: defaults.session_model, session_effort: defaults.session_effort } });
+  set({
+    defaults: {
+      shepherd_agent: defaults.shepherd_agent,
+      session_agent: defaults.session_agent,
+      shepherd_model: defaults.shepherd_model,
+      shepherd_effort: defaults.shepherd_effort,
+      shepherd_context_tier: defaults.shepherd_context_tier,
+      session_model: defaults.session_model,
+      session_effort: defaults.session_effort,
+      session_context_tier: defaults.session_context_tier,
+    },
+  });
 }
 
 export async function refreshVoice() {

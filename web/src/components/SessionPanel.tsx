@@ -6,7 +6,7 @@
 
 import { useEffect, useState } from 'react';
 import { api } from '../api';
-import { agentLabel, compact, costLabel, navigate, sessionPath, shortPath, stateLabel, type SessionView } from '../lib';
+import { agentLabel, compact, costLabel, navigate, sessionPath, shortPath, stateLabel, tierLabel, type SessionView } from '../lib';
 import { attempt, deleteSession, patchSession, useStore } from '../store';
 import type { Session, Worker } from '../types';
 import { Button, IconButton, Segmented, StateDot, Switch, type IconName } from '../ui';
@@ -63,6 +63,9 @@ function ModelControls({ session, worker }: { session: Session; worker?: Worker 
   const models = backend?.models ?? [];
   const selected = session.spec.model ?? models[0]?.id ?? '';
   const efforts = models.find((m) => m.id === selected)?.efforts ?? [];
+  const tiers = models.find((m) => m.id === selected)?.tiers ?? [];
+  // Always an explicit choice: "the default" would be ambiguous once switched.
+  const tier = tiers.some((t) => t.id === session.spec.context_tier) ? session.spec.context_tier! : (tiers[0]?.id ?? '');
   const serving = session.model && session.model !== selected ? session.model : '';
   const configure = (patch: object) => attempt(() => api.post(`/api/sessions/${session.id}/config`, patch));
   return (
@@ -92,6 +95,20 @@ function ModelControls({ session, worker }: { session: Session; worker?: Worker 
               {efforts.map((effort) => (
                 <option key={effort} value={effort}>
                   {effort}
+                </option>
+              ))}
+            </select>
+          </dd>
+        </>
+      )}
+      {tiers.length > 0 && (
+        <>
+          <dt>Context</dt>
+          <dd>
+            <select className="dense" aria-label="Context window" value={tier} onChange={(event) => configure({ model: selected, context_tier: event.target.value })} disabled={!worker?.online}>
+              {tiers.map((t) => (
+                <option key={t.id} value={t.id}>
+                  {tierLabel(t)}
                 </option>
               ))}
             </select>

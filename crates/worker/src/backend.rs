@@ -136,11 +136,12 @@ impl BackendSession {
         }
     }
 
-    pub async fn set_model(&self, model: &str, effort: Option<&str>) -> Result<(), String> {
+    pub async fn set_model(&self, model: &str, effort: Option<&str>, tier: Option<&str>) -> Result<(), String> {
         match self {
-            Self::Copilot(s) => s.set_model(model, effort).await,
+            Self::Copilot(s) => s.set_model(model, effort, tier).await,
+            // Claude Code has no tiers: a larger window is a model of its own.
             Self::Claude(s) => s.set_model(model, effort).await,
-            Self::Mock(s) => s.set_model(model, effort).await,
+            Self::Mock(s) => s.set_model(model, effort, tier).await,
         }
     }
 

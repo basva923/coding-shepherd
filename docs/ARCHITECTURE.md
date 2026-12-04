@@ -220,6 +220,19 @@ ask another server for anything.
   the agent it started with: agents cannot take over each other's
   conversation state, so switching mid-conversation would silently drop
   context.
+- **Context windows are a choice of the model, not a model.** Copilot runs
+  some models (Claude Opus among them) with a standard window unless a
+  session asks for its long-context tier (`contextTier`), which is priced
+  apart. A model in a worker's list carries its `tiers`, default first, with
+  their sizes as Copilot publishes them (`billing.tokenPrices.longContext`:
+  prompt budget plus output budget); a session's spec carries the one it
+  runs with, and `set_model` passes it on every switch, because a switch
+  without it falls back to the default. The session panel always sends an
+  explicit tier for that reason. Switching to a model without the tier
+  clears it in the hub, for every client at once, so the switch does not
+  fail. Claude Code has no tiers: its larger window is a model of its own
+  (`[1m]`). The context meter takes its limit from the agent while it runs,
+  so it shows the window the session really has.
 - **One worker per machine.** It keeps its identity in
   `~/.config/shepherd-worker` and its session records in
   `~/.local/state/shepherd-worker`, and runs as one systemd user unit,

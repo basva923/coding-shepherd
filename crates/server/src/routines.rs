@@ -347,6 +347,7 @@ impl Routines {
                 cwd: String::new(),
                 model: None,
                 effort: None,
+                context_tier: None,
                 // Nobody is there to approve: a routine works unattended.
                 permission_mode: PermissionMode::Auto,
                 worktree: routine.worktree.then(WorktreeSpec::default),

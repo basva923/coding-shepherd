@@ -24,7 +24,7 @@ use crate::hub::{Hub, LOCAL_WORKER, NewSession, WorkerView};
 use crate::store::{SessionRow, WorkerRow};
 use serde_json::{Value, json};
 use shepherd_protocol::{
-    Delivery, DiffMode, Event, PatchRequest, PermissionMode, SessionKind, SessionSpec, SessionState, ToWorker, WorktreeSpec, kind, now_ms,
+    Delivery, DiffMode, Event, ModelInfo, PatchRequest, PermissionMode, SessionKind, SessionSpec, SessionState, ToWorker, WorktreeSpec, kind, now_ms,
 };
 use shepherd_worker::{BoxFuture, ToolDef, ToolHost, ToolResult, Worker, WorkerOptions};
 use std::collections::HashSet;
@@ -85,15 +85,16 @@ pub fn instructions() -> String {
     text
 }
 
+/// The model a conversation runs on, as its caller chose it; what is left
+/// out is the owner's default, or else the agent's.
+pub struct Choice {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub context_tier: Option<String>,
+}
+
 /// Build the parameters for a new orchestrator conversation.
-pub fn new_orchestrator_session(
-    backend: &str,
-    model: Option<String>,
-    effort: Option<String>,
-    title: Option<String>,
-    prompt: Option<String>,
-    source: &str,
-) -> Result<NewSession, String> {
+pub fn new_orchestrator_session(backend: &str, choice: Choice, title: Option<String>, prompt: Option<String>, source: &str) -> Result<NewSession, String> {
     let dir = app().config.data_dir.join("orchestrator");
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     Ok(NewSession {
@@ -103,8 +104,9 @@ pub fn new_orchestrator_session(
             kind: SessionKind::Orchestrator,
             backend: backend.to_owned(),
             cwd: dir.to_string_lossy().into_owned(),
-            model: model.filter(|m| !m.is_empty()),
-            effort: effort.filter(|e| !e.is_empty()),
+            model: choice.model.filter(|m| !m.is_empty()),
+            effort: choice.effort.filter(|e| !e.is_empty()),
+            context_tier: choice.context_tier.filter(|t| !t.is_empty()),
             permission_mode: PermissionMode::Auto,
             worktree: None,
             system_prompt: None,
@@ -238,6 +240,7 @@ fn tool_list() -> Vec<ToolDef> {
                 "title": {"type": "string", "description": "A few words naming the outcome."},
                 "model": {"type": "string", "description": "Only when the user asked for one (see list_workers with `worker`)."},
                 "effort": {"type": "string", "description": "Reasoning effort, only when the user asked for one."},
+                "context_tier": {"type": "string", "description": "Context window (`long_context` for the larger one), only when the user asked for one."},
                 "agent": {"type": "string", "description": "Only when the user asked for a particular agent."},
                 "isolate_worktree": {"type": "boolean", "description": "Its own git worktree and branch."},
                 "ask_permission": {"type": "boolean", "description": "The agent asks before it runs tools."},
@@ -499,6 +502,29 @@ fn transcript_line(event: &Event) -> Option<String> {
     })
 }
 
+/// `id [effort: low, high] [context_tier: default (200K), long_context (1M)]`
+fn describe_model(model: &ModelInfo) -> String {
+    let mut text = model.id.clone();
+    if !model.efforts.is_empty() {
+        text += &format!(" [effort: {}]", model.efforts.join(", "));
+    }
+    if !model.tiers.is_empty() {
+        let tiers: Vec<String> =
+            model.tiers.iter().map(|t| t.context.map(|tokens| format!("{} ({})", t.id, tokens_short(tokens))).unwrap_or_else(|| t.id.clone())).collect();
+        text += &format!(" [context_tier: {}]", tiers.join(", "));
+    }
+    text
+}
+
+/// 200000 → "200K", 1000000 → "1M".
+fn tokens_short(tokens: u64) -> String {
+    match tokens {
+        t if t >= 1_000_000 && t % 100_000 == 0 => format!("{}M", (t as f64 / 1e6)),
+        t if t >= 1_000_000 => format!("{:.1}M", t as f64 / 1e6),
+        t => format!("{}K", t / 1000),
+    }
+}
+
 fn describe_worker(hub: &Hub, worker: &WorkerView) -> String {
     let projects: Vec<String> = hub.projects().into_iter().filter(|p| p.worker_id == worker.id).map(|p| p.name).take(40).collect();
     let agents: Vec<String> = worker
@@ -506,8 +532,7 @@ fn describe_worker(hub: &Hub, worker: &WorkerView) -> String {
         .backends
         .iter()
         .map(|b| {
-            let models: Vec<String> =
-                b.models.iter().map(|m| if m.efforts.is_empty() { m.id.clone() } else { format!("{} [effort: {}]", m.id, m.efforts.join(", ")) }).collect();
+            let models: Vec<String> = b.models.iter().map(describe_model).collect();
             let state = if b.ready { "ready".to_owned() } else { format!("not ready: {}", b.detail.as_deref().unwrap_or("unknown reason")) };
             format!("- {} ({state}); models: {}", b.name, if models.is_empty() { "its default only".into() } else { models.join("; ") })
         })
@@ -639,6 +664,7 @@ async fn run_tool(hub: &Arc<Hub>, caller: &str, name: &str, args: &Value) -> Res
                 return Err(format!("\"{}\" has no model \"{model}\"; it offers: {}", worker.name, ids.join(", ")));
             }
             let effort = text_arg(args, "effort").filter(|e| !e.eq_ignore_ascii_case("default"));
+            let tier = text_arg(args, "context_tier");
             let mut new = NewSession {
                 project_id: Some(project.id.clone()),
                 worker_id: worker.id.clone(),
@@ -649,6 +675,7 @@ async fn run_tool(hub: &Arc<Hub>, caller: &str, name: &str, args: &Value) -> Res
                     cwd: String::new(),
                     model: model.map(str::to_owned),
                     effort: effort.map(str::to_owned),
+                    context_tier: tier.map(str::to_owned),
                     permission_mode: if flag(args, "ask_permission") { PermissionMode::Ask } else { PermissionMode::Auto },
                     worktree: flag(args, "isolate_worktree").then(WorktreeSpec::default),
                     system_prompt: None,
@@ -662,13 +689,21 @@ async fn run_tool(hub: &Arc<Hub>, caller: &str, name: &str, args: &Value) -> Res
                 routine_id: None,
             };
             app().settings.get().apply_defaults(&mut new.spec, offered);
-            if let (Some(effort), Some(offered)) = (effort, offered) {
-                let serving = new.spec.model.as_deref().and_then(|id| offered.models.iter().find(|m| m.id == id)).or(offered.models.first());
-                if let Some(serving) = serving.filter(|m| !m.efforts.iter().any(|e| e == effort)) {
-                    let levels =
-                        if serving.efforts.is_empty() { "no reasoning effort levels".to_owned() } else { format!("the levels {}", serving.efforts.join(", ")) };
-                    return Err(format!("the model {} has {levels}, not \"{effort}\"", serving.id));
-                }
+            // The model the session will run on, as far as the agent says.
+            let serving = offered.and_then(|o| new.spec.model.as_deref().and_then(|id| o.models.iter().find(|m| m.id == id)).or(o.models.first()));
+            if let (Some(effort), Some(serving)) = (effort, serving)
+                && !serving.efforts.iter().any(|e| e == effort)
+            {
+                let levels =
+                    if serving.efforts.is_empty() { "no reasoning effort levels".to_owned() } else { format!("the levels {}", serving.efforts.join(", ")) };
+                return Err(format!("the model {} has {levels}, not \"{effort}\"", serving.id));
+            }
+            if let (Some(tier), Some(serving)) = (tier, serving)
+                && !serving.tiers.iter().any(|t| t.id == tier)
+            {
+                let tiers: Vec<&str> = serving.tiers.iter().map(|t| t.id.as_str()).collect();
+                let offers = if tiers.is_empty() { "one context window only".to_owned() } else { format!("the context tiers {}", tiers.join(", ")) };
+                return Err(format!("the model {} has {offers}, not \"{tier}\"", serving.id));
             }
             let session = hub.create_session(new)?;
             Ok(format!("Started \"{}\" ({}) in {}.", session.title, session.id, project.name))
@@ -697,7 +732,8 @@ async fn run_tool(hub: &Arc<Hub>, caller: &str, name: &str, args: &Value) -> Res
             let session = hub.session(&session.id).unwrap_or(session);
             hub.mark_seen(&session);
             let model = session.model.as_deref().or(session.spec.model.as_deref()).unwrap_or("default");
-            let effort = session.spec.effort.as_deref().map(|e| format!(", effort {e}")).unwrap_or_default();
+            let effort = session.spec.effort.as_deref().map(|e| format!(", effort {e}")).unwrap_or_default()
+                + &session.spec.context_tier.as_deref().map(|t| format!(", context tier {t}")).unwrap_or_default();
             let mut out = format!(
                 "\"{}\" ({}) in {} ({}) — model {model}{effort}\nIt {}",
                 session.title,

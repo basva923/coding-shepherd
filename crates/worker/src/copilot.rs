@@ -9,7 +9,9 @@
 use crate::backend::{BackendEvent, EventSink, Picture, ToolDef, ToolHost};
 use crate::rpc::{Incoming, RpcClient, RpcError};
 use serde_json::{Value, json};
-use shepherd_protocol::{BackendInfo, CommandInfo, Delivery, LoginPrompt, ModelInfo, PermissionMode, SessionKind, SessionSpec, SessionState, kind};
+use shepherd_protocol::{
+    BackendInfo, CommandInfo, ContextTier, Delivery, LoginPrompt, ModelInfo, PermissionMode, SessionKind, SessionSpec, SessionState, kind,
+};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -574,10 +576,14 @@ impl CopilotSession {
         Ok(())
     }
 
-    pub async fn set_model(&self, model: &str, effort: Option<&str>) -> Result<(), String> {
+    pub async fn set_model(&self, model: &str, effort: Option<&str>, tier: Option<&str>) -> Result<(), String> {
         let mut params = json!({"modelId": model});
         if let Some(effort) = effort.filter(|e| !e.is_empty()) {
             params["reasoningEffort"] = json!(effort);
+        }
+        // Left out, the switch would drop a tier the session runs with.
+        if let Some(tier) = tier.filter(|t| !t.is_empty()) {
+            params["contextTier"] = json!(tier);
         }
         self.call("session.model.switchTo", params).await.map(drop)
     }
@@ -824,6 +830,9 @@ fn session_params(native_id: &str, spec: &SessionSpec, cwd: &str, tools: &[ToolD
     }
     if let Some(effort) = spec.effort.as_deref().filter(|e| !e.is_empty()) {
         params["reasoningEffort"] = json!(effort);
+    }
+    if let Some(tier) = spec.context_tier.as_deref().filter(|t| !t.is_empty()) {
+        params["contextTier"] = json!(tier);
     }
     if !tools.is_empty() {
         params["tools"] =
@@ -1445,9 +1454,34 @@ fn parse_models(list: &Value) -> Vec<ModelInfo> {
                 .unwrap_or_default();
             let context = m.pointer("/capabilities/limits/max_context_window_tokens").and_then(Value::as_u64);
             let cost = m.pointer("/billing/multiplier").and_then(Value::as_f64).map(|x| format!("{x}x"));
-            Some(ModelInfo { name: m.get("name").and_then(Value::as_str).unwrap_or(&id).to_owned(), id, efforts, context, cost })
+            let tiers = parse_tiers(m, context);
+            Some(ModelInfo { name: m.get("name").and_then(Value::as_str).unwrap_or(&id).to_owned(), id, efforts, context, cost, tiers })
         })
         .collect()
+}
+
+/// The context windows a model offers. Copilot's own models publish a
+/// long-context tier with its prices (`billing.tokenPrices.longContext`,
+/// a prompt budget to which the output budget adds up); other providers
+/// only name their tiers (`supportedContextTiers`).
+fn parse_tiers(model: &Value, context: Option<u64>) -> Vec<ContextTier> {
+    let output = model.pointer("/capabilities/limits/max_output_tokens").and_then(Value::as_u64).unwrap_or(0);
+    let window = |prices: &Value| prices.get("maxPromptTokens").and_then(Value::as_u64).map(|prompt| prompt + output);
+    if let Some(prices) = model.pointer("/billing/tokenPrices")
+        && let Some(long) = prices.get("longContext")
+    {
+        return vec![
+            ContextTier { id: "default".into(), context: window(prices).or(context) },
+            ContextTier { id: "long_context".into(), context: window(long) },
+        ];
+    }
+    let named: Vec<ContextTier> = model
+        .get("supportedContextTiers")
+        .and_then(Value::as_array)
+        .map(|list| list.iter().filter_map(Value::as_str).map(|id| ContextTier { id: id.to_owned(), context: None }).collect())
+        .unwrap_or_default();
+    // One tier is no choice.
+    if named.len() > 1 { named } else { Vec::new() }
 }
 
 /// Locate the Copilot CLI: `COPILOT_CLI_PATH`, then `PATH`, then the usual
@@ -1492,6 +1526,26 @@ mod tests {
             BackendEvent::Live { kind, data } => (false, kind, data),
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn reads_the_context_windows_a_model_offers() {
+        let list = json!({"models": [
+            {"id": "big", "name": "Big", "capabilities": {"limits": {"max_context_window_tokens": 264000, "max_output_tokens": 64000}},
+             "billing": {"multiplier": 3, "tokenPrices": {"maxPromptTokens": 200000, "longContext": {"maxPromptTokens": 936000}}}},
+            {"id": "byok", "name": "Byok", "supportedContextTiers": ["default", "long_context"]},
+            {"id": "one", "name": "One", "supportedContextTiers": ["default"]},
+            {"id": "plain", "name": "Plain", "capabilities": {"limits": {"max_context_window_tokens": 128000}}, "billing": {"tokenPrices": {"maxPromptTokens": 100000}}}
+        ]});
+        let models = parse_models(&list);
+        let tiers = |i: usize| models[i].tiers.iter().map(|t| (t.id.as_str(), t.context)).collect::<Vec<_>>();
+        assert_eq!(tiers(0), [("default", Some(264_000)), ("long_context", Some(1_000_000))]);
+        assert_eq!(tiers(1), [("default", None), ("long_context", None)]);
+        assert!(models[2].tiers.is_empty() && models[3].tiers.is_empty());
+        // The tier goes along when the session starts.
+        let spec = SessionSpec { context_tier: Some("long_context".into()), ..Default::default() };
+        assert_eq!(session_params("n", &spec, "/w", &[], None)["contextTier"], json!("long_context"));
+        assert!(session_params("n", &SessionSpec::default(), "/w", &[], None).get("contextTier").is_none());
     }
 
     #[test]

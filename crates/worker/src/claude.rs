@@ -1161,7 +1161,7 @@ fn parse_models(init: &Value) -> Vec<ModelInfo> {
                 .map(|list| list.iter().filter_map(|e| e.as_str().map(str::to_owned)).collect())
                 .unwrap_or_default();
             let name = m.get("displayName").and_then(Value::as_str).unwrap_or(&id).to_owned();
-            Some(ModelInfo { id, name, efforts, context: None, cost: None })
+            Some(ModelInfo { id, name, efforts, ..Default::default() })
         })
         .take(64)
         .collect()

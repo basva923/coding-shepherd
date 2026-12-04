@@ -22,8 +22,10 @@ async fn bootstrap(_req: &mut Request) -> Api {
             "session_agent": settings.session_agent,
             "shepherd_model": settings.shepherd_model,
             "shepherd_effort": settings.shepherd_effort,
+            "shepherd_context_tier": settings.shepherd_context_tier,
             "session_model": settings.session_model,
             "session_effort": settings.session_effort,
+            "session_context_tier": settings.session_context_tier,
         },
         "workers": app.hub.workers(),
         "projects": app.hub.projects(),
@@ -52,6 +54,7 @@ struct CreateSession {
     backend: String,
     model: Option<String>,
     effort: Option<String>,
+    context_tier: Option<String>,
     #[serde(default)]
     permission_mode: PermissionMode,
     /// Isolate the session in its own git worktree.
@@ -87,7 +90,13 @@ async fn create_session(req: &mut Request) -> Api {
     };
     let backend = if input.backend.is_empty() { app().hub.default_backend(&worker_id, app().settings.get().agent(input.kind)) } else { input.backend };
     let mut new = match input.kind {
-        SessionKind::Orchestrator => crate::orchestrator::new_orchestrator_session(&backend, input.model, input.effort, input.title, input.prompt, &source)?,
+        SessionKind::Orchestrator => crate::orchestrator::new_orchestrator_session(
+            &backend,
+            crate::orchestrator::Choice { model: input.model, effort: input.effort, context_tier: input.context_tier },
+            input.title,
+            input.prompt,
+            &source,
+        )?,
         SessionKind::Coding => NewSession {
             project_id: Some(input.project_id),
             worker_id,
@@ -98,6 +107,7 @@ async fn create_session(req: &mut Request) -> Api {
                 cwd: String::new(),
                 model: input.model.filter(|m| !m.is_empty()),
                 effort: input.effort.filter(|e| !e.is_empty()),
+                context_tier: input.context_tier.filter(|t| !t.is_empty()),
                 permission_mode: input.permission_mode,
                 worktree: input.worktree.then(|| WorktreeSpec { branch: input.branch.filter(|b| !b.trim().is_empty()), base: None }),
                 system_prompt: None,
@@ -249,13 +259,14 @@ crate::endpoint!(abort_handler => abort);
 struct Configure {
     model: Option<String>,
     effort: Option<String>,
+    context_tier: Option<String>,
     permission_mode: Option<PermissionMode>,
 }
 
 async fn configure(req: &mut Request) -> Api {
     let id = known_session(req)?;
     let input: Configure = body(req).await?;
-    app().hub.configure(&id, input.model, input.effort, input.permission_mode)?;
+    app().hub.configure(&id, input.model, input.effort, input.context_tier, input.permission_mode)?;
     Ok(json!({"ok": true}))
 }
 crate::endpoint!(configure_handler => configure);
