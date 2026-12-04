@@ -4393,3 +4393,23 @@ button.live-orb {
 .spend-table tbody tr:last-child td {
   border-bottom-color: var(--outline);
 }
+
+/* A Mermaid diagram in a Markdown text (components/Diagram.tsx). */
+.diagram-picture {
+  padding: 12px;
+  overflow-x: auto;
+}
+.diagram-picture img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 0 auto;
+}
+.diagram-waiting {
+  min-height: 48px;
+}
+.diagram-error {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--error);
+}

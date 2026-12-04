@@ -2,11 +2,13 @@
 // No HTML is ever parsed or injected, so model output cannot inject markup.
 // Supported: fenced code, headings, lists (nested by indentation), block
 // quotes, tables, horizontal rules, paragraphs; inline code, bold, italic,
-// strikethrough and links (http, https and mailto only). A picture is shown
+// strikethrough and links (http, https and mailto only). A fenced `mermaid`
+// block is drawn as a diagram (see components/Diagram.tsx). A picture is shown
 // when it is a file of the session the text belongs to; one from elsewhere
 // is a link, so that reading a text never fetches anything from anywhere.
 
 import { createContext, memo, useContext, useMemo, useState, type ReactNode } from 'react';
+import { Diagram } from './components/Diagram';
 import { Picture } from './components/Picture';
 import { highlight, languageOf, type Token } from './highlight';
 import { copyText, filePath, pictureType } from './lib';
@@ -198,8 +200,11 @@ function blocks(source: string, session: string | null): ReactNode[] {
       i++;
       // An unterminated fence (still streaming) runs to the end.
       while (i < lines.length && !lines[i]!.trim().startsWith(fence[1]!)) body.push(lines[i++]!);
+      const closed = i < lines.length;
       i++;
-      out.push(<CodeBlock key={key} code={body.join('\n')} language={fence[2]} />);
+      // A diagram is drawn once its block is complete; until then it is code.
+      if (closed && fence[2]!.toLowerCase() === 'mermaid') out.push(<Diagram key={key} code={body.join('\n')} />);
+      else out.push(<CodeBlock key={key} code={body.join('\n')} language={fence[2]} />);
       continue;
     }
     const heading = line.match(/^(#{1,6})\s+(.*)$/);

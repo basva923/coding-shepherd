@@ -183,6 +183,9 @@ here has an end-to-end test (named in brackets; `smoke` is
   their dimensions and size, and open at their own size [files, pictures].
 - The preview of a Markdown file shows the pictures it names, found from
   where the file is, and its `file:line` references are links [pictures].
+- A fenced `mermaid` block — in an agent's answer or a Markdown preview — is
+  drawn as a diagram in the colours of the theme; its code is a click away,
+  and a block Mermaid cannot read stays code with the reason [files].
 - Files over 1 MB and binary files are not opened, only offered for
   download [files, smoke].
 - Upload (button or drag and drop), download, create and delete files

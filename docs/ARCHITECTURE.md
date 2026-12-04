@@ -47,7 +47,7 @@ Three nouns carry the model, and each is owned in one place:
 | `crates/worker` | The worker: session actors, backends, file access, git, the link to the server, self-update, and the `shepherd-worker` command. Also embedded in the server as the built-in worker. |
 | `crates/server` | The `shepherd` command: HTTP API, live stream, SQLite storage, passkey authentication, the hub (workers, projects, sessions), the orchestrator's tools and skills, routines and their schedules, the ledger of what was spent, settings, worker distribution, updates, live voice, the embedded UI. |
 | `crates/voice` | On-device speech-to-text and text-to-speech. |
-| `web/` | The React UI (Vite + TypeScript; React is the only runtime dependency). |
+| `web/` | The React UI (Vite + TypeScript; React is the only runtime dependency, plus Mermaid, loaded only to draw a diagram). |
 | `e2e/` | Playwright tests of the UI. |
 
 ## Principles
@@ -58,6 +58,8 @@ Three nouns carry the model, and each is owned in one place:
   editor, the charts, the voice activity detector, the JSON-RPC client, the
   proxy tunnel, the tiny HTTP client the worker updates with, cron schedules
   and the reader of time zone files are small purpose-built modules here.
+  Mermaid is the exception: laying out a dozen kinds of diagram is a product
+  of its own, and agents write Mermaid because it is what everyone renders.
 - **Designed for production amounts.** Lists are served from memory, traces
   are paged, text is windowed, files travel in parts, writes are batched,
   and everything a stranger or a worker can send is bounded.
@@ -1272,6 +1274,18 @@ Two rules keep the keyboard from doing what was not meant:
 - **Model output is never parsed as HTML.** Markdown is rendered straight to
   React elements; links are limited to http, https and mailto, and to
   places in the session's own files.
+- **A diagram is a picture** (`web/src/components/Diagram.tsx`). A fenced
+  `mermaid` block is drawn by Mermaid, which is a separate chunk imported
+  the first time a diagram comes on screen — the app's own bundle does not
+  grow, and a page without diagrams never downloads it. Mermaid runs with
+  `securityLevel: 'strict'` and without HTML labels, settings a diagram's
+  `%%{init}%%` cannot change; the SVG it makes is shown as an `<img>` from a
+  `data:` address, never put into the page, so whatever got through runs
+  no script and fetches nothing (and the page's CSP forbids inline script
+  besides). Text is measured in the page and drawn in the picture, so both
+  use the generic `sans-serif`. A block still being streamed is code until
+  its fence closes; drawn diagrams are kept per theme and source, so a
+  trace drawn again does not lay them out again.
 
 ## Archiving
 

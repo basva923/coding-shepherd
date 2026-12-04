@@ -6,10 +6,13 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-## [0.11.0] - 2026-12-03
+## [0.11.0] - 2026-12-04
 
 ### Added
 
+- **Mermaid diagrams.** A ` ```mermaid ` block in an agent's answer or in the
+  preview of a Markdown file is drawn as a diagram, in light or dark to
+  match the app. "Code" shows what it was drawn from.
 - **Spending.** A new tab of Settings shows what your sessions used and what
   their agents say it cost: per project and in all, today, this week, the last
   thirty days and ever, with a bar per day or per week. Split it by project

@@ -273,6 +273,21 @@ export function applyTheme() {
   else document.documentElement.dataset.theme = prefs.theme;
 }
 
+/** True when the page is dark: forced, or following a dark system. */
+export function useDarkTheme(): boolean {
+  const { theme } = usePrefs();
+  const query = '(prefers-color-scheme: dark)';
+  const system = useSyncExternalStore(
+    (listener) => {
+      const media = window.matchMedia(query);
+      media.addEventListener('change', listener);
+      return () => media.removeEventListener('change', listener);
+    },
+    () => window.matchMedia(query).matches,
+  );
+  return theme === 'dark' || (theme === 'system' && system);
+}
+
 /** True below the width where the side panels become overlays. */
 export function useNarrow(): boolean {
   const query = '(max-width: 900px)';

@@ -14,6 +14,7 @@ const FILES: Record<string, string | Buffer> = {
   'package.json': '{\n  "name": "demo",\n  "private": true,\n  "version": "1.0.0"\n}\n',
   'config.yml': 'server:\n  port: 8080 # the port\n  debug: true\n',
   'notes.md': '# Notes\n\nSome **bold** text and `code`.\n\n- one\n- two\n',
+  'diagram.md': '# Flow\n\n```mermaid\nflowchart LR\n  A[Start] --> B{Ready?}\n  B -->|yes| C[Ship]\n```\n\n```mermaid\nthis is not a diagram\n```\n',
   'data.csv': 'id,name,score\n1,Ada,99\n2,Linus,87\n',
   'logo.png': PNG,
   'blob.bin': Buffer.from([0, 1, 2, 3, 0, 255, 254, 0]),
@@ -170,6 +171,27 @@ test.describe('files', () => {
     await expect(preview.locator('li')).toHaveCount(2);
     await page.getByRole('button', { name: 'Edit' }).click();
     await expect(editor(page)).toBeVisible();
+  });
+
+  test('mermaid blocks are drawn as diagrams', async ({ page }) => {
+    await openFile(page, 'diagram.md');
+    await page.getByRole('button', { name: 'Preview' }).click();
+    const preview = page.locator('.viewer-scroll .md');
+    // Drawn as a picture, never as markup in the page.
+    const picture = preview.getByRole('img', { name: 'Diagram' });
+    await expect(picture).toBeVisible();
+    await expect.poll(() => picture.evaluate((img: HTMLImageElement) => img.naturalWidth)).toBeGreaterThan(50);
+    await expect(picture).toHaveAttribute('src', /^data:image\/svg\+xml/);
+    await expect(preview.locator('svg')).toHaveCount(0);
+    // Its source is a click away.
+    const diagram = preview.locator('.diagram');
+    await diagram.getByRole('button', { name: 'Code' }).click();
+    await expect(diagram.locator('pre')).toContainText('A[Start] --> B{Ready?}');
+    await diagram.getByRole('button', { name: 'Diagram' }).click();
+    await expect(picture).toBeVisible();
+    // What Mermaid cannot read stays code, with the reason.
+    await expect(preview.locator('.diagram-failed')).toContainText('This diagram could not be drawn');
+    await expect(preview.locator('.diagram-failed pre')).toContainText('this is not a diagram');
   });
 
   test('pictures are shown', async ({ page }) => {
