@@ -54,7 +54,7 @@ type Item =
   | { type: 'tools'; key: string; calls: ToolCall[] }
   | { type: 'shell'; key: string; call: ToolCall }
   | { type: 'permission'; key: string; event: TraceEvent; decision?: { allow: boolean; by: string } }
-  | { type: 'question'; key: string; event: TraceEvent; answer?: string }
+  | { type: 'question'; key: string; event: TraceEvent; answer?: string; by?: string }
   | { type: 'aside'; key: string; question: string; answer?: string; error?: string; streaming?: string }
   | { type: 'error'; key: string; event: TraceEvent }
   | { type: 'note'; key: string; text: string }
@@ -68,11 +68,11 @@ function buildItems(trace: TraceData, full: boolean): Item[] {
   const items: Item[] = [];
   const calls = new Map<string, ToolCall>();
   const decisions = new Map<string, { allow: boolean; by: string }>();
-  const answers = new Map<string, string>();
+  const answers = new Map<string, { answer: string; by?: string }>();
   const asides = new Map<string, { text?: string; error?: string }>();
   for (const event of trace.events) {
     if (event.kind === 'permission_done') decisions.set(event.data.id, { allow: event.data.allow, by: event.data.by });
-    if (event.kind === 'question_done') answers.set(event.data.id, event.data.answer);
+    if (event.kind === 'question_done') answers.set(event.data.id, { answer: event.data.answer, by: event.data.by });
     if (event.kind === 'aside_done') asides.set(event.data.id, { text: event.data.text ?? undefined, error: event.data.error ?? undefined });
   }
   // Text that is still streaming in stands where it began: after the events
@@ -125,7 +125,7 @@ function buildItems(trace: TraceData, full: boolean): Item[] {
         items.push({ type: 'permission', key, event, decision: decisions.get(d.id) });
         break;
       case 'question':
-        items.push({ type: 'question', key, event, answer: answers.get(d.id) });
+        items.push({ type: 'question', key, event, answer: answers.get(d.id)?.answer, by: answers.get(d.id)?.by });
         break;
       case 'aside': {
         const done = asides.get(d.id);
@@ -505,7 +505,8 @@ function Permission({ session, event, decision, keys }: { session: Session; even
   );
 }
 
-function Question({ session, event, answer, keys }: { session: Session; event: TraceEvent; answer?: string; keys: boolean }) {
+/** `by`: who answered — said when it was not you. */
+function Question({ session, event, answer, by, keys }: { session: Session; event: TraceEvent; answer?: string; by?: string; keys: boolean }) {
   const pending = answer === undefined && session.state === 'waiting';
   const choices: string[] = Array.isArray(event.data.choices) ? event.data.choices.filter((c: unknown) => typeof c === 'string') : [];
   const reply = (text: string) => attempt(() => api.post(`/api/sessions/${session.id}/answer`, { request_id: event.data.id, answer: text }));
@@ -524,7 +525,10 @@ function Question({ session, event, answer, keys }: { session: Session; event: T
       </div>
       <div className="tcard-text">{event.data.question}</div>
       {answer !== undefined ? (
-        <div className="tcard-answer">{answer}</div>
+        <div className="tcard-answer">
+          {answer}
+          {by === 'orchestrator' && <span className="chip">answered by Shepherd</span>}
+        </div>
       ) : (
         pending && (
           <>
@@ -634,7 +638,7 @@ export const TraceView = memo(function TraceView({ session, trace, full, canSpea
           case 'permission':
             return <Permission key={item.key} session={session} event={item.event} decision={item.decision} keys={keys} />;
           case 'question':
-            return <Question key={item.key} session={session} event={item.event} answer={item.answer} keys={keys} />;
+            return <Question key={item.key} session={session} event={item.event} answer={item.answer} by={item.by} keys={keys} />;
           case 'aside':
             return <Aside key={item.key} question={item.question} answer={item.answer} error={item.error} streaming={item.streaming} />;
           case 'error':

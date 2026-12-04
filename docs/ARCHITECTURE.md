@@ -9,9 +9,9 @@ this file in the same commit.
 ```
  browser ──HTTPS──▶ shepherd (server)
    REST + event stream     ├─ web UI (embedded), REST API, live event stream
-                           ├─ SQLite: projects, sessions, events and their pictures,
-                           │          full-text index, audit log, settings, skills,
-                           │          routines, what was spent
+                           ├─ SQLite: projects, sessions (and how far each was read),
+                           │          events and their pictures, full-text index,
+                           │          audit log, settings, skills, routines, what was spent
                            ├─ hub: live state of workers, projects and sessions
                            ├─ routines: sessions started on a schedule
                            ├─ voice: speech-to-text / text-to-speech on CPU, and
@@ -75,7 +75,8 @@ A session is an append-only list of events (`crates/protocol`: `Event`,
 sequence number. Everything else is derived:
 
 - The server stores `(session, seq)` idempotently and folds events into a
-  session summary (`hub::reduce`): state, title, preview, usage.
+  session summary (`hub::reduce`): state, title, preview, usage, and what
+  of it is news to the owner (see *What needs you*).
 - A worker appends each event to a local spool before sending it and only
   forgets it after the server confirms it is committed. After a disconnect
   or a restart of either side it replays what the server lacks. Traces can
@@ -449,6 +450,115 @@ backend module reads its own format).
   transcript is read only from its offset. The 596 MB of transcripts on a
   developer's machine import in about 1.5 s.
 
+## A question is answered by an answer
+
+An agent that asks something (`kind::QUESTION`) waits, and so does its
+session. What ends the wait is an answer that names the question
+(`ToWorker::Answer { request_id, by }`), and nothing else.
+
+- **A message is never an answer.** For a while the session's actor took any
+  message that arrived while a question was open as the answer to it — a
+  convenience for the message box, where what is typed under a question is
+  its answer. But the actor cannot know what the sender saw. Shepherd
+  passing on "also add tests", a session update, a message queued a moment
+  before the question appeared: each answered a question its sender had
+  never read, the agent went on with nonsense, and the question was gone
+  from every list before anyone saw it. Whether text is an answer is the
+  sender's to say, so it is said on the wire.
+- **Whoever answers has the question in front of them, and names it.** The
+  page answers the question it shows: the card's buttons, and the message
+  box while a question is open (`openQuestion` in `web/src/attention.ts`,
+  from the trace on screen). A voice conversation answers the question it
+  read out, and only that one (`Dialogue::asked`); one that begins while
+  the session already waits reads the question out first, because nobody
+  can answer by voice what they were not asked. Shepherd answers with a
+  tool of its own, `answer_question`, which takes the id it was shown the
+  question with. The id is the proof of having seen it.
+- **Shepherd is shown the question instead.** `send_to_session` to a
+  session that waits on a question is refused, and the refusal is the
+  question, with its id (and counts as Shepherd having seen it, so the
+  update that follows is not sent twice). Its instructions say what to do
+  with one: pass it on, and answer only with what the user said.
+- **The race is closed on the worker.** The server checks before it sends,
+  but a question can be asked between the check and the arrival. The actor
+  is where the order of things is decided, and there a message is a
+  message: it is recorded in the trace and held until the question has its
+  answer (or its turn ends), then handed to the agent in the order it came.
+  Held by the actor, not left to the agent: what each CLI does with a
+  message while it waits for an answer is not something to depend on.
+- **An answer to nothing is refused, not recorded.** A question that was
+  answered a moment ago, or whose turn ended, has no answer to take: the
+  sender is told (a notice), and the trace — what happened — says nothing.
+- **The trace says who answered** (`question_done { by }`), as it does for
+  approvals, and the conversation shows it when it was not the owner.
+- **Shepherd is told when a session waits.** An orchestrator is told when a
+  session it follows stops going on by itself (`hub::at_work`): finished,
+  failed — and waiting for an answer or an approval, which had been left
+  out when "waiting" came to count as busy for archiving. Being told of a
+  question is the point of following a session.
+
+## What needs you
+
+One person follows many sessions. What they need to know is not what each
+session is doing but which of them need *them*, and in what order. That is
+one definition, kept in one place on each side (`SessionRow::needs` for
+Shepherd, `web/src/attention.ts` for the page, each a dozen lines that say
+the same):
+
+1. it **asks something** or **waits for an approval**: an agent is blocked;
+2. it **failed**;
+3. its turn **ended and was not read**.
+
+A session that is at work needs nobody, and neither does one that was
+archived.
+
+- **Read is the owner's, so it lives on the server.** Two numbers per
+  session: `read_seq`, the last event there was when the owner last had the
+  conversation in front of them, and `news_seq`, the last event that is
+  news to them. Unread is the second being beyond the first. Kept in a
+  browser, a session read on the laptop would be unread on the phone.
+- **Sequence numbers, not flags or times.** A page says how far it showed
+  the conversation (`POST /api/sessions/read { upto }`), so news that
+  arrived while that request travelled stays unread — a flag would have
+  swallowed it. Two tabs and a phone saying it at once is harmless.
+- **News is decided where events are folded** (`hub::reduce`), from the
+  events alone: a state that waits or failed, a question, a request for
+  approval, an error, and the end of a turn *in which the agent said
+  something* (`spoke`). A turn that only compacted the conversation, or
+  that was stopped before a word, is nothing to read. A conversation
+  brought in from a terminal arrives read, and what is done in the
+  terminal later is read by whoever sits there: an import carries no
+  turns, only what was said.
+- **The owner's own hand reads.** Events that are the owner's doing — a
+  message they wrote or spoke, an answer, a decision, a command they ran —
+  move `read_seq` to themselves in the same fold. So acting on a session
+  from the board reads it without a second request, replaying the events
+  gives the same marks, and Shepherd answering a session (its events say
+  `orchestrator`) is not the owner reading it.
+- **Looking reads, glancing does not.** The conversation page reports what
+  it shows while its window is in front. A tile on the board shows the end
+  of a conversation among eleven others: that is a glance, and a tile says
+  "read" with a button, or by being answered.
+- **Marked unread stays unread while it is looked at.** The page remembers
+  the one session it was told to keep unread, until that session has news
+  or is opened again — otherwise the mark would be undone by the page that
+  made it.
+- **One list.** The navigation's "Needs you" is that queue, ranked as above
+  and latest first within a rank; `j`/`k` walk it, `u` jumps to the next
+  one in it, the board counts it and the title of the tab does. They cannot
+  disagree: they call the same function. The board holds a dozen tiles and
+  is for watching, so it keeps what is live in front: who waits for you or
+  failed, then what is at work, then what there is to read, then what is
+  done — a board full of finished sessions would hide the ones to watch.
+  A new session that Shepherd or a routine started says "New" until it is
+  opened (`read_seq` is still zero).
+- **Sweeping leaves what was not read.** "Archive all" archives what the
+  "Done" group lists, and an unread session is not in it. (Shepherd's
+  `archive_sessions(done)` is the owner's explicit word and archives every
+  finished session, as before.) Archiving a session reads it.
+- **What existed before counts as read**: nobody wants a hundred unread
+  sessions for having updated.
+
 ## The server
 
 - **Hub** (`hub.rs`): sessions, projects and workers are cached in memory
@@ -642,9 +752,11 @@ instructions and tool definitions travel with every model call. Therefore:
   `list_workers` describes one worker's models only when asked. Tests keep the instructions and tool definitions under
   a size limit.
 - An automatic session update carries how the turn ended (the last message,
-  the pending question, the failure), so reading the session is rarely
-  needed — and carries nothing else: what to do with an update is in the
-  instructions once, not in every update.
+  the pending question with the id an answer has to name, the failure), so
+  reading the session is rarely needed — and carries nothing else: what to
+  do with an update is in the instructions once, not in every update.
+- `list_sessions` can be asked for what waits for the user only: the queue
+  of *What needs you*, for "what needs me?" said to Shepherd.
 - Situational instructions live in **skills** (`skills.rs`). The
   instructions list each skill's name and description; the text is fetched
   with `use_skill` when a request calls for it. A conversation that never
@@ -717,8 +829,8 @@ what coding sessions write, and those may be working on anyone's code:
   so it cannot pose as an update or as the user.
 - While Shepherd answers a session update and no person has spoken since,
   its reach stays with the sessions that update was about: it may reply to
-  them, but starting a session, adding a project or contacting another
-  session waits for the user (`automatic_turn_allows`). One hostile repository cannot use
+  them or answer their question, but starting a session, adding a project
+  or contacting another session waits for the user (`automatic_turn_allows`). One hostile repository cannot use
   Shepherd to get to the others while nobody is looking.
 - Archiving hides a session from the lists, so while Shepherd answers an
   update it may archive only the sessions that update was about.
@@ -894,10 +1006,13 @@ the sign-in.
 
 **What is spoken.** The session's replies, sentence by sentence as they are
 written, with Markdown made speakable. A question the agent asks is said
-with its options, and the spoken answer answers it. A tool request is
-announced and decided on the screen: a misheard word must not run a command.
-A conversation that is joined in the middle of a turn says nothing of that
-turn — half a sentence is worse than none.
+with its options, and what is said next answers it: that question, by its
+id, and only a question that was read out (see *A question is answered by
+an answer*). A tool request is announced and decided on the screen: a
+misheard word must not run a command. A conversation that is joined in the
+middle of a turn says nothing of that turn — half a sentence is worse than
+none — except the question the session is waiting on, which is what it
+waits for.
 
 **The transport** is a handful of ordinary requests on the page's own
 connection (`POST /api/voice/live` opens a conversation; an event stream
@@ -1289,11 +1404,14 @@ Two rules keep the keyboard from doing what was not meant:
   the column it was opened from or on the longest line inside it.
 - **State** is one small external store (`web/src/store.ts`) kept in sync
   by the event stream; components subscribe to slices.
-- **One list of sessions, ordered by what needs you.** Projects do not
-  split it into lists of their own — what needs attention would then hide
-  behind whichever project is folded. One choice in the navigation narrows
-  the list and the board to a project instead; it is kept in the browser,
-  and a new session starts in the project that is shown.
+- **One list of sessions, ordered by what needs you** (see *What needs
+  you*). Projects do not split it into lists of their own — what needs
+  attention would then hide behind whichever project is folded. One choice
+  in the navigation narrows the list and the board to a project instead
+  (and says how many need you in the others); it is kept in the browser,
+  and a new session starts in the project that is shown. What was not read
+  is bold with a dot of its own, and said in words to a screen reader:
+  weight and colour are for the eye.
 - **Model output is never parsed as HTML.** Markdown is rendered straight to
   React elements; links are limited to http, https and mailto, and to
   places in the session's own files. Line breaks inside a paragraph follow
@@ -1318,12 +1436,41 @@ Two rules keep the keyboard from doing what was not meant:
 Finished sessions are archived to keep the navigation, the board and
 Shepherd's lists short. Archiving releases the agent, so a session with work
 in flight (running, starting, waiting for a decision) is never archived in
-bulk; "archive everything that is done" means idle coding sessions. One
+bulk; "archive everything that is done" means idle coding sessions, and in
+the lists those that were read. One
 endpoint (`POST /api/sessions/archive`) archives or restores a list and
 answers with what changed, which is exactly what the notice's **Undo**
 restores.
 
 ## Decisions that said no
+
+- **A message that answers the open question.** It was so for a long time:
+  whatever reached a waiting session became the answer. It saved the
+  message box one request and cost every other sender the truth — Shepherd
+  answered questions it had not seen, and nobody else got to see them. An
+  answer names its question.
+- **Letting only the user's messages answer.** Telling senders apart on the
+  worker (a message from the user answers, one from Shepherd does not)
+  keeps the convenience and half the bug: a line the user queued a second
+  before the question appeared is no more an answer than Shepherd's.
+- **Holding back Shepherd's message until the question is answered,
+  silently.** The message would not be lost, and Shepherd would go on
+  believing it was delivered, without ever learning that a question is
+  open. A refusal that shows the question does both jobs.
+- **An inbox page.** A place of its own for what needs you is the obvious
+  design and a seventh destination. It would be the session list a second
+  time, in another order. The list is ordered that way instead.
+- **Read status in the browser.** No server code, and wrong on the second
+  device.
+- **Reading by having a tile on the board.** Twelve conversations would be
+  read by one look at a page. Unread has to mean "nobody looked at this",
+  or it means nothing.
+- **Counting what Shepherd relayed as read.** Shepherd tells the owner how
+  a session ended, so they have heard of it. They have not looked at it,
+  and what a middleman summarised is exactly what is worth a look.
+- **Archiving unread results with "Archive all".** One click would hide
+  work that nobody looked at. It archives what was read; the rest is one
+  "Mark read" away for someone who really means it.
 
 - **A terminal in the browser.** The obvious way to "run something in the
   session's folder": a pseudo-terminal on the worker and a terminal emulator

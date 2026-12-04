@@ -189,6 +189,7 @@ fn router() -> Router {
         .push(Router::with_path("live/{stream}/watch").post(live::watch_handler))
         .push(Router::with_path("sessions").get(api::list_sessions_handler).post(api::create_session_handler))
         .push(Router::with_path("sessions/archive").post(api::archive_sessions_handler))
+        .push(Router::with_path("sessions/read").post(api::read_sessions_handler))
         .push(
             Router::with_path("sessions/{id}")
                 .patch(api::patch_session_handler)

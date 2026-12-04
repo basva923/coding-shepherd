@@ -742,6 +742,9 @@ button.chip.active {
 .state-closed {
   color: var(--on-surface-variant);
 }
+.state-unread {
+  color: var(--primary);
+}
 
 .dot {
   flex: none;
@@ -763,6 +766,11 @@ button.chip.active {
 }
 .dot-idle {
   background: var(--outline);
+}
+/* Its turn ended and nobody read how: something to read. */
+.dot-unread {
+  background: var(--primary);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary) 24%, transparent);
 }
 .dot-closed,
 .dot-offline {
@@ -1293,6 +1301,36 @@ a.nav-item:hover {
 .nav-item.active .nav-item-sub {
   color: inherit;
   opacity: 0.8;
+}
+/* For a screen reader only: what the eye gets from a colour or a weight. */
+.said-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+/* Not read yet: bold, as in a mailbox. */
+.nav-item.unread .nav-item-title {
+  font-weight: 700;
+}
+.nav-item.unread .nav-item-sub {
+  color: var(--on-surface);
+}
+/* Never opened: a session Shepherd or a routine started. */
+.nav-item-new {
+  margin-right: 6px;
+  padding: 0 5px;
+  border-radius: var(--radius-xs);
+  background: var(--primary);
+  color: var(--on-primary);
+  font-size: 10px;
+  line-height: 14px;
+  font-weight: 700;
+  letter-spacing: 0.4px;
+  text-transform: uppercase;
+  vertical-align: 1px;
 }
 /* The project of a session, where the list mixes projects. */
 .nav-item-place {
@@ -2117,6 +2155,9 @@ a.nav-item:hover {
 .tcard-text {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+.tcard-answer .chip {
+  margin-left: 8px;
 }
 .tcard-answer {
   align-self: flex-start;
@@ -3256,15 +3297,18 @@ button.live-orb {
   flex-direction: column;
   gap: 14px;
 }
+/* A tile is for reading what a session is doing, not only for seeing that
+   it does something: wide enough for a line of prose or of a command, and
+   most of a window high. Two or three fit side by side; the rest scrolls. */
 .board-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 460px), 1fr));
   gap: 12px;
 }
 .tile {
   display: flex;
   flex-direction: column;
-  height: 380px;
+  height: clamp(440px, 62vh, 720px);
   border: 1px solid var(--outline-variant);
   border-radius: var(--radius-md);
   background: var(--surface-container-low);
@@ -3276,6 +3320,17 @@ button.live-orb {
 }
 .tile-error {
   border-color: var(--error);
+}
+.tile-idle.tile-unread,
+.tile-closed.tile-unread {
+  border-color: var(--primary);
+}
+.tile-unread .tile-head a {
+  font-weight: 700;
+}
+.board-needs {
+  color: var(--warning);
+  font-weight: 500;
 }
 .tile-head {
   display: flex;
@@ -3308,8 +3363,8 @@ button.live-orb {
   border-top: 1px solid var(--outline-variant);
 }
 .tile-trace .msg {
-  font-size: 13px;
-  line-height: 19px;
+  font-size: 14px;
+  line-height: 20px;
 }
 .tile-reply {
   display: flex;
@@ -3722,6 +3777,14 @@ button.live-orb {
   background: var(--primary);
   color: var(--on-primary);
   pointer-events: none;
+}
+.badged .badge-unread {
+  top: 4px;
+  right: 4px;
+  min-width: 8px;
+  width: 8px;
+  height: 8px;
+  padding: 0;
 }
 
 /* ---- help, shortcuts and the command palette ---------------------------------------------------------- */

@@ -157,6 +157,7 @@ pub enum Cmd {
     Answer {
         request_id: String,
         answer: String,
+        by: String,
     },
     Close {
         delete: bool,
@@ -421,8 +422,6 @@ pub struct Actor {
     /// The reply being streamed, by message id: its start is held back
     /// until it is clear that it is not the mark of a spoken message.
     unmark: Option<(String, shepherd_protocol::voice::Unmark)>,
-    /// Open questions, oldest first, so a plain reply can answer one.
-    questions: Vec<String>,
     /// Detach the agent as soon as its turn is over (see [`Cmd::Refresh`]).
     refresh: bool,
     /// Reads the agent's transcript; kept between reads of a growing file.
@@ -433,6 +432,13 @@ pub struct Actor {
     imported_ts: i64,
     /// A turn here ended; until then, what the transcript gains is its own.
     settle: Option<Instant>,
+    /// The questions of the agent that have no answer yet.
+    questions: Vec<String>,
+    /// Messages that arrived while a question was open. They are in the
+    /// trace, and are handed to the agent once it has its answer: an agent
+    /// that waits for one takes nothing else, and what each agent would do
+    /// with a message in between is not something to find out.
+    behind_question: VecDeque<Cmd>,
     /// While the worktree is made; commands that need it wait in `deferred`.
     setup: Option<Setup>,
     deferred: VecDeque<Cmd>,
@@ -469,13 +475,14 @@ pub fn spawn(shared: Arc<Shared>, id: String, dir: PathBuf, meta: Meta, known_se
         next_seq,
         delta: None,
         unmark: None,
-        questions: Vec::new(),
         refresh: false,
         importer: None,
         transcript: None,
         imported_ts: 0,
         settle: None,
         setup: None,
+        questions: Vec::new(),
+        behind_question: VecDeque::new(),
         deferred: VecDeque::new(),
         pictures: HashSet::new(),
         shells: HashMap::new(),
@@ -756,7 +763,9 @@ impl Actor {
                 let blocked = self.backend.as_ref().is_some_and(BackendSession::is_waiting);
                 let state = if state == SessionState::Running && blocked { SessionState::Waiting } else { state };
                 if !state.is_active() {
+                    // A turn that ended took its questions with it.
                     self.questions.clear();
+                    self.release();
                     // The turn is in the agent's transcript too: it is not news.
                     self.absorb();
                     self.settle = Some(Instant::now() + SETTLE);
@@ -766,6 +775,7 @@ impl Actor {
             BackendEvent::Detached(reason) => {
                 self.backend = None;
                 self.questions.clear();
+                self.release();
                 self.absorb();
                 if self.state.is_some_and(SessionState::is_active) {
                     self.fail(reason);
@@ -849,7 +859,7 @@ impl Actor {
                     Err(e) => self.persist(kind::ERROR, json!({"message": format!("permission decision failed: {e}")})),
                 }
             }
-            Cmd::Answer { request_id, answer } => self.answer(request_id, answer).await,
+            Cmd::Answer { request_id, answer, by } => self.answer(request_id, answer, by).await,
             Cmd::Close { delete } => {
                 self.flush_delta();
                 self.end_shells("the session was closed");
@@ -1283,18 +1293,16 @@ impl Actor {
 
     async fn send(&mut self, text: String, mode: Delivery, source: String, heard: Option<String>, images: Vec<String>) {
         let Some(pictures) = self.pictures_of(&images) else { return };
-        // A reply to a session that is waiting on a question answers it.
-        if let Some(question) = self.questions.first().cloned() {
-            if !pictures.is_empty() {
-                self.persist(
-                    kind::INFO,
-                    json!({"sub": "pictures", "text": "An answer to a question is text: the pictures were left out. Send them with a message."}),
-                );
-            }
-            self.answer(question, text).await;
+        // A message is never taken as the answer to a question that is
+        // open: whoever sent it may not have seen the question (Shepherd
+        // passing something on, an update, a line typed a moment too soon).
+        // Only an answer answers (`Cmd::Answer`, which names the question);
+        // a message is a message, and waits behind the question.
+        self.record(&text, mode, &source, heard.is_some(), &pictures);
+        if !self.questions.is_empty() {
+            self.behind_question.push_back(Cmd::Deliver { text, mode, source, heard, pictures });
             return;
         }
-        self.record(&text, mode, &source, heard.is_some(), &pictures);
         self.deliver(text, mode, source, heard, pictures).await;
     }
 
@@ -1393,18 +1401,35 @@ impl Actor {
         self.detach().await;
     }
 
-    async fn answer(&mut self, request_id: String, answer: String) {
+    /// The answer to the question `request_id`, from whoever saw it (`by`).
+    /// An answer to a question that is not open — answered already, or the
+    /// turn is over — is refused: it is no part of what happened here.
+    async fn answer(&mut self, request_id: String, answer: String, by: String) {
         let result = match &self.backend {
             Some(backend) => backend.answer(&request_id, &answer).await,
             None => Err("the session is not attached to an agent".into()),
         };
-        self.questions.retain(|id| id != &request_id);
         match result {
             Ok(()) => {
-                self.persist(kind::QUESTION_DONE, json!({"id": request_id, "answer": answer}));
+                let mut done = json!({"id": request_id, "answer": answer});
+                if !by.is_empty() {
+                    done["by"] = json!(by);
+                }
+                self.persist(kind::QUESTION_DONE, done);
+                self.questions.retain(|id| id != &request_id);
                 self.unblock();
+                self.release();
             }
-            Err(e) => self.persist(kind::ERROR, json!({"message": format!("could not deliver the answer: {e}")})),
+            Err(e) => self.refuse(format!("the answer was not delivered: {e}")),
+        }
+    }
+
+    /// No question is open any more: what waited behind one goes to the
+    /// agent, in the order it came (the loop hands it over, as it does with
+    /// what waited for the worktree).
+    fn release(&mut self) {
+        if self.questions.is_empty() {
+            self.deferred.append(&mut self.behind_question);
         }
     }
 

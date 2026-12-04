@@ -6,8 +6,9 @@
 
 import { useEffect, useState } from 'react';
 import { api } from '../api';
+import { unread } from '../attention';
 import { agentLabel, compact, costLabel, navigate, sessionPath, shortPath, stateLabel, tierLabel, type SessionView } from '../lib';
-import { attempt, deleteSession, patchSession, useStore } from '../store';
+import { attempt, deleteSession, keepUnread, markRead, patchSession, useStore } from '../store';
 import type { Session, Worker } from '../types';
 import { Button, IconButton, Segmented, StateDot, Switch, type IconName } from '../ui';
 
@@ -159,7 +160,7 @@ function Flock({ session }: { session: Session }) {
         ) : (
           <div className="flock">
             {children.map((child) => (
-              <a key={child.id} className="nav-item" href={`#${sessionPath(child.id)}`}>
+              <a key={child.id} className={`nav-item ${unread(child) ? 'unread' : ''}`} href={`#${sessionPath(child.id)}`} title={unread(child) ? 'Not read yet' : undefined}>
                 <StateDot state={child.state} />
                 <span className="nav-item-main">
                   <span className="nav-item-title">{child.title}</span>
@@ -303,6 +304,16 @@ export function SessionPanel({ session, worker, view, full, setFull, collapsed, 
 
         <section className="panel-section">
           <div className="panel-actions">
+            {!session.archived_at && (
+              <Button
+                variant="text"
+                icon="bookmark"
+                title={unread(session) ? 'You have read it after all (Shift+U)' : 'Keep it on the list of what needs you, to come back to (Shift+U)'}
+                onClick={() => void attempt(() => (unread(session) ? markRead([session.id]) : keepUnread(session)))}
+              >
+                {unread(session) ? 'Mark read' : 'Mark unread'}
+              </Button>
+            )}
             <Button variant="text" icon="archive" onClick={archive}>
               {session.archived_at ? 'Unarchive' : 'Archive'}
             </Button>

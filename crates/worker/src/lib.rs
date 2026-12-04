@@ -567,7 +567,7 @@ impl Worker {
                 self.to_session(&session_id, Cmd::Configure { model, effort, context_tier, permission_mode })
             }
             ToWorker::Permission { session_id, request_id, allow, by } => self.to_session(&session_id, Cmd::Permission { request_id, allow, by }),
-            ToWorker::Answer { session_id, request_id, answer } => self.to_session(&session_id, Cmd::Answer { request_id, answer }),
+            ToWorker::Answer { session_id, request_id, answer, by } => self.to_session(&session_id, Cmd::Answer { request_id, answer, by }),
             ToWorker::Close { session_id, delete } => {
                 // Closing something that is already gone is a success.
                 if let Some(mailbox) = self.mailbox(&session_id) {
@@ -1219,19 +1219,58 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A question is answered by an answer that names it, and by nothing
+    /// else: a message that arrives while it is open — from Shepherd, which
+    /// may not have seen the question — is a message, and waits its turn.
     #[tokio::test]
-    async fn questions_block_and_a_plain_reply_answers_them() {
+    async fn only_an_answer_answers_a_question() {
         let dir = std::env::temp_dir().join(format!("shepherd-worker-test-{}", shepherd_protocol::enc::random_b32(8)));
         std::fs::create_dir_all(&dir).unwrap();
         let (worker, mut rx) = test_worker(&dir);
         worker.connected(HashMap::new());
         worker.handle(ToWorker::Start { session_id: "ses_q".into(), spec: spec(&dir), prompt: Some("ask me a question".into()), source: "user".into() }).await;
         let events = drain(&mut rx, SessionState::Waiting).await;
-        assert!(events.iter().any(|e| e.kind == kind::QUESTION));
-        worker.handle(say("ses_q", "Proper refactor")).await;
-        let events = drain(&mut rx, SessionState::Idle).await;
-        assert!(events.iter().any(|e| e.kind == kind::QUESTION_DONE && e.data["answer"] == "Proper refactor"));
+        let question = events.iter().find(|e| e.kind == kind::QUESTION).expect("a question").data["id"].as_str().unwrap().to_owned();
+
+        let message = ToWorker::Send {
+            session_id: "ses_q".into(),
+            text: "also add tests".into(),
+            mode: Delivery::Enqueue,
+            source: "orchestrator".into(),
+            heard: None,
+            images: Vec::new(),
+        };
+        worker.handle(message).await;
+        // An answer to a question that is not open is refused, and leaves no trace.
+        worker
+            .handle(ToWorker::Answer { session_id: "ses_q".into(), request_id: "q-none".into(), answer: "Quick fix".into(), by: "orchestrator".into() })
+            .await;
+        let mut refused = false;
+        let mut seen = Vec::new();
+        while let Ok(Some(message)) = tokio::time::timeout(std::time::Duration::from_millis(400), rx.recv()).await {
+            match message {
+                ToServer::Events { events, .. } => seen.extend(events),
+                ToServer::Live { kind: live, data, .. } if live == kind::ERROR => refused |= data["message"].as_str().unwrap().contains("no longer pending"),
+                _ => {}
+            }
+        }
+        assert!(refused, "the wrong answer was not refused");
+        assert!(
+            seen.iter().any(|e| e.kind == kind::USER && e.data["text"] == "also add tests" && e.data["source"] == "orchestrator"),
+            "the message is in the trace"
+        );
+        assert!(!seen.iter().any(|e| matches!(e.kind.as_str(), kind::QUESTION_DONE | kind::ERROR | kind::STATE)), "the question is still open: {seen:?}");
+
+        worker.handle(ToWorker::Answer { session_id: "ses_q".into(), request_id: question.clone(), answer: "Proper refactor".into(), by: "user".into() }).await;
+        let mut events = drain(&mut rx, SessionState::Idle).await;
+        assert!(events.iter().any(|e| e.kind == kind::QUESTION_DONE && e.data == json!({"id": question, "answer": "Proper refactor", "by": "user"})));
         assert!(events.iter().any(|e| e.kind == kind::ASSISTANT && e.data["text"].as_str().unwrap().contains("Going with: Proper refactor")));
+        // The message that waited is the next turn.
+        let said = |events: &[Event]| events.iter().any(|e| e.kind == kind::ASSISTANT && e.data["text"].as_str().unwrap().contains("You said: also add tests"));
+        if !said(&events) {
+            events = drain(&mut rx, SessionState::Idle).await;
+        }
+        assert!(said(&events), "the message was lost: {events:?}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

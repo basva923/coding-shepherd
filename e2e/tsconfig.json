@@ -13,5 +13,5 @@
     "noEmit": true,
     "types": ["node"]
   },
-  "include": ["*.ts", "tests", "../scripts/passkey.mjs", "../web/src/slash.ts", "../web/src/prompts.ts", "../web/src/spend.ts"]
+  "include": ["*.ts", "tests", "../scripts/passkey.mjs", "../web/src/slash.ts", "../web/src/prompts.ts", "../web/src/spend.ts", "../web/src/attention.ts"]
 }

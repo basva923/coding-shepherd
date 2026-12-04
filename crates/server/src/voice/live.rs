@@ -477,6 +477,43 @@ async fn converse(
     });
 
     conversation.tell(dialogue.hello());
+    // What the dialogue asks for is done here.
+    let carry_out = |effects: Vec<Effect>| {
+        for effect in effects {
+            match effect {
+                Effect::Tell(event) => conversation.tell(event),
+                Effect::Speak { epoch, seq, text } => {
+                    let _ = speak.send((epoch, seq, text));
+                }
+                Effect::Forget { before } => {
+                    floor.store(before, Ordering::SeqCst);
+                    conversation.clips.lock().unwrap().forget(before);
+                    conversation.fetched.notify_one();
+                }
+                Effect::Send { text, heard, answers } => {
+                    // Talking to a busy agent redirects it rather than queueing behind it.
+                    let busy = app.hub.session(&session_id).is_some_and(|s| is_active(&s.state));
+                    let mode = if busy { Delivery::Steer } else { Delivery::Enqueue };
+                    let sent = match answers {
+                        // The answer to the question that was read out.
+                        Some(question) => app.hub.answer(&session_id, &question, &text, "voice"),
+                        None => app.hub.send_spoken(&session_id, &text, mode, heard),
+                    };
+                    if let Err(message) = sent {
+                        conversation.tell(json!({"t": "error", "message": message}));
+                    }
+                }
+            }
+        }
+    };
+    // A session that waits for an answer says what it asked: nobody can
+    // answer by voice a question they were not read.
+    if session.state == SessionState::Waiting.as_str()
+        && let Ok(events) = app.hub.events_before(&session_id, u64::MAX >> 1, 60).await
+        && let Some(question) = crate::hub::open_requests(&events, kind::QUESTION).last()
+    {
+        carry_out(dialogue.waiting_on(question));
+    }
     let mut over = conversation.over.subscribe();
     let mut look = tokio::time::interval(Duration::from_secs(5));
     loop {
@@ -538,27 +575,7 @@ async fn converse(
             // The conversation ends with the sign-in it was opened with.
             _ = app.auth.ended(conversation.login) => break,
         };
-        for effect in effects {
-            match effect {
-                Effect::Tell(event) => conversation.tell(event),
-                Effect::Speak { epoch, seq, text } => {
-                    let _ = speak.send((epoch, seq, text));
-                }
-                Effect::Forget { before } => {
-                    floor.store(before, Ordering::SeqCst);
-                    conversation.clips.lock().unwrap().forget(before);
-                    conversation.fetched.notify_one();
-                }
-                Effect::Send { text, heard } => {
-                    // Talking to a busy agent redirects it rather than queueing behind it.
-                    let busy = app.hub.session(&session_id).is_some_and(|s| is_active(&s.state));
-                    let mode = if busy { Delivery::Steer } else { Delivery::Enqueue };
-                    if let Err(message) = app.hub.send_spoken(&session_id, &text, mode, heard) {
-                        conversation.tell(json!({"t": "error", "message": message}));
-                    }
-                }
-            }
-        }
+        carry_out(effects);
     }
 }
 

@@ -61,8 +61,9 @@ pub enum Effect {
     /// Make speech of a sentence.
     Speak { epoch: u64, seq: u64, text: String },
     /// Pass what was said on to the session. `heard`: it cut the reply
-    /// short, and that is how far the reply was heard.
-    Send { text: String, heard: Option<String> },
+    /// short, and that is how far the reply was heard. `answers`: it is
+    /// the answer to this question of the session, which was read out.
+    Send { text: String, heard: Option<String>, answers: Option<String> },
     /// The floor moved on: whatever belongs to an earlier one can go.
     Forget { before: u64 },
 }
@@ -90,6 +91,10 @@ pub struct Dialogue {
     cut_short: Option<String>,
     /// The browser knows that nothing more is coming.
     idle_told: bool,
+    /// The question of the session that was read out and has no answer
+    /// yet: what is said next answers it. Only a question that was heard
+    /// can be answered by voice; anything else that is said is a message.
+    asked: Option<String>,
 }
 
 /// What was said, as the lists below have it: lower case, without punctuation.
@@ -160,6 +165,7 @@ impl Dialogue {
             joined_mid_turn: active,
             cut_short: None,
             idle_told: !active,
+            asked: None,
         }
     }
 
@@ -242,6 +248,8 @@ impl Dialogue {
                 } else {
                     self.active = false;
                     self.joined_mid_turn = false;
+                    // A turn that ended took its question with it.
+                    self.asked = None;
                     // A message that was never finished (the turn was
                     // stopped) is not finished here either.
                     self.writing.clear();
@@ -249,21 +257,8 @@ impl Dialogue {
                 }
             }
             // Speech is the only channel here: what waits on the screen has to be said.
-            kind::QUESTION if !self.joined_mid_turn => {
-                let choices: Vec<String> = event
-                    .data
-                    .get("choices")
-                    .and_then(Value::as_array)
-                    .map(|list| list.iter().filter_map(Value::as_str).map(|choice| speakable(choice).trim_end_matches('.').to_owned()).take(6).collect())
-                    .unwrap_or_default();
-                let mut question = tail_free(&speakable(text("question")), 400);
-                if !choices.is_empty() {
-                    question.push_str(&format!(" The options are: {}.", choices.join("; ")));
-                }
-                if has_words(&question) {
-                    self.speak(vec![question], &mut out);
-                }
-            }
+            kind::QUESTION if !self.joined_mid_turn => self.ask(event, &mut out),
+            kind::QUESTION_DONE if self.asked.as_deref() == Some(text("id")) => self.asked = None,
             // Approving is done on the screen: a misheard word must not run a command.
             kind::PERMISSION if !self.joined_mid_turn => {
                 let what = tail_free(&speakable(text("title")), 120);
@@ -276,6 +271,36 @@ impl Dialogue {
             _ => {}
         }
         self.settle(&mut out);
+        out
+    }
+
+    /// Read a question of the session out, with its options. What the
+    /// person says next is its answer.
+    fn ask(&mut self, event: &Event, out: &mut Vec<Effect>) {
+        let text = |key: &str| event.data.get(key).and_then(Value::as_str).unwrap_or_default();
+        let choices: Vec<String> = event
+            .data
+            .get("choices")
+            .and_then(Value::as_array)
+            .map(|list| list.iter().filter_map(Value::as_str).map(|choice| speakable(choice).trim_end_matches('.').to_owned()).take(6).collect())
+            .unwrap_or_default();
+        let mut question = tail_free(&speakable(text("question")), 400);
+        if !choices.is_empty() {
+            question.push_str(&format!(" The options are: {}.", choices.join("; ")));
+        }
+        if has_words(&question) && !text("id").is_empty() {
+            self.asked = Some(text("id").to_owned());
+            self.speak(vec![question], out);
+        }
+    }
+
+    /// The session was waiting for an answer to this question when the
+    /// conversation began. It is said, although the turn it belongs to is
+    /// not: it is what the session waits for, and nobody can answer by
+    /// voice what they were never asked.
+    pub fn waiting_on(&mut self, question: &Event) -> Vec<Effect> {
+        let mut out = Vec::new();
+        self.ask(question, &mut out);
         out
     }
 
@@ -361,7 +386,7 @@ impl Dialogue {
         let unheard = unheard.or(self.cut_short.take());
         self.take_floor(&mut out);
         out.push(heard(&text, true, self.epoch));
-        out.push(Effect::Send { text, heard: unheard });
+        out.push(Effect::Send { text, heard: unheard, answers: self.asked.take() });
         out
     }
 
@@ -472,7 +497,8 @@ mod tests {
                 Effect::Tell(json!({"t": "heard", "utterance": 1, "text": "Skip that, what about the flag?", "accepted": true, "epoch": 2})),
                 Effect::Send {
                     text: "Skip that, what about the flag?".into(),
-                    heard: Some("The build is fixed and the tests pass again. There are two".into())
+                    heard: Some("The build is fixed and the tests pass again. There are two".into()),
+                    answers: None,
                 },
             ]
         );
@@ -534,7 +560,7 @@ mod tests {
         }
         // The same sound after the reply is an answer like any other.
         let answer = d.transcript(3, Ok("Hmm.".into()), at(1, 3, 0.0, false));
-        assert!(matches!(&answer[2], Effect::Send { text, heard: None } if text == "Hmm."), "{answer:?}");
+        assert!(matches!(&answer[2], Effect::Send { text, heard: None, .. } if text == "Hmm."), "{answer:?}");
         // Recognition that failed says so, and leaves the floor alone.
         let mut d = told_a_story();
         assert_eq!(told(&d.transcript(1, Err("the model is gone".into()), at(1, 1, 0.0, true))), ["error", "heard"]);
@@ -596,6 +622,27 @@ mod tests {
         assert_eq!(sentences(&question), ["Which approach do you prefer? The options are: Quick fix; Proper refactor."]);
         let approval = d.event(&event(kind::PERMISSION, json!({"id": "p1", "title": "Run a shell command", "detail": "rm -rf build/"})));
         assert_eq!(sentences(&approval), ["This needs your approval on the screen: Run a shell command."]);
+        // What is said next answers the question that was read out, and only that one.
+        let said = d.transcript(1, Ok("The proper refactor.".into()), at(1, 2, 0.0, false));
+        assert!(matches!(said.last(), Some(Effect::Send { text, answers: Some(id), .. }) if text == "The proper refactor." && id == "q1"), "{said:?}");
+        let more = d.transcript(2, Ok("And add tests.".into()), at(2, 0, 0.0, false));
+        assert!(matches!(more.last(), Some(Effect::Send { answers: None, .. })), "a second sentence is a message: {more:?}");
+        // A question somebody else answered, or whose turn ended, is not answered by what is said later.
+        d.event(&event(kind::QUESTION, json!({"id": "q2", "question": "Sure?"})));
+        d.event(&event(kind::QUESTION_DONE, json!({"id": "q2", "answer": "Yes"})));
+        assert!(matches!(d.transcript(3, Ok("Go on.".into()), at(3, 0, 0.0, false)).last(), Some(Effect::Send { answers: None, .. })));
+        d.event(&event(kind::QUESTION, json!({"id": "q3", "question": "Sure?"})));
+        d.event(&state("idle"));
+        assert!(matches!(d.transcript(4, Ok("Go on.".into()), at(4, 0, 0.0, false)).last(), Some(Effect::Send { answers: None, .. })));
+        // A conversation that begins while the session waits on a question: nothing of that turn
+        // was heard, so a message is a message — until the question is read out.
+        let mut d = Dialogue::new(true);
+        assert!(d.event(&event(kind::QUESTION, json!({"id": "q7", "question": "Missed?"}))).is_empty());
+        assert!(matches!(d.transcript(1, Ok("Hello?".into()), at(1, 0, 0.0, false)).last(), Some(Effect::Send { answers: None, .. })));
+        let mut d = Dialogue::new(true);
+        let waiting = d.waiting_on(&event(kind::QUESTION, json!({"id": "q8", "question": "Which one?", "choices": ["A", "B"]})));
+        assert_eq!(sentences(&waiting), ["Which one? The options are: A; B."]);
+        assert!(matches!(d.transcript(1, Ok("B.".into()), at(1, 1, 0.0, false)).last(), Some(Effect::Send { answers: Some(id), .. }) if id == "q8"));
         assert_eq!(sentences(&d.event(&event(kind::ERROR, json!({"message": "boom"})))), ["Something went wrong. Have a look at the screen."]);
         // Speech that could not be made is an error, and does not hold up the end of the turn.
         let mut d = told_a_story();

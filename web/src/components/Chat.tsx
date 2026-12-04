@@ -3,7 +3,7 @@
 // panel on the right, so the conversation gets the full height.
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { loadOlder, useStore, watch } from '../store';
+import { leftSession, loadOlder, reportRead, useStore, watch } from '../store';
 import type { Session, Worker } from '../types';
 import { Empty, Icon, Spinner } from '../ui';
 import { Composer } from './Composer';
@@ -21,7 +21,16 @@ function TracePane({ session, full }: { session: Session; full: boolean }) {
   useEffect(() => {
     stick.current = true;
     setAway(false);
+    return () => leftSession(session.id);
   }, [session.id]);
+  // A conversation that is in front of someone is read: now, and when the
+  // window comes back to the front with news in it.
+  useEffect(() => {
+    const report = () => reportRead(session);
+    report();
+    document.addEventListener('visibilitychange', report);
+    return () => document.removeEventListener('visibilitychange', report);
+  }, [session.id, session.news_seq, session.read_seq]);
 
   // Stay pinned to the newest content unless the reader scrolled away.
   useLayoutEffect(() => {

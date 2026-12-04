@@ -16,11 +16,11 @@ here has an end-to-end test (named in brackets; `smoke` is
   one as a project, start a session in a project (optionally in its own git
   worktree, with a chosen agent, model, reasoning effort and context
   window), message or
-  steer a session, read how it ended or its
+  steer a session, answer its question, read how it ended or its
   transcript, wait for it, stop it, read its diff, search all transcripts,
-  follow a session it did not start, archive sessions you are done with,
-  list routines and make, change or remove one when you ask
-  [shepherd, smoke, archive].
+  follow a session it did not start, list what waits for you, archive
+  sessions you are done with, list routines and make, change or remove one
+  when you ask [shepherd, smoke, archive, attention].
 - While it answers a session update it makes no routine: that waits for
   you [unit tests in `orchestrator.rs`].
 - Runs on GitHub Copilot or Claude Code, chosen in Settings [claude].
@@ -28,7 +28,12 @@ here has an end-to-end test (named in brackets; `smoke` is
   nothing of its own to a session's instructions [shepherd].
 - Told automatically when a session it owns finishes, asks something, needs
   an approval or fails, with how the turn ended; reports back
-  [shepherd, smoke].
+  [shepherd, attention, smoke].
+- **It never answers a question by accident.** A message it sends to a
+  session that waits on a question is refused and shows it the question, to
+  pass on to you. When you told it the answer, it gives it as an answer to
+  that question, and the conversation says that Shepherd answered
+  [attention, smoke, unit tests in `orchestrator.rs`].
 - Built to run for days across many projects: tools answer briefly and give
   detail on request, and a conversation is compacted when its context grows
   past a limit you set [smoke, settings].
@@ -103,6 +108,12 @@ here has an end-to-end test (named in brackets; `smoke` is
   `shell.rs` and `proc.rs`].
 - Approve or deny tool requests; answer the agent's questions by button,
   number key or text — options may be whole sentences [session, smoke].
+- **Only an answer answers a question.** While a session waits on one, the
+  message box answers it ("Type your answer…"), by the question's name. A
+  message that reaches the session any other way — from Shepherd, from a
+  page that did not show the question — is a message: it is kept, and is
+  the next turn once the question is answered [attention, smoke, unit test
+  in `worker/lib.rs`].
 - **Side questions** (`/ask`): answered from a copy of the conversation, so
   neither question nor answer becomes part of what the agent remembers;
   possible while the agent works [session, smoke].
@@ -111,9 +122,10 @@ here has an end-to-end test (named in brackets; `smoke` is
   archive and restore; delete [session, smoke].
 - **Archive what is done** in one step: from a session's row in the
   navigation or its tile on the board, with `e` (then on to the next
-  session), or every finished session at once ("Archive all" in the
-  navigation, "Archive done" on the board); busy sessions are left alone and
-  the notice offers **Undo**. Or ask Shepherd [archive].
+  session), or every finished session you have read at once ("Archive all"
+  in the navigation, "Archive done" on the board); busy sessions and
+  results you have not read are left alone, and the notice offers **Undo**.
+  Or ask Shepherd [archive, attention].
 - Usage per session: context window, tokens, model calls, cost (premium
   requests, credits or dollars, as the agent reports) [session, claude].
 - Full-text search across all transcripts [layout, smoke].
@@ -130,6 +142,40 @@ here has an end-to-end test (named in brackets; `smoke` is
   Shepherd continues from it. A conversation open in another process of the
   agent is not continued from Shepherd until it is closed there, so it
   never forks [terminal].
+
+## What needs you
+
+- **Read and unread.** A session is unread from the moment its turn ends,
+  it asks something, needs an approval or fails, until you have its
+  conversation in front of you. Unread sessions are bold with a blue dot;
+  one you never opened — started by Shepherd or by a routine — says "New".
+  The Shepherd conversation has the same mark [attention, logic; unit test
+  in `hub.rs`].
+- **One list of what to do next.** "Needs you" in the navigation holds the
+  sessions that ask you something or wait for an approval, then the ones
+  that failed, then the finished ones you have not read; "Working" and
+  "Done" follow. Showing one project still says how many need you in the
+  others [attention, projects, logic].
+- **Reading is looking, or acting.** Opening a conversation reads it, in a
+  window that is in front; so does writing, answering or deciding in it,
+  from its page or from its tile on the board. A turn that ends while you
+  watch is read; one that ends while you look elsewhere is not. Shepherd
+  reading or answering a session is not you reading it [attention, smoke].
+- **Mark read, mark unread.** "Mark read" in the navigation deals with
+  every finished session at once and leaves what waits for you; a tile on
+  the board has a button for it. `Shift+U` marks the open session unread,
+  to come back to, and it stays so while you look at it [attention].
+- **`U` goes to the next session that needs you**, in the order of the
+  list, and says so when nothing does [attention, logic].
+- **The tab says how much waits**: `(3) Coding Shepherd` [attention].
+- What you read is kept on the server, so it is the same in every browser
+  and on every device, and after a restart [smoke].
+- A turn in which the agent said nothing (it was stopped, it only
+  compacted its conversation) is no news; nor is what you do in a terminal
+  in a conversation that Shepherd follows [unit test in `hub.rs`].
+- **Ask Shepherd what needs you**: it lists the sessions that wait for an
+  answer, an approval or a look, and the results you have not read
+  [attention, smoke].
 
 ## Message box
 
@@ -168,12 +214,13 @@ here has an end-to-end test (named in brackets; `smoke` is
 - A command palette (Ctrl/⌘ K) finds sessions and actions from anywhere,
   also from inside the message box [shortcuts].
 - Shortcuts for everything frequent: new session, next and previous
-  session, archive this session (`e`), go to Shepherd, board, projects,
+  session, the next session that needs you (`u`), mark this session unread
+  or read (`Shift+U`), archive this session (`e`), go to Shepherd, board, projects,
   routines, workers, skills, settings and spending, the
   views of a session, the message box, folding the side panels, stopping a
   turn, queueing a message, approving and denying, picking an answer, and a
   voice conversation (start or end it, stop the reading, the microphone)
-  [shortcuts, spending, session, voice].
+  [shortcuts, spending, session, voice, attention].
 - Keys that decide something (approve, deny, pick an answer) only act on
   the session that is open, on one request at a time, and never on the
   board [shortcuts, session].
@@ -246,8 +293,13 @@ here has an end-to-end test (named in brackets; `smoke` is
 
 ## Board
 
-- All live sessions side by side, those needing attention first, each with
-  its project, its latest activity and a quick reply box [board].
+- Tiles big enough to read in: two or three side by side, each most of a
+  window high, with text at the size of a conversation [board].
+- All live sessions side by side — who waits for you or failed first, then
+  what is at work, then what there is to read, then what is done — each
+  with its project, what it needs from you, its latest activity and a quick
+  reply box; what is typed in the tile of a session that asks something
+  answers its question [board, attention, logic].
 - Shows every project, or the one chosen in the navigation; "Archive done"
   then archives that project's finished sessions [projects].
 
@@ -412,7 +464,9 @@ here has an end-to-end test (named in brackets; `smoke` is
   answer ends sooner. A soft tone says that you were heard; it can be
   turned off [voice, detector].
 - A question the agent asks is read with its options, and what you say
-  answers it. A tool request is announced and decided on the screen
+  next answers it — that question, and only one that was read out. A
+  question the session was already waiting on when the conversation began
+  is read out first. A tool request is announced and decided on the screen
   [unit tests in `dialogue.rs`].
 - The conversation survives a broken connection: it reconnects and goes on
   where it was, without saying anything twice [voice].

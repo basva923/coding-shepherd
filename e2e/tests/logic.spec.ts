@@ -1,9 +1,12 @@
 // The parts of the web UI that only compute — what a slash or an
 // exclamation mark at the start of a message means, what a saved prompt
-// becomes, how what was spent is put into days, weeks and bars — on their
+// becomes, how what was spent is put into days, weeks and bars, which
+// sessions need you and in what order — on their
 // own: no browser, no server. What the pages do with them is in the specs
 // of the features (prompts, shell, spending).
 import { expect, test } from '@playwright/test';
+import { boardOrder, groups, isNew, needs, nextInQueue, openQuestion, ordered, queue, tabTitle, unread } from '../../web/src/attention';
+import type { Session, TraceEvent } from '../../web/src/types';
 import { expandPrompt, fillPrompt, kept, summary, takesInput } from '../../web/src/prompts';
 import { matching, parseCommand, parseShell, type MenuEntry } from '../../web/src/slash';
 import { addDays, ALL, bars, compactCount, dayLabel, formatAmount, measure, metricsWith, niceScale, OTHER, rankSeries, totals, weekStart, type Amount, type SpendReport, type SpendRow } from '../../web/src/spend';
@@ -196,5 +199,91 @@ test.describe('spending', () => {
       expect(ticks.length, String(max)).toBeGreaterThanOrEqual(3);
       expect(ticks.length, String(max)).toBeLessThanOrEqual(7);
     }
+  });
+});
+
+test.describe('what needs you', () => {
+  let made = 0;
+  /** A session as the lists have it; each one made later than the one before. */
+  const session = (title: string, change: Partial<Session> = {}): Session =>
+    ({ id: `ses_${title}`, title, kind: 'coding', state: 'idle', state_reason: null, project_id: 'prj_a', archived_at: null, read_seq: 0, news_seq: 0, updated_at: ++made, ...change }) as Session;
+  const titles = (list: Session[]) => list.map((s) => s.title);
+
+  test('a session needs you when it waits, when it failed, and when it ended unread', () => {
+    expect(needs(session('question', { state: 'waiting', state_reason: 'question' }))).toBe('answer');
+    expect(needs(session('approval', { state: 'waiting', state_reason: 'permission' }))).toBe('approval');
+    expect(needs(session('failed', { state: 'error' }))).toBe('look');
+    expect(needs(session('ended', { news_seq: 9, read_seq: 4 }))).toBe('read');
+    expect(needs(session('read', { news_seq: 9, read_seq: 9 }))).toBeNull();
+    expect(needs(session('never said anything'))).toBeNull();
+    // At work it needs nobody, also with something unread in it; put away, neither.
+    const working = session('working', { state: 'running', news_seq: 9, read_seq: 4 });
+    expect(needs(working)).toBeNull();
+    expect(unread(working)).toBe(true);
+    expect(needs(session('archived', { state: 'error', archived_at: 1 }))).toBeNull();
+    // New: unread and never opened. A session of an older server has no marks at all.
+    expect(isNew(session('new', { news_seq: 3 }))).toBe(true);
+    expect(isNew(session('opened', { news_seq: 9, read_seq: 3 }))).toBe(false);
+    expect(unread({ ...session('old'), read_seq: undefined, news_seq: undefined } as unknown as Session)).toBe(false);
+  });
+
+  test('one list, in the order to take it', () => {
+    const all = [
+      session('read long ago', { news_seq: 2, read_seq: 2 }),
+      session('finished first', { news_seq: 5 }),
+      session('failed', { state: 'error' }),
+      session('asks', { state: 'waiting', state_reason: 'question' }),
+      session('busy', { state: 'running' }),
+      session('finished last', { news_seq: 5, read_seq: 1 }),
+      session('wants approval', { state: 'waiting', state_reason: 'permission' }),
+      session('elsewhere', { state: 'waiting', project_id: 'prj_b' }),
+      session('put away', { state: 'error', archived_at: 1 }),
+      session('Shepherd', { kind: 'orchestrator', project_id: null }),
+    ];
+    const shown = groups(all, 'prj_a');
+    // Who waits for you, then what failed, then what there is to read; each latest first.
+    expect(titles(shown.attention)).toEqual(['wants approval', 'asks', 'failed', 'finished last', 'finished first']);
+    expect(titles(shown.working)).toEqual(['busy']);
+    expect(titles(shown.done)).toEqual(['read long ago']);
+    expect(titles(shown.archived)).toEqual(['put away']);
+    expect(shown.shepherd?.title).toBe('Shepherd');
+    // Every project: the one that waits elsewhere is there too.
+    expect(titles(groups(all).attention)).toContain('elsewhere');
+    expect(titles(ordered(all, 'prj_a'))).toEqual(['Shepherd', 'wants approval', 'asks', 'failed', 'finished last', 'finished first', 'busy', 'read long ago']);
+    // The board is for watching: what is at work comes before what there is to read.
+    expect(titles(boardOrder(all, 'prj_a'))).toEqual(['wants approval', 'asks', 'failed', 'busy', 'finished last', 'finished first', 'read long ago']);
+    // Shepherd is in the queue when it has something for you, after the sessions that wait.
+    expect(titles(queue(all, 'prj_a'))).not.toContain('Shepherd');
+    const told = all.map((s) => (s.kind === 'orchestrator' ? { ...s, news_seq: 4 } : s));
+    expect(titles(queue(told, 'prj_a')).at(-1)).toBe('Shepherd');
+  });
+
+  test('"next" walks the queue and comes round', () => {
+    const all = [session('c', { news_seq: 1 }), session('b', { news_seq: 1 }), session('a', { news_seq: 1 }), session('done')];
+    expect(titles(queue(all))).toEqual(['a', 'b', 'c']);
+    expect(nextInQueue(all, '')?.title).toBe('a');
+    expect(nextInQueue(all, 'ses_done')?.title).toBe('a');
+    expect(nextInQueue(all, 'ses_a')?.title).toBe('b');
+    expect(nextInQueue(all, 'ses_b')?.title).toBe('c');
+    expect(nextInQueue(all, 'ses_c')?.title).toBe('a');
+    // The only one that needs you has no next; nor has an empty queue.
+    expect(nextInQueue([session('only', { news_seq: 1 })], 'ses_only')).toBeUndefined();
+    expect(nextInQueue([session('done')], '')).toBeUndefined();
+    expect(tabTitle(0)).toBe('Coding Shepherd');
+    expect(tabTitle(3)).toBe('(3) Coding Shepherd');
+  });
+
+  test('the question a session waits on is the latest one without an answer', () => {
+    let seq = 0;
+    const event = (kind: string, data: Record<string, unknown> = {}): TraceEvent => ({ seq: ++seq, ts: 0, kind, data });
+    const asked = (id: string) => event('question', { id, question: 'Which?' });
+    const state = (name: string) => event('state', { state: name });
+    expect(openQuestion([])).toBeUndefined();
+    expect(openQuestion([state('running'), asked('q1'), state('waiting')])?.data.id).toBe('q1');
+    expect(openQuestion([asked('q1'), event('question_done', { id: 'q1', answer: 'A' }), state('running')])).toBeUndefined();
+    expect(openQuestion([asked('q1'), event('question_done', { id: 'q1' }), asked('q2'), state('waiting'), event('user', { text: 'a message' })])?.data.id).toBe('q2');
+    // A turn that ended took its question with it: what is typed then is a message.
+    expect(openQuestion([asked('q1'), state('idle')])).toBeUndefined();
+    expect(openQuestion([asked('q1'), state('error'), state('running')])).toBeUndefined();
   });
 });

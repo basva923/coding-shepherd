@@ -22,7 +22,8 @@
 //! orchestration tools, so the whole chain can be tested end to end:
 //! `list workers`, `list sessions`,
 //! `[on <worker>] [in <dir>] [model <id>] [effort <level>] [context <tier>] start: <task>`,
-//! `tell <session>: <message>`, `stop <session>`, `diff <session>`,
+//! `tell <session>: <message>`, `answer <session>: <question id> <answer>`,
+//! `what needs me`, `stop <session>`, `diff <session>`,
 //! `approve <session>: <request id>`, `use skill <name>`, `list routines`,
 //! `routine <name> in <project> at <cron schedule>: <prompt>`,
 //! `remove routine <name>`, and `show instructions` (what it was told to be).
@@ -298,6 +299,13 @@ fn parse_instruction(prompt: &str) -> Instruction {
         let request = text[8 + session.len() + 1..].trim();
         return Instruction::Tool("decide_permission", json!({"session_id": text[8..8 + session.len()].trim(), "request_id": request, "allow": true}));
     }
+    // `answer <session>: <question id> <the answer>`
+    if let Some(rest) = lower.strip_prefix("answer ")
+        && let Some((session, _)) = rest.split_once(':')
+    {
+        let (request, answer) = text[7 + session.len() + 1..].trim().split_once(' ').unwrap_or_default();
+        return Instruction::Tool("answer_question", json!({"session_id": text[7..7 + session.len()].trim(), "request_id": request, "answer": answer.trim()}));
+    }
     if lower == "archive done" {
         return Instruction::Tool("archive_sessions", json!({"done": true}));
     }
@@ -329,6 +337,9 @@ fn parse_instruction(prompt: &str) -> Instruction {
     }
     if lower.contains("list projects") {
         return Instruction::Tool("list_projects", json!({}));
+    }
+    if lower.contains("what needs me") {
+        return Instruction::Tool("list_sessions", json!({"needs_user": true}));
     }
     if lower.contains("list sessions") {
         return Instruction::Tool("list_sessions", json!({}));
@@ -422,7 +433,7 @@ impl Shared {
             Instruction::Update(line) => self.say(&format!("Update: {line}"), pace).await,
             Instruction::Instructions => self.say(&self.instructions, Duration::ZERO).await,
             Instruction::Unknown => {
-                self.say("I am the scripted test orchestrator. Try: list workers, list sessions, archive <session>, archive done, [on <worker>] [in <dir>] start: <task>, tell <session>: <message>, stop <session>, use skill <name>.", pace)
+                self.say("I am the scripted test orchestrator. Try: list workers, list sessions, archive <session>, archive done, [on <worker>] [in <dir>] start: <task>, tell <session>: <message>, answer <session>: <question id> <answer>, stop <session>, use skill <name>.", pace)
                     .await
             }
         }
@@ -602,6 +613,10 @@ mod tests {
         assert_eq!(
             parse_instruction("In Webshop start: Fix the cart"),
             Instruction::Tool("start_session", json!({"prompt": "Fix the cart", "agent": "mock", "project": "Webshop"}))
+        );
+        assert_eq!(
+            parse_instruction("answer Fix the cart: q3 Proper refactor"),
+            Instruction::Tool("answer_question", json!({"session_id": "Fix the cart", "request_id": "q3", "answer": "Proper refactor"}))
         );
         assert_eq!(
             parse_instruction("tell Fix the cart: also add tests"),

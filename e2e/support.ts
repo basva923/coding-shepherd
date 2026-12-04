@@ -159,6 +159,21 @@ export async function tell(request: APIRequestContext, id: string, text: string)
   await expect.poll(async () => (await trace(request, id, 50)).some((event) => event.seq > before && event.kind === 'state' && event.data.state === 'idle'), { timeout: 30_000 }).toBeTruthy();
 }
 
+/** Answer the question a session waits on, as its page does: an answer names its question. */
+export async function answer(request: APIRequestContext, id: string, text: string) {
+  const question = (await trace(request, id, 200)).findLast((event) => event.kind === 'question');
+  expect(question, 'the session asked nothing').toBeTruthy();
+  await api(request, 'post', `/api/sessions/${id}/answer`, { request_id: question!.data.id, answer: text });
+}
+
+/** Mark sessions as read, as looking at their conversation does (`read` false: unread again). */
+export async function markRead(request: APIRequestContext, ids: string[], read = true) {
+  await api(request, 'post', '/api/sessions/read', { ids, read });
+}
+
+/** A session's row in the navigation, by its title. `needs`: and by what it says the session needs from you. */
+export const navRow = (page: Page, title: string, needs = '') => navigation(page).getByRole('link', { name: new RegExp(`${title}\\b.*${needs}`) });
+
 /** Send a message with a picture, as the message box does: the picture first, then the message that names it. */
 export async function tellWithPicture(request: APIRequestContext, id: string, text: string, picture: Buffer) {
   const uploaded = await request.post(`/api/sessions/${id}/pictures`, { headers: { ...headers, 'content-type': 'application/octet-stream' }, data: picture });

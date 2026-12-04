@@ -306,8 +306,9 @@ export function Segmented<T extends string>({ options, value, onChange, label }:
   );
 }
 
-export function StateDot({ state, offline }: { state: SessionState; offline?: boolean }) {
-  return <span className={`dot dot-${offline ? 'offline' : state}`} title={offline ? 'Worker offline' : state} />;
+/** `unread`: its turn ended and nobody read how — the dot of something to read. */
+export function StateDot({ state, offline, unread }: { state: SessionState; offline?: boolean; unread?: boolean }) {
+  return <span className={`dot dot-${offline ? 'offline' : unread ? 'unread' : state}`} title={offline ? 'Worker offline' : unread ? 'Finished, not read yet' : state} />;
 }
 
 export function Spinner() {

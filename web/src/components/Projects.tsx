@@ -6,6 +6,7 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { api, errorMessage } from '../api';
+import { needs } from '../attention';
 import { isActive, navigate, setPrefs, shortPath } from '../lib';
 import { attempt, createProject, removeProject, renameProject, useStore } from '../store';
 import type { DirListing, Project, Session } from '../types';
@@ -191,10 +192,10 @@ export function AddProject({ workerId, onClose, onCreated }: { workerId?: string
 function activity(sessions: Session[]): string {
   const live = sessions.filter((s) => !s.archived_at);
   if (live.length === 0) return sessions.length ? `${sessions.length} archived` : 'no sessions yet';
-  const needs = live.filter((s) => s.state === 'waiting' || s.state === 'error').length;
-  const working = live.filter((s) => isActive(s.state) && s.state !== 'waiting').length;
-  const done = live.length - needs - working;
-  return [needs && `${needs} need${needs === 1 ? 's' : ''} you`, working && `${working} working`, done && `${done} done`].filter(Boolean).join(' · ');
+  const waiting = live.filter((s) => needs(s)).length;
+  const working = live.filter((s) => !needs(s) && isActive(s.state)).length;
+  const done = live.length - waiting - working;
+  return [waiting && `${waiting} need${waiting === 1 ? 's' : ''} you`, working && `${working} working`, done && `${done} done`].filter(Boolean).join(' · ');
 }
 
 function ProjectCard({ project, sessions, onNew }: { project: Project; sessions: Session[]; onNew: (projectId: string) => void }) {

@@ -4,7 +4,7 @@
 import os from 'node:os';
 import path from 'node:path';
 import { expect, test } from '@playwright/test';
-import { api, chooseFolder, makeRepo, navigation, notice, replies, sessionPanel, startSession, waitForState } from '../support';
+import { answer, api, chooseFolder, makeRepo, markRead, navigation, notice, replies, sessionPanel, startSession, waitForState } from '../support';
 
 interface Project {
   id: string;
@@ -79,6 +79,8 @@ test.describe('projects', () => {
   test('the navigation and the board show every project, or one', async ({ page, request }) => {
     const post = await startSession(request, { cwd: blog, prompt: 'write a post', title: 'Blog post' });
     await waitForState(request, post.id, 'idle');
+    // (Read: this is about where sessions are shown, not about what needs you.)
+    await markRead(request, [post.id]);
     await page.goto('/#/board');
     const nav = navigation(page);
     // Where the list mixes projects, each row says which one it is in.
@@ -91,14 +93,20 @@ test.describe('projects', () => {
     await expect(page.getByRole('article', { name: 'stock the shelves' })).toBeVisible();
     await expect(page.getByRole('article', { name: 'Blog post' })).toHaveCount(0);
     await expect(page.getByText('1 session in Shop')).toBeVisible();
-    // Showing one project does not hide that another one waits for you.
+    // Showing one project does not hide that another one waits for you. (Other tests may have left some waiting too.)
+    const elsewhere = nav.getByRole('button', { name: /^Needs you in other projects/ });
+    const others = async () => ((await elsewhere.count()) ? Number(/\d+$/.exec(((await elsewhere.textContent()) ?? '').trim())?.[0]) : 0);
+    const before = await others();
     const waiting = await startSession(request, { cwd: blog, prompt: 'ask me a question', title: 'Blog question' });
     await waitForState(request, waiting.id, 'waiting');
-    await expect(nav.getByRole('button', { name: 'Needs you in other projects 1' })).toBeVisible();
+    await expect.poll(others).toBe(before + 1);
     await expect(nav.getByRole('link', { name: /Blog question/ })).toHaveCount(0);
-    await api(request, 'post', `/api/sessions/${waiting.id}/messages`, { text: 'Quick fix' });
+    await answer(request, waiting.id, 'Quick fix');
     await waitForState(request, waiting.id, 'idle');
-    await expect(nav.getByRole('button', { name: /Needs you in other projects/ })).toHaveCount(0);
+    // How it ended is something to read, there: it still needs you, until it was.
+    await expect.poll(others).toBe(before + 1);
+    await markRead(request, [waiting.id]);
+    await expect.poll(others).toBe(before);
     // "Archive done" is about what is shown, not about every project.
     await expect(page.getByRole('button', { name: 'Archive done (1)' })).toBeVisible();
     // A new session starts in the project that is shown.
@@ -137,7 +145,7 @@ test.describe('projects', () => {
     page.once('dialog', (dialog) => dialog.accept());
     await card.getByRole('button', { name: 'Remove this project' }).click();
     await expect(notice(page, '1 session of "Webshop" is still working')).toBeVisible();
-    await api(request, 'post', `/api/sessions/${busy.id}/messages`, { text: 'Quick fix' });
+    await answer(request, busy.id, 'Quick fix');
     await waitForState(request, busy.id, 'idle');
 
     page.once('dialog', (dialog) => {

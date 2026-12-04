@@ -18,8 +18,49 @@ All notable changes to this project are documented here. The format follows
   it runs, with `/window`, and as a default in Settings. Shepherd can start
   a session with the larger window when you ask for it. The larger window
   costs more per request.
+- **What needs you.** Sessions now have a read status. A session whose turn
+  ended while you were not looking is unread — bold, with a blue dot — and
+  one that Shepherd or a routine started and you never opened says **New**.
+  "Needs you" in the navigation is the one list of what to do next: the
+  sessions that ask you something or wait for an approval first, then what
+  failed, then what there is to read. Opening a conversation reads it, and
+  so does writing or answering in it; "Mark read" deals with the finished
+  ones at once. The board says on every tile what it needs and how many
+  need you, and the tab's title counts them — `(3) Coding Shepherd`.
+  What you read is kept on the server: the same on every device.
+- **`U` goes to the next session that needs you**, and `Shift+U` marks the
+  open session unread, to come back to (again: read). Both are in the
+  command palette too.
+- **Ask Shepherd what needs you.** It can list the sessions that wait for
+  an answer, an approval or a look, and the results you have not read.
+
+### Changed
+
+- **A question is answered by an answer, and by nothing else.** A message
+  that reached a session while it waited on a question used to be taken as
+  the answer — whoever sent it. Shepherd passing something on, or a message
+  queued a moment too soon, answered a question its sender had never seen.
+  Now only an answer does: yours in the message box or on the question's
+  card (the box says "Type your answer…" while one is open), the spoken one
+  in a voice conversation that read the question out, or Shepherd's, with
+  the question in front of it. Any other message waits its turn.
+- **Shepherd is shown a session's question.** A message from Shepherd to a
+  session that asked something is refused, with the question, so that it
+  asks you instead. When you told it the answer it gives it explicitly, and
+  the conversation says "answered by Shepherd".
+- **Bigger tiles on the board.** A tile is wide and high enough to read
+  what its session is doing — two or three side by side, most of a window
+  high, with text at the size of a conversation.
+- **"Archive all" and "Archive done" leave what you have not read.**
+  Finished sessions that are still unread stay in "Needs you".
+- A voice conversation that starts while its session waits on a question
+  reads that question out first.
 
 ### Fixed
+
+- **Shepherd is told when a session asks something or needs an approval.**
+  It was only told when a session finished or failed, so a question could
+  sit unseen until you looked at the session yourself.
 
 - **Wrapped Markdown flows on.** A single line break inside a paragraph no
   longer breaks the line in a Markdown preview or an agent's answer; as in

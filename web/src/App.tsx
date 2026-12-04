@@ -4,9 +4,10 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from './api';
+import { nextInQueue, ordered, queue, tabTitle, unread } from './attention';
 import { applyTheme, glance, isActive, navigate, sessionPath, setPrefs, useNarrow, usePrefs, useRoute, type Route } from './lib';
 import { listen, type Shortcut } from './shortcuts';
-import { archiveSessions, attempt, dismiss, getState, notify, start, useStore } from './store';
+import { archiveDone, archiveSessions, attempt, dismiss, getState, keepUnread, markRead, notify, start, useStore } from './store';
 import type { Session } from './types';
 import { Button, Empty, IconButton, Spinner } from './ui';
 import { currentLive, endLive, interruptLive, muteLive, startLive, useLive } from './voice';
@@ -147,19 +148,22 @@ function SessionScreen({ route, panelOpen, closePanel, onNew, onShortcuts, full,
   );
 }
 
-/** The sessions in the order the navigation shows them: what needs attention first. */
-function navOrder(sessions: Record<string, Session>): Session[] {
-  const live = Object.values(sessions)
-    .filter((s) => !s.archived_at)
-    .sort((a, b) => b.updated_at - a.updated_at);
-  const coding = live.filter((s) => s.kind === 'coding');
-  return [
-    ...live.filter((s) => s.kind === 'orchestrator'),
-    ...coding.filter((s) => s.state === 'waiting' || s.state === 'error'),
-    ...coding.filter((s) => s.state === 'running' || s.state === 'starting'),
-    ...coding.filter((s) => s.state === 'idle' || s.state === 'closed'),
-  ];
+/** How much needs you, in the title of the tab: seen from another tab, another window, the taskbar.
+ *  A component of its own, so that only this follows every change of every session. */
+function TabTitle() {
+  const sessions = useStore((s) => s.sessions);
+  const needing = useMemo(() => queue(Object.values(sessions)).length, [sessions]);
+  useEffect(() => {
+    document.title = tabTitle(needing);
+    return () => {
+      document.title = tabTitle(0);
+    };
+  }, [needing]);
+  return null;
 }
+
+/** The sessions in the order the navigation shows them: what needs you first. */
+const navOrder = (sessions: Record<string, Session>): Session[] => ordered(Object.values(sessions));
 
 export function App() {
   const auth = useStore((s) => s.auth);
@@ -224,6 +228,17 @@ export function App() {
       const done = await attempt(() => archiveSessions({ ids: [sessionId] }));
       if (done?.length) navigate(next ? sessionPath(next.id) : '/');
     };
+    // On to whatever needs you next: who waits for you, what failed, what there is to read.
+    const nextNeed = () => {
+      const next = nextInQueue(Object.values(getState().sessions), sessionId);
+      if (next) glance(next.id);
+      else notify('info', queue(Object.values(getState().sessions)).length ? 'This is the only session that needs you.' : 'Nothing needs you right now.');
+    };
+    // Keep the open session on the list, to come back to; pressed again, it is read after all.
+    const toggleRead = () => {
+      const session = getState().sessions[sessionId];
+      if (session) void attempt(() => (unread(session) ? markRead([session.id]) : keepUnread(session)));
+    };
     const focusBox = () => document.querySelector<HTMLTextAreaElement>('.composer textarea')?.focus();
     const view = (target: 'chat' | 'files' | 'changes') => () => coding && navigate(sessionPath(sessionId, target));
     return [
@@ -232,6 +247,7 @@ export function App() {
       { keys: 'n', label: 'New session', group: 'Anywhere', run: () => setCreating({ prompt: '' }) },
       { keys: 'j', label: 'Next session', group: 'Anywhere', run: step(1, false) },
       { keys: 'k', label: 'Previous session', group: 'Anywhere', run: step(-1, false) },
+      { keys: 'u', label: 'Next session that needs you', group: 'Anywhere', run: nextNeed },
       { keys: 'alt+ArrowDown', label: 'Next session (also while typing)', group: 'Anywhere', run: step(1, true) },
       { keys: 'alt+ArrowUp', label: 'Previous session (also while typing)', group: 'Anywhere', run: step(-1, true) },
       { keys: '[', label: 'Show or hide the navigation', group: 'Anywhere', run: () => setPrefs({ navCollapsed: !prefs.navCollapsed }) },
@@ -251,6 +267,7 @@ export function App() {
       { keys: 'mod+.', label: 'Stop the current turn', group: 'In a session', run: () => sessionId && void attempt(() => api.post(`/api/sessions/${sessionId}/abort`)) },
       { keys: 't', label: 'Show or hide the full trace', group: 'In a session', run: () => sessionId && setFull((current) => !current) },
       { keys: 'e', label: 'Archive this session and go to the next', group: 'In a session', run: () => sessionId && void archiveOpen() },
+      { keys: 'shift+u', label: 'Mark this session unread, or read', group: 'In a session', run: () => sessionId && toggleRead() },
       {
         keys: 'v',
         label: 'Start a voice conversation with this session, or end it',
@@ -295,7 +312,32 @@ export function App() {
       { id: 'a-spending', label: 'Spending', detail: 'per project, by day and by week', icon: 'chart', keys: 'g $', run: () => navigate('/settings/spending') },
       { id: 'a-settings', label: 'Settings', icon: 'settings', keys: 'g ,', run: () => navigate('/settings') },
       { id: 'a-shortcuts', label: 'Keyboard shortcuts', icon: 'keyboard', keys: '?', run: () => setShortcutHelp(true) },
-      { id: 'a-archive-done', label: 'Archive every finished session', icon: 'archive', run: () => void attempt(() => archiveSessions({ done: true })) },
+      {
+        id: 'a-next-need',
+        label: 'Next session that needs you',
+        icon: 'bolt',
+        keys: 'u',
+        run: () => {
+          const next = nextInQueue(Object.values(getState().sessions), sessionId);
+          if (next) navigate(sessionPath(next.id));
+          else notify('info', 'Nothing else needs you right now.');
+        },
+      },
+      {
+        id: 'a-read-all',
+        label: 'Mark every finished session as read',
+        icon: 'check',
+        run: () =>
+          void attempt(() =>
+            markRead(
+              Object.values(getState().sessions)
+                .filter((s) => !s.archived_at && s.state !== 'waiting' && s.state !== 'error' && unread(s))
+                .slice(0, 1000)
+                .map((s) => s.id),
+            ),
+          ),
+      },
+      { id: 'a-archive-done', label: 'Archive every finished session that you read', icon: 'archive', run: () => void attempt(() => archiveDone()) },
       { id: 'a-theme', label: `Theme: switch to ${dark ? 'light' : 'dark'}`, icon: 'eye', run: () => setPrefs({ theme: dark ? 'light' : 'dark' }) },
     ];
     if (coding) {
@@ -304,6 +346,19 @@ export function App() {
         { id: 'a-files', label: 'This session: files', icon: 'folder', keys: '2', run: () => navigate(sessionPath(sessionId, 'files')) },
         { id: 'a-changes', label: 'This session: changes', icon: 'git', keys: '3', run: () => navigate(sessionPath(sessionId, 'changes')) },
       );
+    }
+    if (sessionId) {
+      list.push({
+        id: 'a-unread',
+        label: 'This session: mark unread',
+        detail: 'to come back to',
+        icon: 'bookmark',
+        keys: 'shift+u',
+        run: () => {
+          const session = getState().sessions[sessionId];
+          if (session) void attempt(() => keepUnread(session));
+        },
+      });
     }
     return list;
   }, [sessionId, coding, prefs.theme]);
@@ -329,6 +384,7 @@ export function App() {
   const session = route.page === 'session';
   return (
     <div className="app">
+      <TabTitle />
       <Nav route={route} collapsed={narrow || prefs.navCollapsed} open={narrow && navOpen} onNew={() => openNew()} onNavigate={() => setNavOpen(false)} />
       <div
         className={`backdrop ${narrow && (navOpen || panelOpen) ? 'open' : ''}`}

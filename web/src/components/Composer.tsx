@@ -4,6 +4,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { api, errorMessage } from '../api';
 import { attach, MAX_PICTURES, PICTURE_TYPES, pictureFiles, release, type Attachment } from '../attachments';
+import { openQuestion } from '../attention';
 import { appCommands, commandsFor, loadAgentCommands, matching, parseCommand, parseShell, runShell, type CommandContext, type MenuEntry } from '../commands';
 import { isActive, modKey, usePrefs, wasGlanced } from '../lib';
 import { fillPrompt, kept } from '../prompts';
@@ -138,7 +139,11 @@ export function Composer({ session, worker, onNewSession, onToggleTrace, onShort
   const online = !!worker?.online;
   const busy = isActive(session.state);
   const voiceReady = voice.state === 'ready';
-  const waitingOn = session.state === 'waiting' ? session.state_reason : null;
+  // The question the session waits on, as the conversation above shows it:
+  // what is typed now answers that question, by name. Nothing else does — a
+  // message sent while a question is open is a message.
+  const question = useStore((s) => (session.state === 'waiting' ? openQuestion(s.traces[session.id]?.events ?? []) : undefined));
+  const waitingOn = question ? 'question' : null;
   // On a touch keyboard Enter is the only way to break a line.
   const enterSends = prefs.enterSends && !window.matchMedia('(pointer: coarse)').matches;
 
@@ -245,11 +250,22 @@ export function Composer({ session, worker, onNewSession, onToggleTrace, onShort
     return true;
   };
 
+  /** Answer the question that is open. An answer is words: pictures stay in the box for a message. */
+  const answer = async (message: string) => {
+    if (!question) return;
+    if (!message) return notify('info', 'An answer is text: type it, then send the pictures with your next message.');
+    await api.post(`/api/sessions/${session.id}/answer`, { request_id: question.data.id, answer: message });
+    if (pictures.length) notify('info', 'An answer is text: the pictures stay here for your next message.');
+  };
+
   const send = async (mode: Delivery, message = text.trim()) => {
     if ((!message && pictures.length === 0) || sending) return;
     setSending(true);
     try {
-      if (!(await runCommand(message, mode))) await post(message, mode);
+      if (await runCommand(message, mode)) {
+        /* a command of the app, of the agent, or for the session's folder */
+      } else if (question) await answer(message);
+      else await post(message, mode);
       remember(session.id, message);
       setRecalled(-1);
       setText('');
@@ -290,7 +306,7 @@ export function Composer({ session, worker, onNewSession, onToggleTrace, onShort
     }
   };
 
-  const steering = busy && waitingOn !== 'question';
+  const steering = busy && !question;
   const defaultMode: Delivery = steering ? 'steer' : 'enqueue';
   const placeholder = !online
     ? 'The worker is offline'

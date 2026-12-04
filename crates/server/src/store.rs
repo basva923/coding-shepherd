@@ -594,11 +594,58 @@ pub struct SessionRow {
     /// The routine that started it, if one did; the id stays when the
     /// routine is removed.
     pub routine_id: Option<String>,
+    /// How far the owner has read: the sequence number of the last event
+    /// there was when they last had the conversation in front of them.
+    pub read_seq: u64,
+    /// The last event that is news to the owner: the end of a turn in
+    /// which the agent said something, a question, a request for approval,
+    /// a failure. Beyond `read_seq`, the session is unread.
+    pub news_seq: u64,
+    /// The agent said something since the last news: what makes the end of
+    /// its turn worth reading (a turn that only compacted is not).
+    #[serde(skip_serializing)]
+    pub spoke: bool,
+}
+
+/// Why a session needs its owner, most pressing first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Needs {
+    /// It asked something and waits for the answer.
+    Answer,
+    /// It waits for a tool request to be approved or denied.
+    Approval,
+    /// Its turn failed.
+    Look,
+    /// Its turn ended and the owner has not read how.
+    Read,
+}
+
+impl SessionRow {
+    /// Something happened here that the owner has not read.
+    pub fn unread(&self) -> bool {
+        self.news_seq > self.read_seq
+    }
+
+    /// What the session needs from its owner, if anything. A session that
+    /// is at work needs nobody, and neither does one that was put away.
+    /// (`web/src/attention.ts` says the same to the page.)
+    pub fn needs(&self) -> Option<Needs> {
+        if self.archived_at.is_some() {
+            return None;
+        }
+        match self.state.as_str() {
+            "waiting" if self.state_reason.as_deref() == Some("permission") => Some(Needs::Approval),
+            "waiting" => Some(Needs::Answer),
+            "error" => Some(Needs::Look),
+            "idle" | "closed" if self.unread() => Some(Needs::Read),
+            _ => None,
+        }
+    }
 }
 
 const SESSION_COLUMNS: &str = "id, worker_id, kind, parent_id, title, title_locked, spec, state, state_reason, model, preview, last_seq, \
     input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, model_calls, cost, credits_nano, \
-    context_tokens, context_limit, created_at, updated_at, archived_at, cost_usd, project_id, routine_id";
+    context_tokens, context_limit, created_at, updated_at, archived_at, cost_usd, project_id, routine_id, read_seq, news_seq, spoke";
 
 fn session_from_row(row: &rusqlite::Row<'_>) -> Sql<SessionRow> {
     let kind: String = row.get(2)?;
@@ -631,6 +678,9 @@ fn session_from_row(row: &rusqlite::Row<'_>) -> Sql<SessionRow> {
         cost_usd: row.get(25)?,
         project_id: row.get(26)?,
         routine_id: row.get(27)?,
+        read_seq: row.get(28)?,
+        news_seq: row.get(29)?,
+        spoke: row.get(30)?,
     })
 }
 
@@ -644,7 +694,7 @@ pub fn session_upsert(conn: &Connection, s: &SessionRow) -> Sql<()> {
         SessionKind::Orchestrator => "orchestrator",
     };
     conn.prepare_cached(&format!(
-        "INSERT INTO sessions ({SESSION_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)
+        "INSERT INTO sessions ({SESSION_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31)
          ON CONFLICT(id) DO UPDATE SET
             parent_id = excluded.parent_id, title = excluded.title, title_locked = excluded.title_locked, spec = excluded.spec,
             state = excluded.state, state_reason = excluded.state_reason, model = excluded.model, preview = excluded.preview,
@@ -652,13 +702,14 @@ pub fn session_upsert(conn: &Connection, s: &SessionRow) -> Sql<()> {
             cache_read_tokens = excluded.cache_read_tokens, cache_write_tokens = excluded.cache_write_tokens,
             reasoning_tokens = excluded.reasoning_tokens, model_calls = excluded.model_calls, cost = excluded.cost,
             credits_nano = excluded.credits_nano, context_tokens = excluded.context_tokens, context_limit = excluded.context_limit,
-            updated_at = excluded.updated_at, archived_at = excluded.archived_at, cost_usd = excluded.cost_usd"
+            updated_at = excluded.updated_at, archived_at = excluded.archived_at, cost_usd = excluded.cost_usd,
+            project_id = excluded.project_id, read_seq = excluded.read_seq, news_seq = excluded.news_seq, spoke = excluded.spoke"
     ))?
     .execute(params![
         s.id, s.worker_id, kind, s.parent_id, s.title, s.title_locked, serde_json::to_string(&s.spec).unwrap_or_default(),
         s.state, s.state_reason, s.model, s.preview, s.last_seq, s.input_tokens, s.output_tokens, s.cache_read_tokens,
         s.cache_write_tokens, s.reasoning_tokens, s.model_calls, s.cost, s.credits_nano, s.context_tokens, s.context_limit,
-        s.created_at, s.updated_at, s.archived_at, s.cost_usd, s.project_id, s.routine_id
+        s.created_at, s.updated_at, s.archived_at, s.cost_usd, s.project_id, s.routine_id, s.read_seq, s.news_seq, s.spoke
     ])
     .map(drop)
 }

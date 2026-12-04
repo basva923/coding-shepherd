@@ -294,7 +294,7 @@ struct Answer {
 async fn answer(req: &mut Request) -> Api {
     let id = known_session(req)?;
     let input: Answer = body(req).await?;
-    app().hub.answer(&id, &input.request_id, &input.answer)?;
+    app().hub.answer(&id, &input.request_id, &input.answer, "user")?;
     Ok(json!({"ok": true}))
 }
 crate::endpoint!(answer_handler => answer);
@@ -345,6 +345,30 @@ async fn archive_sessions(req: &mut Request) -> Api {
     Ok(json!({"ids": changed}))
 }
 crate::endpoint!(archive_sessions_handler => archive_sessions);
+
+#[derive(Deserialize)]
+struct Read {
+    /// At most [`MAX_ARCHIVE`] sessions.
+    ids: Vec<String>,
+    /// False marks them unread again, to come back to.
+    #[serde(default = "yes")]
+    read: bool,
+    /// How far a page showed the conversation: what arrived after that
+    /// stays unread. Left out: all there is.
+    upto: Option<u64>,
+}
+
+/// `POST /api/sessions/read` — record that the owner read these sessions
+/// (a page does so for the conversation it shows), or mark them unread.
+/// Answers with the sessions that changed, as they are now.
+async fn read_sessions(req: &mut Request) -> Api {
+    let input: Read = body(req).await?;
+    if input.ids.len() > MAX_ARCHIVE {
+        return Err(ApiError::bad(format!("at most {MAX_ARCHIVE} sessions at a time")));
+    }
+    Ok(json!({"sessions": app().hub.mark_read(&input.ids, input.read, input.upto)}))
+}
+crate::endpoint!(read_sessions_handler => read_sessions);
 
 async fn delete_session(req: &mut Request) -> Api {
     let id = known_session(req)?;

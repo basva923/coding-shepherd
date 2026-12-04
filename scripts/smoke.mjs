@@ -219,6 +219,11 @@ async function eventsUntil(sessionId, predicate, timeoutMs = 20000) {
   throw new Error(`timed out waiting on ${sessionId}`);
 }
 const lastState = (events) => [...events].reverse().find((e) => e.kind === 'state')?.data.state;
+/** Answer the question a session waits on: an answer names its question. */
+async function answer(sessionId, text) {
+  const { json } = await api('GET', `/api/sessions/${sessionId}/events?limit=200`);
+  return api('POST', `/api/sessions/${sessionId}/answer`, { request_id: json.events.findLast((e) => e.kind === 'question')?.data.id, answer: text });
+}
 const reached = (state) => (events) => lastState(events) === state;
 
 function tempRepo() {
@@ -339,7 +344,7 @@ check((await api('GET', '/api/bootstrap')).json.projects.length === 1, 'the firs
   res = await api('POST', '/api/sessions', { backend: 'mock', project_id: scratch.id, prompt: 'ask me a question' });
   await eventsUntil(res.json.id, reached('waiting'));
   check((await api('DELETE', `/api/projects/${scratch.id}`)).status === 400, 'a project with a session at work is not removed');
-  await api('POST', `/api/sessions/${res.json.id}/messages`, { text: 'Quick patch' });
+  await answer(res.json.id, 'Quick patch');
   await eventsUntil(res.json.id, reached('idle'));
   check((await api('DELETE', `/api/projects/${scratch.id}`)).status === 200, 'a project is removed');
   const kept = (await api('GET', '/api/sessions')).json.sessions.find((x) => x.id === res.json.id);
@@ -536,9 +541,31 @@ check(run.events.some((e) => e.kind === 'tool_end' && e.data.ok === false), 'the
 
 await api('POST', `/api/sessions/${s3}/messages`, { text: 'now ask me a question' });
 run = await eventsUntil(s3, (ev) => lastState(ev) === 'waiting' && ev.some((e) => e.kind === 'question'));
-await api('POST', `/api/sessions/${s3}/messages`, { text: 'Proper refactor' });
-run = await eventsUntil(s3, (ev) => lastState(ev) === 'idle' && ev.some((e) => e.kind === 'question_done'));
-check(run.events.some((e) => e.kind === 'question_done' && e.data.answer === 'Proper refactor'), 'a plain reply answers the pending question');
+const question = run.events.findLast((e) => e.kind === 'question');
+// A message is a message: only an answer, which names its question, answers one.
+await api('POST', `/api/sessions/${s3}/messages`, { text: 'and tidy up afterwards' });
+run = await eventsUntil(s3, (ev) => ev.some((e) => e.kind === 'user' && e.data.text === 'and tidy up afterwards'));
+check(lastState(run.events) === 'waiting' && !run.events.some((e) => e.kind === 'question_done'), 'a message does not answer the pending question');
+check((await api('POST', `/api/sessions/${s3}/answer`, { request_id: question.data.id, answer: ' ' })).status === 400, 'an empty answer is refused');
+check((await api('POST', `/api/sessions/${s3}/answer`, { request_id: question.data.id, answer: 'Proper refactor' })).status === 200, 'an answer is accepted');
+run = await eventsUntil(s3, (ev) => lastState(ev) === 'idle' && ev.some((e) => e.kind === 'assistant' && e.data.text.includes('You said: and tidy up afterwards')));
+const given = run.events.find((e) => e.kind === 'question_done');
+check(given?.data.answer === 'Proper refactor' && given.data.by === 'user', 'the answer that names the question answers it, and says whose it is', JSON.stringify(given?.data));
+check(run.events.some((e) => e.kind === 'assistant' && e.data.text.includes('Going with: Proper refactor')), 'the agent goes on with the answer');
+check(true, 'the message that waited is the next turn');
+
+console.log('what was read');
+// What the owner wrote and given they have read; how the turn ended after that is news.
+check(run.session.read_seq >= given.seq && run.session.news_seq > run.session.read_seq, 'a turn that ended is unread until someone looks', JSON.stringify([run.session.read_seq, run.session.news_seq]));
+res = await api('POST', '/api/sessions/read', { ids: [s3], upto: run.session.news_seq - 1 });
+check(res.status === 200 && res.json.sessions.length === 0, 'a page that did not show the news does not mark it read', JSON.stringify(res.json));
+res = await api('POST', '/api/sessions/read', { ids: [s3, 'ses_nope'], upto: run.session.news_seq });
+check(res.json.sessions.length === 1 && res.json.sessions[0].read_seq === run.session.news_seq, 'a page that showed it marks it read', JSON.stringify(res.json));
+check((await api('POST', '/api/sessions/read', { ids: [s3] })).json.sessions.length === 0, 'reading it twice changes nothing');
+res = await api('POST', '/api/sessions/read', { ids: [s3], read: false });
+check(res.json.sessions[0]?.news_seq > res.json.sessions[0]?.read_seq && res.json.sessions[0].read_seq > 0, 'it can be marked unread again, to come back to', JSON.stringify(res.json));
+await api('POST', '/api/sessions/read', { ids: [s3] });
+check((await api('POST', '/api/sessions/read', { ids: Array(1001).fill(s3) })).status === 400, 'a list of sessions has an end');
 
 console.log('side questions');
 res = await api('POST', `/api/sessions/${s1}/aside`, { question: 'why did you write that file?' });
@@ -803,6 +830,39 @@ check(/has no model "gpt-none"; it offers: mock-1, mock-2/.test(said), 'so is a 
 // Lean answers: a diff is a list of files until one file is asked for.
 said = await tell(`diff ${child}`);
 check(/file\(s\) changed\.\n/.test(said) && /^A mock-\d+\.txt \(\+1 -0\)$/m.test(said) && !said.includes('@@'), 'a diff is the list of files, not the patch', said);
+
+// A session it started is new to the owner until they open it.
+res = (await api('GET', '/api/sessions')).json.sessions.find((x) => x.id === child);
+check(res.news_seq > 0 && res.read_seq === 0, 'a session the orchestrator started is unread, and never opened', JSON.stringify([res.read_seq, res.news_seq]));
+
+// A question is the user's to answer. A message from the orchestrator does
+// not answer it: it is refused, and shows the question.
+await tell(`in ${project.id} start: ask me a question before you begin`);
+const asking = (await api('GET', '/api/sessions')).json.sessions.find((x) => x.title === 'ask me a question before you begin')?.id;
+run = await eventsUntil(asking, reached('waiting'));
+const open = run.events.find((e) => e.kind === 'question').data.id;
+// An update may tell of several sessions at once: the one meant is a line of it. The orchestrator has answered it when it rests again.
+const reported = (what) => (ev) => {
+  const told = ev.findLastIndex((e) => e.kind === 'user' && e.data.source === 'system' && e.data.text.split('\n').some((line) => line.includes(asking) && line.includes(what)));
+  return told >= 0 && lastState(ev) === 'idle' && ev.slice(told).some((e) => e.kind === 'assistant');
+};
+run = await eventsUntil(orch, reported('is waiting for its question'), 30000);
+check(run.events.some((e) => e.kind === 'user' && e.data.source === 'system' && e.data.text.includes(`its question (request_id ${open}): "Which approach do you prefer?" Options: Quick fix | Proper refactor`)),
+  'the orchestrator is told of the question, with the name an answer has to give');
+said = await tell(`tell ${asking}: also add tests`);
+check(said.includes(`is waiting for an answer to its question (request_id ${open})`) && said.includes('Your message was not sent'), 'a message to a session that asked something is refused, with the question', said);
+run = await eventsUntil(asking, () => true);
+check(lastState(run.events) === 'waiting' && !run.events.some((e) => e.kind === 'question_done' || (e.kind === 'user' && e.data.text === 'also add tests')), 'and the question is still open');
+said = await tell(`answer ${asking}: q-none Quick fix`);
+check(said.includes('has no open question q-none') && said.includes(`request_id ${open}`), 'an answer has to name the question that is open', said);
+said = await tell(`answer ${asking}: ${open} Proper refactor`);
+check(/^Answered "ask me a question before you begin"\.$/.test(said), 'the orchestrator answers the question it was shown', said);
+run = await eventsUntil(asking, reached('idle'));
+check(run.events.some((e) => e.kind === 'question_done' && e.data.answer === 'Proper refactor' && e.data.by === 'orchestrator'), 'and the trace says who answered');
+check(run.session.read_seq === 0 && run.session.news_seq > 0, 'its answering is not the owner reading');
+await eventsUntil(orch, reported('finished'), 30000);
+said = await tell('what needs me');
+check(said.includes(`${asking} "ask me a question before you begin" — idle, not read by the user yet`) && !said.includes(' — running in '), 'it can say what waits for the user', said);
 
 console.log('skills');
 res = await api('GET', '/api/skills');

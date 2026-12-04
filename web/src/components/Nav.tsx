@@ -5,8 +5,9 @@
 
 import { useEffect, useMemo, useState } from 'react';
 import { api } from '../api';
+import { groups, isNew, needLabel, needs, unread } from '../attention';
 import { costLabel, isActive, navigate, sessionPath, setPrefs, stateLabel, timeAgo, useNow, usePrefs, type Route } from '../lib';
-import { archiveSessions, attempt, createSession, getState, useStore } from '../store';
+import { archiveDone, archiveSessions, attempt, createSession, getState, markRead, useStore } from '../store';
 import type { SearchHit, Session } from '../types';
 import { Icon, IconButton, Spinner, StateDot, type IconName } from '../ui';
 import { endLive, LIVE_LABEL, useLive } from '../voice';
@@ -16,13 +17,23 @@ function SessionItem({ session, active, now, place, mixed, offline }: { session:
   const cost = costLabel(session);
   // Archiving releases the agent, so a session with work in flight keeps its place.
   const archivable = !session.archived_at && !isActive(session.state);
+  const need = needs(session);
+  // What was not read is bold, as in a mailbox; what was put away is neither.
+  const fresh = !session.archived_at && unread(session);
   return (
     <div className="nav-row">
-      <a className={`nav-item ${active ? 'active' : ''} ${session.archived_at ? 'nav-item-archived' : ''}`} href={`#${sessionPath(session.id)}`} title={[place, cost].filter(Boolean).join(' · ')}>
-        <StateDot state={session.state} offline={offline} />
+      <a
+        className={`nav-item ${active ? 'active' : ''} ${session.archived_at ? 'nav-item-archived' : ''} ${fresh ? 'unread' : ''}`}
+        href={`#${sessionPath(session.id)}`}
+        title={[need && needLabel[need], place, cost].filter(Boolean).join(' · ')}
+      >
+        <StateDot state={session.state} offline={offline} unread={need === 'read'} />
         <span className="nav-item-main">
           <span className="nav-item-title">{session.title}</span>
+          {/* Said, not only shown: bold and a dot are for the eye. */}
+          {(need || fresh) && <span className="said-only">{need ? needLabel[need] : 'Not read yet'}</span>}
           <span className="nav-item-sub">
+            {isNew(session) && !session.archived_at && <span className="nav-item-new">New</span>}
             {mixed && place && <span className="nav-item-place">{place}</span>}
             {session.preview || stateLabel[session.state]}
           </span>
@@ -151,26 +162,12 @@ export function Nav({ route, collapsed, open, onNew, onNavigate }: Props) {
   const projectList = useMemo(() => Object.values(projects).sort((a, b) => a.name.localeCompare(b.name)), [projects]);
   // One project's sessions, or everyone's; a project that is gone shows all.
   const only = projects[prefs.project] ? prefs.project : '';
-  const { shepherd, attention, working, rest, archived } = useMemo(() => {
-    const all = Object.values(sessions)
-      .filter((s) => !only || s.kind !== 'coding' || s.project_id === only)
-      .sort((a, b) => b.updated_at - a.updated_at);
-    const live = all.filter((s) => !s.archived_at);
-    const coding = live.filter((s) => s.kind === 'coding');
-    return {
-      // There is one (the server keeps it that way).
-      shepherd: live.find((s) => s.kind === 'orchestrator'),
-      attention: coding.filter((s) => s.state === 'waiting' || s.state === 'error'),
-      working: coding.filter((s) => s.state === 'running' || s.state === 'starting'),
-      rest: coding.filter((s) => s.state === 'idle' || s.state === 'closed'),
-      archived: all.filter((s) => s.archived_at),
-    };
-  }, [sessions, only]);
+  const { shepherd, attention, working, done: rest, archived } = useMemo(() => groups(Object.values(sessions), only), [sessions, only]);
   // Showing one project must not hide that another one is waiting for you.
-  const elsewhere = useMemo(
-    () => (only ? Object.values(sessions).filter((s) => s.kind === 'coding' && !s.archived_at && s.project_id !== only && (s.state === 'waiting' || s.state === 'error')).length : 0),
-    [sessions, only],
-  );
+  const elsewhere = useMemo(() => (only ? Object.values(sessions).filter((s) => s.kind === 'coding' && s.project_id !== only && needs(s)).length : 0), [sessions, only]);
+  // What "Mark read" would mark: finished turns nobody read. A session that waits or failed stays until it is dealt with.
+  const toRead = attention.filter((s) => needs(s) === 'read');
+  const shepherdUnread = !!shepherd && unread(shepherd);
 
   // A project with nothing but history shows it, unless it was closed.
   const showArchived = archivedOpen ?? (!!only && attention.length + working.length + rest.length === 0);
@@ -212,13 +209,19 @@ export function Nav({ route, collapsed, open, onNew, onNavigate }: Props) {
           </button>
         </div>
         <div className="nav-scroll">
-          <IconButton icon="crook" label="Shepherd" active={!!shepherd && shepherd.id === activeId} onClick={() => void openShepherd()} />
+          <span className="badged">
+            <IconButton icon="crook" label={shepherdUnread ? 'Shepherd — not read yet' : 'Shepherd'} active={!!shepherd && shepherd.id === activeId} onClick={() => void openShepherd()} />
+            {shepherdUnread && <span className="badge badge-unread" />}
+          </span>
           <VoiceDock activeId={activeId} compact />
-          {[...attention, ...working].slice(0, 10).map((session) => (
-            <a key={session.id} className={`rail-session ${session.id === activeId ? 'active' : ''}`} href={`#${sessionPath(session.id)}`} title={`${session.title} — ${stateLabel[session.state]}`}>
-              <StateDot state={session.state} />
-            </a>
-          ))}
+          {[...attention, ...working].slice(0, 10).map((session) => {
+            const need = needs(session);
+            return (
+              <a key={session.id} className={`rail-session ${session.id === activeId ? 'active' : ''}`} href={`#${sessionPath(session.id)}`} title={`${session.title} — ${need ? needLabel[need] : stateLabel[session.state]}`}>
+                <StateDot state={session.state} unread={need === 'read'} />
+              </a>
+            );
+          })}
         </div>
         {foot}
       </aside>
@@ -237,19 +240,14 @@ export function Nav({ route, collapsed, open, onNew, onNavigate }: Props) {
       offline={offline}
     />
   );
-  const group = (label: string, list: Session[], archiveAll = false) =>
+  const group = (label: string, list: Session[], action?: { label: string; title: string; run: () => Promise<unknown> }) =>
     list.length > 0 && (
       <>
         <div className="nav-label">
           {label} <span>{list.length}</span>
-          {archiveAll && (
-            <button
-              type="button"
-              className="nav-label-action"
-              onClick={() => void attempt(() => archiveSessions(only ? { ids: list.slice(0, 1000).map((s) => s.id) } : { done: true }))}
-              title={only ? 'Archive the finished sessions of this project (you can undo)' : 'Archive every finished session (you can undo)'}
-            >
-              Archive all
+          {action && (
+            <button type="button" className="nav-label-action" onClick={() => void attempt(action.run)} title={action.title}>
+              {action.label}
             </button>
           )}
         </div>
@@ -305,15 +303,20 @@ export function Nav({ route, collapsed, open, onNew, onNavigate }: Props) {
         ) : (
           <>
             <div className="nav-shepherd">
-              <button type="button" className={`nav-item ${shepherd && shepherd.id === activeId ? 'active' : ''}`} onClick={() => void openShepherd().then(onNavigate)}>
+              <button
+                type="button"
+                className={`nav-item ${shepherd && shepherd.id === activeId ? 'active' : ''} ${shepherdUnread ? 'unread' : ''}`}
+                onClick={() => void openShepherd().then(onNavigate)}
+              >
                 <span className="nav-item-icon">
                   <Icon name="crook" size={18} />
                 </span>
                 <span className="nav-item-main">
                   <span className="nav-item-title">Shepherd</span>
+                  {shepherdUnread && <span className="said-only">Not read yet</span>}
                   <span className="nav-item-sub">{shepherd ? shepherd.preview || stateLabel[shepherd.state] : 'Tell it what you want done'}</span>
                 </span>
-                {shepherd && <StateDot state={shepherd.state} offline={!workers[shepherd.worker_id]?.online} />}
+                {shepherd && <StateDot state={shepherd.state} offline={!workers[shepherd.worker_id]?.online} unread={needs(shepherd) === 'read'} />}
               </button>
               <IconButton icon="plus" label="New Shepherd conversation (this one is archived)" onClick={() => void openShepherd(true).then(onNavigate)} />
             </div>
@@ -322,9 +325,23 @@ export function Nav({ route, collapsed, open, onNew, onNavigate }: Props) {
                 Needs you in other projects <span>{elsewhere}</span>
               </button>
             )}
-            {group('Needs you', attention)}
+            {group(
+              'Needs you',
+              attention,
+              toRead.length > 0
+                ? {
+                    label: 'Mark read',
+                    title: `Mark the ${toRead.length === 1 ? 'finished session' : `${toRead.length} finished sessions`} as read; what waits for you stays`,
+                    run: () => markRead(toRead.slice(0, 1000).map((s) => s.id)),
+                  }
+                : undefined,
+            )}
             {group('Working', working)}
-            {group('Done', rest, true)}
+            {group('Done', rest, {
+              label: 'Archive all',
+              title: only ? 'Archive the finished sessions of this project that you read (you can undo)' : 'Archive every finished session that you read (you can undo)',
+              run: () => archiveDone(only),
+            })}
             {attention.length + working.length + rest.length === 0 && (
               <div className="nav-empty">{only ? `No sessions in ${projects[only]?.name} right now.` : 'No coding sessions yet. Start one, or ask Shepherd.'}</div>
             )}

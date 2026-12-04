@@ -2,7 +2,7 @@
 // questions, settings and housekeeping.
 import path from 'node:path';
 import { expect, test } from '@playwright/test';
-import { api, composer, makeRepo, navigation, openSession, replies, said, send, sessionPanel, startSession, traceOrder, waitForState } from '../support';
+import { api, composer, makeRepo, navRow, navigation, openSession, replies, said, send, sessionPanel, startSession, traceOrder, waitForState } from '../support';
 
 test.describe('sessions', () => {
   let repo = '';
@@ -115,7 +115,7 @@ test.describe('sessions', () => {
     const card = page.locator('.tcard').filter({ hasText: 'Run a shell command' });
     await expect(card).toContainText('rm -rf build/');
     await expect(sessionPanel(page).getByText('Needs you: permission')).toBeVisible();
-    await expect(navigation(page).getByText('Needs you')).toBeVisible();
+    await expect(navRow(page, 'Asks first', 'Needs your approval')).toBeVisible();
     await card.getByRole('button', { name: 'Approve' }).click();
     await expect(card.getByText('approved')).toBeVisible();
     await expect(replies(page)).toContainText('Done.');

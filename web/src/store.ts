@@ -13,6 +13,7 @@
 
 import { useSyncExternalStore } from 'react';
 import { ApiError, api, errorMessage, setUnauthorizedHandler } from './api';
+import { groups, unread } from './attention';
 import { clearReview, pruneReviews } from './review';
 import type { Bootstrap, Defaults, Project, Routine, Session, TraceEvent, VoiceStatus, Worker } from './types';
 
@@ -182,6 +183,53 @@ export async function archiveSessions(target: { ids: string[] } | { done: true }
     notify('info', what, { label: 'Undo', run: () => void attempt(() => archiveSessions({ ids }, false)) });
   }
   return ids;
+}
+
+/** Archive the finished sessions that were read — what "Done" lists — of
+ *  every project, or of one. What was not read yet stays: archiving it
+ *  would hide work nobody looked at. */
+export function archiveDone(only = '') {
+  const done = groups(Object.values(state.sessions), only).done;
+  return archiveSessions({ ids: done.slice(0, 1000).map((s) => s.id) });
+}
+
+// ---- what was read -----------------------------------------------------------------
+
+/** A session that was marked unread while it is open: it stays unread
+ *  until something new happens in it, or it is opened again. */
+let heldUnread: { id: string; news: number | null } | null = null;
+
+/** Tell the server what was read (`upto`: how far the page showed it), or
+ *  mark sessions unread again, to come back to. */
+export async function markRead(ids: string[], read = true, upto?: number) {
+  if (ids.length === 0) return;
+  const { sessions } = await api.post<{ sessions: Session[] }>('/api/sessions/read', { ids, read, upto });
+  // Applied at once: the lists should not wait for the stream to say the same.
+  sessions.forEach(upsertSession);
+}
+
+/** A conversation is on screen: what it shows was read. */
+export function reportRead(session: Session) {
+  if (!unread(session) || document.visibilityState !== 'visible') return;
+  if (heldUnread?.id === session.id && (heldUnread.news === null || heldUnread.news === session.news_seq)) return;
+  void markRead([session.id], true, session.news_seq).catch(() => {
+    /* the next change of the session, or the next look at it, says it again */
+  });
+}
+
+/** Mark the session that is open unread: it stays so while it is looked at. */
+export async function keepUnread(session: Session) {
+  // Held before it is asked for: the page must not read it again in between.
+  heldUnread = { id: session.id, news: null };
+  const { sessions } = await api.post<{ sessions: Session[] }>('/api/sessions/read', { ids: [session.id], read: false });
+  // The server may have moved the mark to make the session unread.
+  sessions.forEach(upsertSession);
+  heldUnread = { id: session.id, news: state.sessions[session.id]?.news_seq ?? session.news_seq };
+}
+
+/** The conversation `id` is no longer on screen: the next look at it reads it. */
+export function leftSession(id: string) {
+  if (heldUnread?.id === id) heldUnread = null;
 }
 
 export async function deleteSession(id: string) {

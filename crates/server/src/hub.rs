@@ -845,7 +845,10 @@ impl Hub {
 
         if let Some((state, seq)) = became {
             self.changed.notify_waiters();
-            let settled = SessionState::parse(&state).is_some_and(|s| !s.is_active() && s != SessionState::Closed);
+            // Its orchestrator is told when it stops going on by itself:
+            // it finished, it failed — or it waits for someone, which is
+            // when being told matters most.
+            let settled = !at_work(&state) && state != SessionState::Closed.as_str();
             if let (true, Some(parent)) = (settled, snapshot.parent_id.clone()) {
                 let _ = self.updates.send((parent, snapshot.id.clone(), seq));
             }
@@ -1289,11 +1292,27 @@ impl Hub {
         )
     }
 
-    pub fn answer(&self, session_id: &str, request_id: &str, answer: &str) -> Result<(), String> {
+    /// Answer the question `request_id` of a session. Only this answers a
+    /// question: whoever calls it has that question in front of them — the
+    /// owner on their screen (`by` "user"), in a spoken conversation that
+    /// read it out ("voice"), or Shepherd, which was shown it
+    /// ("orchestrator"). A message never does (see `worker/session.rs`).
+    pub fn answer(&self, session_id: &str, request_id: &str, answer: &str, by: &str) -> Result<(), String> {
         let session = self.session(session_id).ok_or("unknown session")?;
+        if answer.trim().is_empty() {
+            return Err("the answer is empty".into());
+        }
+        if request_id.is_empty() || request_id.len() > 100 || request_id.chars().any(char::is_control) {
+            return Err("that is not a question".into());
+        }
+        if by != "orchestrator" {
+            // The owner is steering again.
+            self.auto_turns.lock().unwrap().remove(session_id);
+            self.auto_scope.lock().unwrap().remove(session_id);
+        }
         self.send_to_worker(
             &session.worker_id,
-            ToWorker::Answer { session_id: session_id.to_owned(), request_id: request_id.to_owned(), answer: answer.to_owned() },
+            ToWorker::Answer { session_id: session_id.to_owned(), request_id: request_id.to_owned(), answer: answer.to_owned(), by: by.to_owned() },
         )
     }
 
@@ -1317,7 +1336,13 @@ impl Hub {
     /// Archive or restore a session. Restoring a Shepherd conversation
     /// makes it the Shepherd: the one that was open is archived in turn.
     pub fn set_archived(&self, session_id: &str, archived: bool) -> Result<(), String> {
-        let session = self.update_session(session_id, |s| s.archived_at = archived.then(now_ms))?;
+        let session = self.update_session(session_id, |s| {
+            s.archived_at = archived.then(now_ms);
+            if archived {
+                // Put away is dealt with: it does not come back as unread.
+                s.read_seq = s.read_seq.max(s.news_seq);
+            }
+        })?;
         if !archived && session.kind == SessionKind::Orchestrator {
             let moved = take_over(&mut self.sessions.write().unwrap(), session_id, now_ms());
             self.settle(moved);
@@ -1327,6 +1352,38 @@ impl Hub {
             let _ = self.send_to_worker(&session.worker_id, ToWorker::Close { session_id: session_id.to_owned(), delete: false });
         }
         Ok(())
+    }
+
+    /// Record what the owner has read. `read`: these sessions were read, as
+    /// far as `upto` (a page says how far it showed; without it, all there
+    /// is). Otherwise they are marked unread again, to come back to.
+    /// Returns the sessions that changed, as they are now.
+    pub fn mark_read(&self, ids: &[String], read: bool, upto: Option<u64>) -> Vec<SessionRow> {
+        let mut changed = Vec::new();
+        for id in ids {
+            let Some(session) = self.session(id) else { continue };
+            if session.unread() != read {
+                continue;
+            }
+            let done = self.update_session(id, |s| {
+                if read {
+                    s.read_seq = s.read_seq.max(upto.unwrap_or(u64::MAX).min(s.last_seq.max(s.news_seq)));
+                } else {
+                    // A session that was opened before stays one that was.
+                    let floor = u64::from(s.read_seq > 0);
+                    if s.news_seq <= floor {
+                        s.news_seq = s.last_seq.max(floor + 1);
+                    }
+                    s.read_seq = s.news_seq - 1;
+                }
+            });
+            if let Ok(after) = done
+                && after.unread() != session.unread()
+            {
+                changed.push(after);
+            }
+        }
+        changed
     }
 
     /// Archive (or restore) several sessions at once. Archiving skips every
@@ -1566,6 +1623,9 @@ fn new_row(
         updated_at,
         archived_at: None,
         routine_id: None,
+        read_seq: 0,
+        news_seq: 0,
+        spoke: false,
         spec,
     }
 }
@@ -1592,11 +1652,26 @@ fn reduce(session: &mut SessionRow, event: &Event) -> Option<String> {
         store::truncate_chars(&mut flat, 240);
         flat
     };
+    // The owner's own hand in the session: whoever wrote, answered or
+    // decided there has read it up to that point.
+    let owners = |who: &str| matches!(who, "user" | "voice" | "terminal");
     match event.kind.as_str() {
         kind::STATE => {
             // Only states that exist: the value ends up in class names and comparisons.
             let state = SessionState::parse(text("state"))?.as_str().to_owned();
             if state != session.state {
+                // News to the owner: a turn that stopped to wait for them,
+                // that failed, or that ended after the agent said something.
+                // Not a turn that only tidied up (a compaction), nor a
+                // session that only came into being (a conversation brought
+                // in from a terminal arrives as it was left there: read).
+                let worked = matches!(session.state.as_str(), "running" | "waiting");
+                if matches!(state.as_str(), "waiting" | "error") || (state == "idle" && worked && session.spoke) {
+                    session.news_seq = event.seq;
+                }
+                if state != "running" {
+                    session.spoke = false;
+                }
                 session.state = state.clone();
                 // One short line: it is shown in lists and read by the orchestrator.
                 session.state_reason = data.get("reason").and_then(Value::as_str).map(|reason| {
@@ -1613,17 +1688,32 @@ fn reduce(session: &mut SessionRow, event: &Event) -> Option<String> {
         kind::USER => {
             session.preview = preview(text("text"));
             session.updated_at = event.ts;
+            if owners(text("source")) {
+                session.read_seq = event.seq;
+            }
         }
         kind::ASSISTANT => {
             session.preview = preview(text("text"));
             session.updated_at = event.ts;
+            session.spoke = true;
         }
         kind::ERROR => {
             session.preview = preview(&format!("Error: {}", text("message")));
             session.updated_at = event.ts;
+            session.news_seq = event.seq;
         }
-        kind::QUESTION => session.preview = preview(&format!("Question: {}", text("question"))),
-        kind::PERMISSION => session.preview = preview(&format!("Needs approval: {}", text("title"))),
+        // One more thing to decide is news also when the session waited already.
+        kind::QUESTION => {
+            session.preview = preview(&format!("Question: {}", text("question")));
+            session.news_seq = event.seq;
+        }
+        kind::PERMISSION => {
+            session.preview = preview(&format!("Needs approval: {}", text("title")));
+            session.news_seq = event.seq;
+        }
+        kind::QUESTION_DONE | kind::PERMISSION_DONE if owners(text("by")) => session.read_seq = event.seq,
+        // A command the owner ran in the session's folder.
+        kind::TOOL_START if text("by") == "user" => session.read_seq = event.seq,
         kind::TITLE => {
             if !session.title_locked && !text("title").trim().is_empty() {
                 session.title = first_line(text("title"));
@@ -1657,14 +1747,39 @@ fn reduce(session: &mut SessionRow, event: &Event) -> Option<String> {
     None
 }
 
+/// The requests in `events` that nobody decided yet, oldest first: the
+/// questions (`kind::QUESTION`) or the tool requests (`kind::PERMISSION`).
+/// A turn that ended took its requests with it.
+pub fn open_requests<'a>(events: &'a [Event], asked: &str) -> Vec<&'a Event> {
+    let done = if asked == kind::QUESTION { kind::QUESTION_DONE } else { kind::PERMISSION_DONE };
+    let id = |event: &'a Event| event.data.get("id").and_then(Value::as_str).unwrap_or_default();
+    let mut open: Vec<&Event> = Vec::new();
+    for event in events {
+        match event.kind.as_str() {
+            kind if kind == asked => open.push(event),
+            kind if kind == done => open.retain(|request| id(request) != id(event)),
+            kind::STATE if !event.data.get("state").and_then(Value::as_str).and_then(SessionState::parse).is_some_and(SessionState::is_active) => open.clear(),
+            _ => {}
+        }
+    }
+    open
+}
+
+/// The session goes on by itself: nobody has to do anything for it to. One
+/// that waits for an answer or an approval does not.
+pub fn at_work(state: &str) -> bool {
+    matches!(state, "running" | "starting")
+}
+
 /// The session has work in flight that archiving would cut off.
 pub fn is_busy(session: &SessionRow) -> bool {
     matches!(session.state.as_str(), "running" | "starting" | "waiting")
 }
 
 /// Tells orchestrator sessions when a session they own settles (finished,
-/// needs input, failed). Updates are batched briefly so that several
-/// sessions finishing together cost one orchestrator turn, not several.
+/// asks something, needs an approval, failed). Updates are batched briefly
+/// so that several sessions finishing together cost one orchestrator turn,
+/// not several.
 async fn notifier(hub: std::sync::Weak<Hub>, mut updates: mpsc::UnboundedReceiver<(String, String, u64)>) {
     while let Some(first) = updates.recv().await {
         let mut batch = vec![first];
@@ -1681,7 +1796,7 @@ async fn notifier(hub: std::sync::Weak<Hub>, mut updates: mpsc::UnboundedReceive
             // and sessions that moved on in the meantime.
             let seen = hub.seen_by_parent.lock().unwrap().get(&child).copied().unwrap_or(0);
             let Some(session) = hub.session(&child) else { continue };
-            let still_settled = SessionState::parse(&session.state).is_some_and(|s| !s.is_active());
+            let still_settled = !at_work(&session.state);
             if seen >= seq || !still_settled {
                 continue;
             }
@@ -1770,6 +1885,9 @@ pub(crate) mod tests {
             updated_at: 0,
             archived_at: None,
             routine_id: None,
+            read_seq: 0,
+            news_seq: 0,
+            spoke: false,
         }
     }
 
@@ -1818,6 +1936,79 @@ pub(crate) mod tests {
         s.model_calls = 2;
         assert_eq!(reduce(&mut s, &event(10, kind::STATE, json!({"state": "error", "reason": "boom"}))), Some("error".into()));
         assert_eq!((s.state.as_str(), s.state_reason.as_deref(), s.last_seq), ("error", Some("boom"), 10));
+    }
+
+    #[test]
+    fn what_is_news_and_what_was_read() {
+        use crate::store::Needs;
+        let mut s = blank_session();
+        let mut seq = 0;
+        let mut feed = |s: &mut SessionRow, kind: &str, data: Value| {
+            seq += 1;
+            reduce(s, &event(seq, kind, data));
+            seq
+        };
+        let state = |name: &str| json!({"state": name});
+        // Shepherd starts a session: nobody read anything, and there is nothing to read yet.
+        feed(&mut s, kind::USER, json!({"text": "add tests", "source": "orchestrator"}));
+        feed(&mut s, kind::STATE, state("running"));
+        feed(&mut s, kind::ASSISTANT, json!({"text": "Looking."}));
+        assert!(!s.unread() && s.needs().is_none(), "a session at work needs nobody");
+        // Its turn ends: that is news, and the owner has not read it.
+        let ended = feed(&mut s, kind::STATE, state("idle"));
+        assert_eq!((s.news_seq, s.read_seq, s.needs()), (ended, 0, Some(Needs::Read)));
+        // A page that showed it up to there says so; what comes later is news again.
+        s.read_seq = ended;
+        assert!(!s.unread() && s.needs().is_none());
+        // The owner writes: they have read what is there.
+        s.read_seq = 0;
+        let wrote = feed(&mut s, kind::USER, json!({"text": "and docs", "source": "user"}));
+        assert_eq!(s.read_seq, wrote);
+        feed(&mut s, kind::STATE, state("running"));
+        // A question is news the moment it is asked, and what the session needs.
+        let asked = feed(&mut s, kind::QUESTION, json!({"id": "q1", "question": "Which?"}));
+        feed(&mut s, kind::STATE, json!({"state": "waiting", "reason": "question"}));
+        assert!(s.news_seq > asked && s.unread());
+        assert_eq!(s.needs(), Some(Needs::Answer));
+        // Shepherd answering it is not the owner reading it.
+        feed(&mut s, kind::QUESTION_DONE, json!({"id": "q1", "answer": "A", "by": "orchestrator"}));
+        assert!(s.unread());
+        feed(&mut s, kind::STATE, state("running"));
+        feed(&mut s, kind::PERMISSION, json!({"id": "p1", "title": "Run"}));
+        feed(&mut s, kind::STATE, json!({"state": "waiting", "reason": "permission"}));
+        assert_eq!(s.needs(), Some(Needs::Approval));
+        // The owner deciding is.
+        let decided = feed(&mut s, kind::PERMISSION_DONE, json!({"id": "p1", "allow": true, "by": "user"}));
+        assert_eq!(s.read_seq, decided);
+        assert!(!s.unread());
+        feed(&mut s, kind::STATE, state("running"));
+        // A turn that ends without a word (it was stopped, it only compacted) is no news.
+        feed(&mut s, kind::STATE, state("idle"));
+        assert!(!s.unread(), "nothing was said: nothing to read");
+        feed(&mut s, kind::USER, json!({"text": "/compact", "source": "system", "command": true}));
+        feed(&mut s, kind::STATE, state("running"));
+        feed(&mut s, kind::STATE, state("idle"));
+        assert!(!s.unread());
+        // A failure always is.
+        feed(&mut s, kind::STATE, state("running"));
+        feed(&mut s, kind::ERROR, json!({"message": "boom"}));
+        feed(&mut s, kind::STATE, json!({"state": "error", "reason": "boom"}));
+        assert_eq!(s.needs(), Some(Needs::Look));
+        assert!(s.unread());
+        // Put away, a session needs nobody.
+        s.archived_at = Some(1);
+        assert_eq!(s.needs(), None);
+
+        // A conversation brought in from a terminal arrives as it was left there: read.
+        let mut imported = blank_session();
+        reduce(&mut imported, &event(1, kind::USER, json!({"text": "fix it", "source": "terminal"})));
+        reduce(&mut imported, &event(2, kind::ASSISTANT, json!({"text": "Fixed."})));
+        reduce(&mut imported, &event(3, kind::STATE, state("idle")));
+        assert!(!imported.unread() && imported.needs().is_none());
+        // And what is done in the terminal later is read by whoever sits there.
+        reduce(&mut imported, &event(4, kind::USER, json!({"text": "and that", "source": "terminal"})));
+        reduce(&mut imported, &event(5, kind::ASSISTANT, json!({"text": "Done."})));
+        assert!(!imported.unread());
     }
 
     #[test]

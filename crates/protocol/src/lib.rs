@@ -579,11 +579,16 @@ pub enum ToWorker {
         #[serde(default)]
         by: String,
     },
-    /// Answer a pending [`kind::QUESTION`].
+    /// Answer a pending [`kind::QUESTION`]. Nothing else answers one: a
+    /// [`ToWorker::Send`] that arrives while a question is open is a
+    /// message, whoever sent it. `by`: who answered (`user`, `voice`,
+    /// `orchestrator`).
     Answer {
         session_id: String,
         request_id: String,
         answer: String,
+        #[serde(default)]
+        by: String,
     },
     /// Release the session on the worker; `delete` also removes its files
     /// (spool, worktree).

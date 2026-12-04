@@ -83,6 +83,10 @@ export interface Session {
   archived_at: number | null;
   /** The routine that started it; the id stays when the routine is removed. */
   routine_id?: string | null;
+  /** How far you have read: the last event there was when you last had it in front of you. */
+  read_seq: number;
+  /** The last event that is news to you: the end of a turn, a question, a failure. Beyond `read_seq`, the session is unread. */
+  news_seq: number;
 }
 
 export interface TraceEvent {

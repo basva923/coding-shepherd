@@ -2,7 +2,7 @@
 // Shepherd's lists short: one click (or `e`) per session, one for all that
 // are done, undo from the notice, and Shepherd can do it when asked.
 import { expect, test, type Page } from '@playwright/test';
-import { api, composer, makeRepo, navigation, openSession, startSession, waitForState } from '../support';
+import { api, composer, makeRepo, markRead, navigation, openSession, startSession, waitForState } from '../support';
 
 const nav = (page: Page) => navigation(page);
 const archivedAt = async (request: import('@playwright/test').APIRequestContext, id: string) =>
@@ -30,14 +30,17 @@ test.describe('archive', () => {
     await api(request, 'delete', `/api/sessions/${done.id}`);
   });
 
-  test('every finished session goes at once; busy ones stay', async ({ page, request }) => {
+  test('every finished session that was read goes at once; busy and unread ones stay', async ({ page, request }) => {
     const repo = makeRepo('archive-all');
     const first = await startSession(request, { cwd: repo, prompt: 'one', title: 'Done one' });
     const second = await startSession(request, { cwd: repo, prompt: 'two', title: 'Done two' });
+    const unread = await startSession(request, { cwd: repo, prompt: 'three', title: 'Done but not read' });
     const asking = await startSession(request, { cwd: repo, prompt: 'ask me a question', title: 'Still asking' });
     await waitForState(request, first.id, 'idle');
     await waitForState(request, second.id, 'idle');
+    await waitForState(request, unread.id, 'idle');
     await waitForState(request, asking.id, 'waiting');
+    await markRead(request, [first.id, second.id]);
 
     await page.goto('/#/board');
     await page.getByRole('button', { name: /^Archive done/ }).click();
@@ -48,6 +51,9 @@ test.describe('archive', () => {
     await expect(page.getByRole('article', { name: 'Still asking' })).toBeVisible();
     await expect(page.getByRole('article', { name: 'Still asking' }).getByRole('button', { name: /^Archive/ })).toHaveCount(0);
     expect(await archivedAt(request, asking.id)).toBeNull();
+    // Nor is one that nobody looked at: sweeping would hide it unseen. It has its own button.
+    await expect(page.getByRole('article', { name: 'Done but not read' })).toBeVisible();
+    expect(await archivedAt(request, unread.id)).toBeNull();
 
     // The navigation offers the same for its "Done" group.
     await page.locator('.snackbar').getByRole('button', { name: 'Undo' }).click();
@@ -55,7 +61,8 @@ test.describe('archive', () => {
     await nav(page).getByRole('button', { name: 'Archive all' }).click();
     await expect(nav(page).getByRole('link', { name: /Done one/ })).toHaveCount(0);
     await expect(nav(page).getByRole('link', { name: /Still asking/ })).toBeVisible();
-    for (const id of [first.id, second.id, asking.id]) await api(request, 'delete', `/api/sessions/${id}`);
+    await expect(nav(page).getByRole('link', { name: /Done but not read/ })).toBeVisible();
+    for (const id of [first.id, second.id, unread.id, asking.id]) await api(request, 'delete', `/api/sessions/${id}`);
   });
 
   test('`e` archives the open session and moves on', async ({ page, request }) => {

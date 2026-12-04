@@ -14,9 +14,13 @@ test('the board shows the sessions side by side and can answer them', async ({ p
   const tiles = page.locator('.tile');
   // The session that needs attention comes first.
   await expect(tiles.first()).toContainText('Waiting one');
-  await expect(tiles.first()).toContainText('Needs you');
+  await expect(tiles.first()).toContainText('Asks you something');
   const calmTile = page.getByRole('article', { name: 'Calm one' });
   await expect(calmTile).toContainText('Done. You said: hello from the board');
+  // A tile is big enough to read in: a few of them fill the window, not a dozen.
+  const size = (await calmTile.boundingBox())!;
+  expect(size.width).toBeGreaterThanOrEqual(460);
+  expect(size.height).toBeGreaterThanOrEqual(500);
 
   // Answer the question from the tile.
   const waitingTile = page.getByRole('article', { name: 'Waiting one' });

@@ -351,6 +351,17 @@ const SCHEMA: &[&str] = &[
     FROM prompts p;
     DROP TABLE prompts;
     ",
+    // v10: what the owner has read. `read_seq` is how far they read a
+    // session, `news_seq` the last event that is news to them (a turn that
+    // ended, a question, a failure): a session is unread while the second
+    // is beyond the first. `spoke`: the agent said something since the last
+    // news. Everything that is there counts as read: nobody wants a hundred
+    // unread sessions for having updated.
+    "
+    ALTER TABLE sessions ADD COLUMN read_seq INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE sessions ADD COLUMN news_seq INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE sessions ADD COLUMN spoke INTEGER NOT NULL DEFAULT 0;
+    ",
 ];
 
 pub struct Db {
