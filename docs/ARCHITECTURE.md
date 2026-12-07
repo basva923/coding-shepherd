@@ -60,6 +60,13 @@ Three nouns carry the model, and each is owned in one place:
   and the reader of time zone files are small purpose-built modules here.
   Mermaid is the exception: laying out a dozen kinds of diagram is a product
   of its own, and agents write Mermaid because it is what everyone renders.
+  The worker's TLS uses rustls on `ring`, installed in one place
+  (`tls::install_crypto`). rustls 0.23.48 deprecated `ring` for lacking
+  post-quantum key exchange; its replacement, aws-lc-rs, needs a C/CMake
+  toolchain in the static cross builds, so moving is a separate decision.
+- **Stable toolchains.** Rust stable and the current Node LTS; dependencies
+  at their latest stable release (a pre-release only where no stable one
+  exists, such as `ort`).
 - **Designed for production amounts.** Lists are served from memory, traces
   are paged, text is windowed, files travel in parts, writes are batched,
   and everything a stranger or a worker can send is bounded.

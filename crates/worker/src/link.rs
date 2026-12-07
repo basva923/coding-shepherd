@@ -41,13 +41,8 @@ pub fn socket_url(base: &str) -> Result<String, String> {
     Ok(format!("{rest}/api/worker/ws"))
 }
 
-fn install_crypto() {
-    // Idempotent; an error only means a provider is already installed.
-    let _ = rustls::crypto::ring::default_provider().install_default();
-}
-
 async fn connect(base: &str) -> Result<Socket, String> {
-    install_crypto();
+    crate::tls::install_crypto();
     let url = socket_url(base)?;
     let target = crate::update::parse_url(base.trim())?;
     let work = async {

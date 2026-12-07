@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- **Up to date.** Built with the latest stable Rust and dependencies;
+  building from source now needs Rust 1.100+ and Node 26 (LTS).
+
 ## [0.13.0] - 2026-12-07
 
 ### Added

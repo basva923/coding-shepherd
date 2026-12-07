@@ -419,7 +419,7 @@ the browser's microphone access needs HTTPS (or localhost). Build with
 
 ## Development
 
-Requirements: Rust 1.90+ and Node 20.19+.
+Requirements: Rust 1.100+ and Node 26+ (LTS).
 
 ```sh
 cd web && npm ci && npm run build && cd ..   # the web UI (the server embeds web/dist)

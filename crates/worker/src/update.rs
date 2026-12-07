@@ -99,7 +99,7 @@ async fn fetch(url: &str, max: usize) -> Result<Vec<u8>, String> {
     let mut raw = Vec::new();
     let limit = (max + 16 * 1024) as u64;
     if target.tls {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::tls::install_crypto();
         let name = rustls::pki_types::ServerName::try_from(target.host.clone()).map_err(|_| format!("invalid host name {:?}", target.host))?;
         let mut stream = tokio_rustls::TlsConnector::from(crate::tls::client_config()).connect(name, tcp).await.map_err(|e| format!("TLS: {e}"))?;
         stream.write_all(request.as_bytes()).await.map_err(|e| e.to_string())?;

@@ -15,7 +15,7 @@ runtime dependencies are React and React DOM; the browser tests use Playwright.
 
 ## Setup
 
-You need Rust 1.90+ and Node 20.19+. See [Development](README.md#development)
+You need Rust 1.100+ and Node 26+ (LTS). See [Development](README.md#development)
 for building and running. `cargo run -p shepherd-server -- --mock` gives you a
 server with a scripted agent, so you can work without spending AI credits.
 

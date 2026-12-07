@@ -48,6 +48,15 @@ fn system_certificates() -> Vec<Vec<u8>> {
 }
 
 /// The client configuration for every connection, built once.
+/// Installs the process-wide rustls crypto provider (idempotent; an error only
+/// means one is already installed). rustls 0.23.48 deprecates `ring` because it
+/// lacks post-quantum key exchange; its replacement, aws-lc-rs, needs a C/CMake
+/// toolchain that the static cross builds avoid, so `ring` stays for now.
+#[allow(deprecated)]
+pub fn install_crypto() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 pub fn client_config() -> Arc<rustls::ClientConfig> {
     static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
     CONFIG
@@ -76,7 +85,7 @@ mod tests {
 
     #[test]
     fn trusts_the_web_pki_and_the_system_bundle() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_crypto();
         // Building must work whether or not this machine has a bundle.
         let _ = client_config();
     }

@@ -13,7 +13,7 @@
 #   scripts/e2e.sh [dir] -- <args>         pass arguments to Playwright, e.g.
 #                                          scripts/e2e.sh -- tests/files.spec.ts
 #
-# Needs: node 20+, git, curl, and for step 2 a browser: either
+# Needs: node 26+ (LTS), git, curl, and for step 2 a browser: either
 # `npx playwright install chromium` in e2e/, or SHEPHERD_E2E_CHANNEL=chrome
 # to use an installed Chrome. Set SHEPHERD_VOICE_MODELS to a directory with
 # the speech models to include the voice tests. The server and worker
