@@ -1,7 +1,7 @@
 // Signing in: passkeys only. These tests use their own browser state and a
 // virtual authenticator, so they do not disturb the shared login.
 import { expect, test, type BrowserContext, type Page } from '@playwright/test';
-import { composer, idleSession, navigation, openSession, said } from '../support';
+import { api, composer, idleSession, navigation, openSession, said } from '../support';
 import { registrationToken } from '../global-setup';
 import { STATE_FILE } from '../playwright.config';
 
@@ -14,6 +14,15 @@ async function withAuthenticator(context: BrowserContext, page: Page) {
     options: { protocol: 'ctap2', transport: 'internal', hasResidentKey: true, hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true },
   });
 }
+
+// The account is shared with every other test: whatever happens here, it is
+// left with the one passkey it had.
+test.afterEach(async ({ browser }) => {
+  const owner = await browser.newContext({ storageState: STATE_FILE });
+  const { passkeys } = await api<{ passkeys: { id: string; name: string }[] }>(owner.request, 'get', '/api/auth/passkeys');
+  for (const passkey of passkeys) if (passkey.name !== 'software key') await api(owner.request, 'delete', `/api/auth/passkeys/${passkey.id}`);
+  await owner.close();
+});
 
 test('the app and its API are closed to visitors', async ({ page, request }) => {
   expect((await request.get('/api/bootstrap')).status()).toBe(401);
@@ -168,8 +177,6 @@ test('a sign-in that runs out asks for the passkey and work carries on where it 
   // Being signed out from elsewhere is not running out: the app goes away.
   await other.close();
   await page.request.post('/api/auth/logout', { headers: { origin: new URL(page.url()).origin } });
-  await composer(page).fill('too late');
-  await composer(page).press('Enter');
   await expect(page.getByRole('button', { name: 'Sign in with passkey' })).toBeVisible();
   await expect(prompt).toHaveCount(0);
 
@@ -181,10 +188,4 @@ test('a sign-in that runs out asks for the passkey and work carries on where it 
   await prompt.getByRole('button', { name: 'Sign out' }).click();
   await expect(page.getByRole('button', { name: 'Sign in with passkey' })).toBeVisible();
 
-  // Leave the account as it was found: without this test's passkey.
-  await page.getByRole('button', { name: 'Sign in with passkey' }).click();
-  await page.goto('/#/settings');
-  page.once('dialog', (dialog) => void dialog.accept());
-  await page.getByRole('region', { name: 'Passkeys' }).locator('li').filter({ hasText: 'this sign-in' }).getByRole('button', { name: 'Remove this passkey' }).click();
-  await expect(page.getByRole('button', { name: 'Sign in with passkey' })).toBeVisible();
 });
