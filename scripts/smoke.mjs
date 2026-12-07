@@ -950,6 +950,14 @@ await api('DELETE', `/api/sessions/${res.json.id}`);
 said = await tell(`in ${project.id} start: use the defaults`);
 picked = (await api('GET', '/api/sessions')).json.sessions.find((x) => x.title === 'use the defaults');
 check(picked?.spec.model === 'mock-2' && picked.spec.effort === 'high', 'sessions the orchestrator starts get the default too', JSON.stringify(picked?.spec));
+{
+  // That session reports back when it is done. Wait for the update and for
+  // what the orchestrator says to it: an update that arrives between the
+  // checks below would be the turn they look at, and what the orchestrator
+  // may do while it answers one is limited.
+  const reported = (ev) => ev.findLastIndex((e) => e.kind === 'user' && e.data.source === 'system' && String(e.data.text).includes(picked.id));
+  await eventsUntil(orch, (ev) => reported(ev) >= 0 && lastState(ev) === 'idle' && ev.findLastIndex((e) => e.kind === 'assistant') > reported(ev), 30000);
+}
 check((await tell('show instructions')).includes("The user's standing instructions\nAlways answer like a pirate."), 'standing instructions reach a conversation that is already open');
 check((await api('PUT', '/api/settings', { ...settings, proxy: { https: 'socks5://proxy:1080' } })).status === 400, 'a proxy that cannot be used is refused');
 check((await api('PUT', '/api/settings', { ...settings, shepherd_context_limit: 500 })).status === 400, 'so is a context limit that leaves no room');
