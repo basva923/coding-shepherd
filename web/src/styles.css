@@ -1764,6 +1764,62 @@ a.nav-item:hover {
   opacity: 1;
 }
 
+/* Nothing is pointed at on a touch screen: what a message offers is there. */
+@media (hover: none) {
+  .msg-actions .icon-btn {
+    opacity: 0.7;
+  }
+}
+
+/* A message being changed: where its bubble was. */
+.msg-edit {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: min(680px, 88%);
+  padding: 8px 8px 6px 14px;
+  border-radius: 18px 18px 4px 18px;
+  background: var(--surface-container-high);
+  outline: 2px solid var(--primary);
+}
+.msg-edit textarea {
+  width: 100%;
+  max-height: 50vh;
+  padding: 0;
+  border: 0;
+  outline: 0;
+  resize: none;
+  background: none;
+  color: var(--on-surface);
+  font: inherit;
+}
+.msg-edit-bar {
+  display: flex;
+  align-items: flex-end;
+  gap: 4px;
+}
+.msg-edit-hint {
+  flex: 1;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--on-surface-variant);
+}
+/* Where a fork's own conversation begins. */
+.note-fork {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 12px;
+  border-radius: 8px;
+  background: var(--surface-container);
+}
+.note-fork .icon {
+  flex: none;
+}
+.note-fork a {
+  color: var(--primary);
+}
+
 /* A command the user ran in the session's folder (`!command`). */
 .shell {
   display: flex;

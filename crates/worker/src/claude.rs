@@ -123,18 +123,21 @@ impl ClaudeHub {
         }
     }
 
-    /// Start a process for a session: a new conversation, or `resume` (the
-    /// CLI's own session id) continued.
+    /// Start a process for a session: a new conversation, `resume` (the
+    /// CLI's own session id) continued, or a copy of another conversation
+    /// up to one of its entries (`copy`). The CLI makes such a copy itself,
+    /// when the process gets its first message.
     pub async fn open(
         &self,
         session: SessionContext<'_>,
         resume: Option<&str>,
+        copy: Option<&crate::backend::CopyOf>,
         host: Option<Arc<dyn ToolHost>>,
         sink: EventSink,
     ) -> Result<ClaudeSession, String> {
         let SessionContext { session_id, spec, cwd } = session;
         let program = self.program.as_deref().ok_or("the Claude Code CLI is not installed on this worker")?;
-        if let Some(id) = resume
+        if let Some(id) = resume.or(copy.map(|copy| copy.native_id.as_str()))
             && transcript(id).is_none()
         {
             return Err("the earlier Claude Code conversation is not on this machine".into());
@@ -142,8 +145,13 @@ impl ClaudeHub {
         let tools = host.as_ref().map(|h| h.tools(spec.kind)).unwrap_or_default();
         let instructions = host.as_ref().and_then(|h| h.instructions(spec.kind)).or_else(|| spec.system_prompt.clone());
         let native_id = resume.map(str::to_owned).unwrap_or_else(crate::copilot::uuid_v4);
+        let origin = match (resume, copy) {
+            (Some(_), _) => Origin::Resumed,
+            (None, Some(copy)) => Origin::CopyOf(copy),
+            (None, None) => Origin::New,
+        };
 
-        let args = launch_args(spec.kind, &native_id, resume.is_some(), spec.model.as_deref(), spec.effort.as_deref(), !tools.is_empty());
+        let args = launch_args(spec.kind, &native_id, origin, spec.model.as_deref(), spec.effort.as_deref(), !tools.is_empty());
         let mut env = shepherd_protocol::proxy::current().env_vars();
         if spec.kind == SessionKind::Orchestrator {
             // Its few tools are its whole job: declare them in full instead
@@ -186,9 +194,19 @@ impl Default for ClaudeHub {
     }
 }
 
+/// Where the conversation of a process comes from.
+#[derive(Clone, Copy)]
+enum Origin<'a> {
+    New,
+    /// Its own, continued.
+    Resumed,
+    /// Another one's, up to one of its entries, under an id of its own.
+    CopyOf(&'a crate::backend::CopyOf),
+}
+
 /// The command line of a session's process. The instructions are not on
 /// it: they travel in the `initialize` request.
-fn launch_args(kind: SessionKind, native_id: &str, resume: bool, model: Option<&str>, effort: Option<&str>, host_tools: bool) -> Vec<String> {
+fn launch_args(kind: SessionKind, native_id: &str, origin: Origin<'_>, model: Option<&str>, effort: Option<&str>, host_tools: bool) -> Vec<String> {
     let mut args: Vec<String> = [
         "-p",
         "--input-format",
@@ -203,7 +221,17 @@ fn launch_args(kind: SessionKind, native_id: &str, resume: bool, model: Option<&
     .iter()
     .map(|s| s.to_string())
     .collect();
-    args.extend([if resume { "--resume" } else { "--session-id" }.to_owned(), native_id.to_owned()]);
+    let named = |flag: &str, value: &str| [flag.to_owned(), value.to_owned()];
+    match origin {
+        Origin::New => args.extend(named("--session-id", native_id)),
+        Origin::Resumed => args.extend(named("--resume", native_id)),
+        Origin::CopyOf(copy) => {
+            args.extend(named("--resume", &copy.native_id));
+            args.push("--fork-session".to_owned());
+            args.extend(named("--session-id", native_id));
+            args.extend(named("--resume-session-at", &copy.upto));
+        }
+    }
     if let Some(model) = model.filter(|m| !m.is_empty()) {
         args.extend(["--model".to_owned(), model.to_owned()]);
     }
@@ -520,6 +548,15 @@ fn user_content(text: &str, pictures: &[Picture]) -> Value {
     blocks.into()
 }
 
+/// A message as the CLI reads it from its input.
+fn user_line(id: Option<&str>, text: &str, pictures: &[Picture]) -> Value {
+    let mut line = json!({"type": "user", "message": {"role": "user", "content": user_content(text, pictures)}, "parent_tool_use_id": null, "session_id": ""});
+    if let Some(id) = id.filter(|id| is_uuid(id)) {
+        line["uuid"] = json!(id);
+    }
+    line
+}
+
 impl Shared {
     fn emit(&self, event: BackendEvent) {
         let _ = self.sink.send(event);
@@ -529,12 +566,12 @@ impl Shared {
         *self.last_activity.lock().unwrap() = Instant::now();
     }
 
-    fn user_message(&self, text: &str, pictures: &[Picture]) {
+    /// `id`: the name the CLI files the message under in its transcript
+    /// (its `uuid`), which is how it is found there again.
+    fn user_message(&self, id: Option<&str>, text: &str, pictures: &[Picture]) {
         self.touch();
         self.busy.store(true, Ordering::SeqCst);
-        self.proc.write(
-            &json!({"type": "user", "message": {"role": "user", "content": user_content(text, pictures)}, "parent_tool_use_id": null, "session_id": ""}),
-        );
+        self.proc.write(&user_line(id, text, pictures));
     }
 
     fn command_allowed(&self, name: &str) -> bool {
@@ -556,7 +593,7 @@ impl Shared {
         }
         let next = self.queue.lock().unwrap().pop_front();
         match next {
-            Some((text, pictures)) => self.user_message(&text, &pictures),
+            Some((text, pictures)) => self.user_message(None, &text, &pictures),
             None => {
                 self.busy.store(false, Ordering::SeqCst);
                 self.emit(BackendEvent::State(SessionState::Idle, None));
@@ -574,7 +611,7 @@ impl ClaudeSession {
         &self.shared.native_id
     }
 
-    pub async fn send(&self, text: &str, mode: Delivery, pictures: Vec<Picture>) -> Result<(), String> {
+    pub async fn send(&self, id: Option<&str>, text: &str, mode: Delivery, pictures: Vec<Picture>) -> Result<(), String> {
         let shared = &self.shared;
         if shared.busy.load(Ordering::SeqCst) && mode == Delivery::Enqueue {
             // The CLI would fold a message into the running turn; a queued
@@ -582,7 +619,7 @@ impl ClaudeSession {
             shared.queue.lock().unwrap().push_back((text.to_owned(), pictures));
             return Ok(());
         }
-        shared.user_message(text, &pictures);
+        shared.user_message(id, text, &pictures);
         Ok(())
     }
 
@@ -611,7 +648,7 @@ impl ClaudeSession {
             self.shared.queue.lock().unwrap().push_back((text, Vec::new()));
         } else {
             self.shared.emit(BackendEvent::State(SessionState::Running, None));
-            self.shared.user_message(&text, &[]);
+            self.shared.user_message(None, &text, &[]);
         }
         Ok(())
     }
@@ -1234,6 +1271,46 @@ pub(crate) fn transcript_in(native_id: &str, cwd: &Path, search: bool) -> Option
     }
 }
 
+/// The entry a copy of a conversation has to end with, so that it ends just
+/// above the message named `name` (the `uuid` of its entry): the entry that
+/// message follows. `None`: nothing came before it.
+pub(crate) fn fork_point(native_id: &str, cwd: &Path, name: &str) -> Result<Option<String>, String> {
+    let path = transcript_in(native_id, cwd, true).ok_or("Claude Code no longer has this conversation on this machine")?;
+    fork_point_in(&path, name)
+}
+
+fn fork_point_in(path: &Path, name: &str) -> Result<Option<String>, String> {
+    let mut found = None;
+    crate::external::scan(path, name, |entry| {
+        let text = |key: &str| entry.get(key).and_then(Value::as_str);
+        if text("type") == Some("user") && text("uuid") == Some(name) {
+            found = Some(text("parentUuid").filter(|id| is_uuid(id)).map(str::to_owned));
+        }
+        found.is_some()
+    })
+    .map_err(|e| format!("Claude Code's record of the conversation cannot be read: {e}"))?;
+    found.ok_or_else(|| crate::session::NOT_REMEMBERED.to_owned())
+}
+
+/// What the CLI counts a conversation to have cost, as a `cost` event says
+/// it: it writes that down when a process ends (`cost-state`), and a
+/// process that continues the conversation — or a copy of it — goes on
+/// counting from there.
+pub(crate) fn counted(native_id: &str, cwd: &Path) -> Value {
+    transcript_in(native_id, cwd, true).map_or(Value::Null, |path| counted_in(&path))
+}
+
+fn counted_in(path: &Path) -> Value {
+    let mut last = Value::Null;
+    let _ = crate::external::scan(path, "cost-state", |entry| {
+        if entry.get("type").and_then(Value::as_str) == Some("cost-state") {
+            last = json!({"usd": entry.get("totalCostUSD")});
+        }
+        false
+    });
+    last
+}
+
 /// Conversations of projects at or below `roots`: `(id, transcript)`. A
 /// directory name only says where a project may be; [`describe`] reads
 /// where it is.
@@ -1443,6 +1520,13 @@ impl Importer {
                     if message.kind == kind::USER {
                         message.data["images"] = pasted.into();
                     }
+                }
+                // The transcript is in the order things happened: what
+                // precedes a message there is what the agent knew.
+                if let Some(message) = said.as_mut().filter(|message| message.kind == kind::USER && message.data.get("command").is_none())
+                    && let Some(id) = entry.get("uuid").and_then(Value::as_str).filter(|id| is_uuid(id))
+                {
+                    message.data["id"] = json!(id);
                 }
                 // A tool's result may come between the blocks of the model
                 // message that asked for it; something said ends the message.
@@ -1696,11 +1780,11 @@ mod tests {
 
     #[test]
     fn the_command_line_and_the_handshake() {
-        let args = launch_args(SessionKind::Coding, "11111111-2222-4333-8444-555555555555", false, Some("sonnet"), Some("high"), false);
+        let args = launch_args(SessionKind::Coding, "11111111-2222-4333-8444-555555555555", Origin::New, Some("sonnet"), Some("high"), false);
         let joined = args.join(" ");
         assert!(joined.contains("--session-id 11111111-2222-4333-8444-555555555555") && joined.contains("--model sonnet --effort high"));
         assert!(!joined.contains("--tools") && !joined.contains("--mcp-config"));
-        let args = launch_args(SessionKind::Orchestrator, "11111111-2222-4333-8444-555555555555", true, None, None, true);
+        let args = launch_args(SessionKind::Orchestrator, "11111111-2222-4333-8444-555555555555", Origin::Resumed, None, None, true);
         let at = args.iter().position(|a| a == "--tools").unwrap();
         assert_eq!(args[at + 1], "", "no built-in tools for the orchestrator");
         assert!(args.contains(&"--resume".to_owned()) && args.contains(&"--strict-mcp-config".to_owned()) && args.contains(&"mcp__shepherd".to_owned()));
@@ -1712,6 +1796,43 @@ mod tests {
         let init = initialize(SessionKind::Coding, &[], None);
         assert_eq!(init["appendSystemPrompt"], shepherd_protocol::voice::RULE);
         assert_eq!(init["systemPromptSnapshot"], false, "changed instructions reach a resumed conversation");
+    }
+
+    /// As Claude Code 2.1.336 was seen to do it: a message is filed under
+    /// the uuid it was sent with, a copy is made with `--fork-session` up
+    /// to an entry, and a process goes on counting from the `cost-state`
+    /// its conversation holds.
+    #[test]
+    fn a_conversation_is_copied_up_to_the_message_above_which_it_is_forked() {
+        let (one, two, between) = ("aaaaaaaa-1111-4111-8111-111111111111", "bbbbbbbb-2222-4222-8222-222222222222", "cccccccc-3333-4333-8333-333333333333");
+        // A message carries its name, and only a name that can be one.
+        assert_eq!(user_line(Some(two), "hello", &[])["uuid"], two);
+        assert!(user_line(None, "hello", &[]).get("uuid").is_none() && user_line(Some("../x"), "hello", &[]).get("uuid").is_none());
+
+        let dir = std::env::temp_dir().join(format!("shepherd-claude-fork-{}", shepherd_protocol::enc::random_b32(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.jsonl");
+        let lines = [
+            json!({"type": "queue-operation"}),
+            json!({"type": "user", "uuid": one, "parentUuid": null, "message": {"role": "user", "content": "first"}}),
+            json!({"type": "assistant", "uuid": between, "parentUuid": one, "message": {"content": [{"type": "text", "text": format!("you named it {two}")}]}}),
+            json!({"type": "cost-state", "totalCostUSD": 0.5}),
+            json!({"type": "user", "uuid": two, "parentUuid": between, "message": {"role": "user", "content": "second"}}),
+            json!({"type": "cost-state", "totalCostUSD": 1.25}),
+        ];
+        std::fs::write(&path, lines.iter().map(|line| format!("{line}\n")).collect::<String>() + "{\"type\":\"user\",\"uuid\":\"half").unwrap();
+        // The copy ends with the entry the message follows; nothing precedes the first.
+        assert_eq!(fork_point_in(&path, two), Ok(Some(between.to_owned())));
+        assert_eq!(fork_point_in(&path, one), Ok(None));
+        // An entry that only mentions the name is not the message; nor is one that is not a message.
+        assert!(fork_point_in(&path, between).unwrap_err().contains("cannot be forked"));
+        assert!(fork_point_in(&path, "dddddddd-4444-4444-8444-444444444444").is_err());
+        assert_eq!(counted_in(&path), json!({"usd": 1.25}));
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let copy = crate::backend::CopyOf { native_id: one.to_owned(), upto: between.to_owned() };
+        let args = launch_args(SessionKind::Coding, two, Origin::CopyOf(&copy), None, None, false).join(" ");
+        assert!(args.contains(&format!("--resume {one} --fork-session --session-id {two} --resume-session-at {between}")), "{args}");
     }
 
     #[test]

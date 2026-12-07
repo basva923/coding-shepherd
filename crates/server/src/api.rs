@@ -180,6 +180,30 @@ async fn send_message(req: &mut Request) -> Api {
 crate::endpoint!(send_message_handler => send_message);
 
 #[derive(Deserialize)]
+struct Fork {
+    /// The message to fork above: its place in the trace.
+    seq: u64,
+}
+
+/// `POST /api/sessions/{id}/fork` — a new session that continues this one's
+/// conversation from above one of its messages. Answers with that session.
+/// (To change a message that was sent: fork above it, and send the fork
+/// the message as it should have been.)
+async fn fork(req: &mut Request) -> Api {
+    let id = known_session(req)?;
+    let input: Fork = body(req).await?;
+    let session = app().hub.fork_session(&id, input.seq).await.map_err(|message| {
+        if message.contains("offline") || message.contains("in time") || message.contains("disconnected") {
+            ApiError::unavailable(message)
+        } else {
+            ApiError::bad(message)
+        }
+    })?;
+    Ok(json!({"session": session}))
+}
+crate::endpoint!(fork_handler => fork);
+
+#[derive(Deserialize)]
 struct Shell {
     command: String,
 }

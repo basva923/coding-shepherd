@@ -117,6 +117,9 @@ pub struct Shared {
     natives: Mutex<HashMap<String, Known>>,
     /// Conversations whose session was deleted here: never imported again.
     forgotten: Mutex<HashSet<String>>,
+    /// How many sessions work in each worktree this worker made: a session
+    /// and the forks of it share one, which goes with the last of them.
+    worktrees: Mutex<HashMap<String, usize>>,
     /// Conversations reported to the server on this connection.
     announced: Mutex<HashSet<String>>,
     /// Transcripts imported at the same time.
@@ -229,18 +232,42 @@ impl Shared {
         }
     }
 
-    /// Read what the state directory says about the agents' conversations.
+    /// One more session works in the worktree at `path`.
+    pub(crate) fn share_worktree(&self, path: &str) {
+        *self.worktrees.lock().unwrap().entry(path.to_owned()).or_default() += 1;
+    }
+
+    /// A session that worked in the worktree at `path` is gone. True when
+    /// it was the last one: the worktree can go too.
+    pub(crate) fn leave_worktree(&self, path: &str) -> bool {
+        let mut worktrees = self.worktrees.lock().unwrap();
+        let left = worktrees.get(path).copied().unwrap_or(1).saturating_sub(1);
+        if left == 0 {
+            worktrees.remove(path);
+        } else {
+            worktrees.insert(path.to_owned(), left);
+        }
+        left == 0
+    }
+
+    /// Read what the state directory says about the agents' conversations
+    /// and the worktrees of the sessions.
     fn load_natives(&self) {
         let mut natives = HashMap::new();
+        let mut worktrees: HashMap<String, usize> = HashMap::new();
         if let Ok(entries) = std::fs::read_dir(self.state_dir.join("sessions")) {
             for entry in entries.flatten() {
                 let session_id = entry.file_name().to_string_lossy().into_owned();
                 let Some(meta) = Meta::load(&entry.path()) else { continue };
+                if let Some(worktree) = meta.worktree {
+                    *worktrees.entry(worktree).or_default() += 1;
+                }
                 let Some(native_id) = meta.native_id.or(meta.spec.resume) else { continue };
                 natives.insert(native_id, Known { session_id, backend: meta.spec.backend, cwd: meta.cwd, offset: meta.transcript_offset });
             }
         }
         *self.natives.lock().unwrap() = natives;
+        *self.worktrees.lock().unwrap() = worktrees;
         let forgotten = std::fs::read_to_string(self.forgotten_file()).unwrap_or_default();
         *self.forgotten.lock().unwrap() = forgotten.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect();
     }
@@ -361,6 +388,7 @@ impl Worker {
             mock_signed_out: AtomicBool::new(std::env::var("SHEPHERD_MOCK_SIGNED_OUT").is_ok_and(|v| v == "1")),
             natives: Mutex::new(HashMap::new()),
             forgotten: Mutex::new(HashSet::new()),
+            worktrees: Mutex::new(HashMap::new()),
             announced: Mutex::new(HashSet::new()),
             imports: Arc::new(tokio::sync::Semaphore::new(2)),
             updating: Mutex::new(HashSet::new()),
@@ -514,6 +542,74 @@ impl Worker {
         self.shared.sessions.lock().unwrap().insert(session_id.to_owned(), mailbox.clone());
         let _ = mailbox.send(Cmd::Init { idle: !has_prompt });
         Ok(mailbox)
+    }
+
+    /// Make a session that continues the conversation of `from` from above
+    /// its message `at` (see [`Request::Fork`]). The new session works where
+    /// the other does; what its agent remembers is a copy that the agent
+    /// makes of its own record of the conversation, cut off above that
+    /// message. The server holds the first `seq` events of its trace.
+    async fn fork(&self, session_id: &str, mut spec: SessionSpec, from: &str, at: &str, seq: u64) -> Result<(), String> {
+        if !is_safe_id(session_id) || at.is_empty() || at.len() > 64 {
+            return Err("invalid session id".into());
+        }
+        let dir = self.shared.session_dir(session_id);
+        if dir.join("meta.json").exists() {
+            return Err("a session with this id already exists on the worker".into());
+        }
+        let source = self.mailbox(from).ok_or("the session to fork is not known on the worker (was its state directory removed?)")?;
+        let (reply, origin) = oneshot::channel();
+        source.send(Cmd::Origin { reply }).map_err(|_| "the session to fork has ended")?;
+        let origin = origin.await.map_err(|_| "the session to fork has ended")??;
+        if origin.backend != spec.backend {
+            return Err("a conversation keeps the agent it started with".into());
+        }
+        spec.resume = None;
+        let mut meta = Meta {
+            cwd: origin.cwd.clone(),
+            start_head: origin.start_head,
+            worktree: origin.worktree,
+            repo_root: origin.repo_root,
+            initialized: true,
+            next_seq: seq + 1,
+            ..Default::default()
+        };
+        // What the agent remembers. A conversation its agent never took up
+        // has nothing to remember.
+        if let Some(native_id) = origin.native_id {
+            let copied = match spec.backend.as_str() {
+                "copilot" => Some(self.shared.copilot.fork(&native_id, at).await?),
+                "mock" if self.shared.enable_mock => Some(mock::fork(&native_id, at)?),
+                "claude" => {
+                    // Claude Code copies when a process starts: find where
+                    // the copy has to end, and leave the copying to then.
+                    let (source, cwd, name) = (native_id.clone(), PathBuf::from(&origin.cwd), at.to_owned());
+                    let upto = tokio::task::spawn_blocking(move || claude::fork_point(&source, &cwd, &name)).await.map_err(|e| e.to_string())??;
+                    meta.fork = upto.map(|upto| backend::CopyOf { native_id, upto });
+                    None
+                }
+                other => return Err(format!("conversations of the \"{other}\" agent cannot be forked")),
+            };
+            if let Some((copy, counted)) = copied {
+                // Everything the copy holds is in the trace already.
+                let transcript = external::transcript(&spec.backend, &copy, &origin.cwd, false);
+                meta.transcript_offset = transcript.and_then(|path| external::complete_len(&path)).unwrap_or(0);
+                meta.costs.inherit(&counted);
+                self.shared.remember_native(&copy, session_id, &spec.backend, &origin.cwd, meta.transcript_offset);
+                meta.native_id = Some(copy);
+            }
+        }
+        meta.spec = spec;
+        std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        meta.save(&dir);
+        if let Some(worktree) = &meta.worktree {
+            self.shared.share_worktree(worktree);
+        }
+        self.shared.seen.lock().unwrap().insert(session_id.to_owned());
+        let mailbox = session::spawn(self.shared.clone(), session_id.to_owned(), dir, meta, seq, false);
+        self.shared.sessions.lock().unwrap().insert(session_id.to_owned(), mailbox.clone());
+        let _ = mailbox.send(Cmd::Forked { from: from.to_owned() });
+        Ok(())
     }
 
     /// Tell the server about a command that could not reach a session.
@@ -729,6 +825,10 @@ impl Worker {
                 let (reply, result) = oneshot::channel();
                 mailbox.send(Cmd::Commands { reply }).map_err(|_| "the session has ended")?;
                 value(result.await.map_err(|_| "the session has ended")??)
+            }
+            Request::Fork { session_id, spec, from, at, seq } => {
+                self.fork(&session_id, *spec, &from, &at, seq).await?;
+                Ok(Value::Null)
             }
             Request::Login { backend } => value(self.login(&backend).await?),
             Request::LoginCancel { backend } => {
@@ -1197,8 +1297,11 @@ mod tests {
         assert_eq!(kinds, [kind::IMAGE, kind::IMAGE, kind::USER]);
         let sent: Vec<u8> = events[..2].iter().flat_map(|e| shepherd_protocol::enc::unb64(e.data["data"].as_str().unwrap()).unwrap()).collect();
         assert_eq!(sent, picture);
+        // (It begins a turn, so it has a name: see `a_fork_remembers_…`.)
+        let mut said = events[2].data.clone();
+        assert!(said.as_object_mut().unwrap().remove("id").is_some_and(|name| name.is_string()));
         assert_eq!(
-            events[2].data,
+            said,
             json!({"text": "what is this", "source": "user", "mode": "enqueue", "images": [{"id": id, "mime": "image/png", "size": picture.len()}]})
         );
         // And the agent got it.
@@ -1297,6 +1400,75 @@ mod tests {
         // In front it is the mark and goes; further on it is what was talked about.
         assert_eq!(said(kind::ASSISTANT), "parrot the [voice] mark");
         assert_eq!(streamed, "parrot the [voice] mark", "nor is it shown while the reply is written");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_fork_remembers_what_was_said_above_it_and_counts_what_it_spends() {
+        let dir = std::env::temp_dir().join(format!("shepherd-worker-test-{}", shepherd_protocol::enc::random_b32(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (worker, mut rx) = test_worker(&dir);
+        worker.connected(HashMap::new());
+        let start =
+            ToWorker::Start { session_id: "ses_f".into(), spec: spec(&dir), prompt: Some("remember alpha and invoice it".into()), source: "user".into() };
+        worker.handle(start).await;
+        let first = drain(&mut rx, SessionState::Idle).await;
+        worker.handle(say("ses_f", "remember beta, with an invoice")).await;
+        let second = drain(&mut rx, SessionState::Idle).await;
+        // A message that begins a turn has a name of its own.
+        let named = |events: &[Event]| events.iter().find(|e| e.kind == kind::USER).and_then(|e| e.data["id"].as_str()).map(str::to_owned);
+        let (one, two) = (named(&first).expect("a name"), named(&second).expect("a name"));
+        assert_ne!(one, two);
+        let said = |events: &[Event], kind: &str| events.iter().rev().find(|e| e.kind == kind).map(|e| e.data.clone()).unwrap_or_default();
+        assert_eq!(said(&second, kind::COST)["usd"], 0.5);
+
+        // Forked above the second message: the server holds 40 events of it.
+        let fork = |id: &str, at: &str, seq: u64| Request::Fork { session_id: id.into(), spec: Box::new(spec(&dir)), from: "ses_f".into(), at: at.into(), seq };
+        worker.request(fork("ses_g", &two, 40)).await.expect("forked");
+        let begun = drain(&mut rx, SessionState::Idle).await;
+        assert_eq!(
+            (begun[0].seq, begun[0].kind.as_str(), begun[0].data["sub"].as_str(), begun[0].data["session"].as_str()),
+            (41, kind::INFO, Some("fork"), Some("ses_f"))
+        );
+        worker.handle(say("ses_g", "recall, then invoice")).await;
+        let turn = drain(&mut rx, SessionState::Idle).await;
+        assert_eq!(said(&turn, kind::ASSISTANT)["text"], "Before this you said: “remember alpha and invoice it”.");
+        // Its agent goes on counting where the copy stood (one invoice):
+        // what the fork spent is what was added.
+        assert_eq!((said(&turn, kind::COST)["usd"].clone(), said(&turn, kind::COST)["premium_requests"].clone()), (json!(0.25), json!(1.0)));
+
+        // Above the first message there is nothing to remember.
+        worker.request(fork("ses_h", &one, 0)).await.expect("forked");
+        assert_eq!(drain(&mut rx, SessionState::Idle).await[0].seq, 1);
+        worker.handle(say("ses_h", "recall")).await;
+        assert_eq!(said(&drain(&mut rx, SessionState::Idle).await, kind::ASSISTANT)["text"], "Nothing was said before this.");
+        // The session it came from is as it was.
+        worker.handle(say("ses_f", "recall")).await;
+        let source = said(&drain(&mut rx, SessionState::Idle).await, kind::ASSISTANT)["text"].as_str().unwrap().to_owned();
+        assert!(source.contains("alpha") && source.contains("beta") && !source.contains("recall"), "{source}");
+
+        // A message the agent does not know, a session that is not there, an id in use: refused, and nothing is made.
+        assert!(worker.request(fork("ses_i", "no-such-message", 0)).await.unwrap_err().contains("cannot be forked"));
+        assert!(worker.request(fork("ses_g", &two, 0)).await.unwrap_err().contains("already exists"));
+        let unknown = Request::Fork { session_id: "ses_j".into(), spec: Box::new(spec(&dir)), from: "ses_none".into(), at: two, seq: 0 };
+        assert!(worker.request(unknown).await.unwrap_err().contains("not known"));
+        assert!(!dir.join("sessions/ses_i").exists() && !dir.join("sessions/ses_j").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_worktree_goes_with_the_last_session_that_works_in_it() {
+        let dir = std::env::temp_dir().join(format!("shepherd-worker-test-{}", shepherd_protocol::enc::random_b32(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (worker, _rx) = test_worker(&dir);
+        let shared = &worker.shared;
+        shared.share_worktree("/w/a");
+        // A fork of the session works there too.
+        shared.share_worktree("/w/a");
+        assert!(!shared.leave_worktree("/w/a"), "the other session still works in it");
+        assert!(shared.leave_worktree("/w/a"));
+        // One nobody was counted in (a session from before) is its only session's.
+        assert!(shared.leave_worktree("/w/b"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

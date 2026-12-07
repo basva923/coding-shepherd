@@ -169,6 +169,45 @@ pub fn read(path: &Path, offset: u64, importer: &mut Importer) -> std::io::Resul
     }
 }
 
+/// Go through the entries of a transcript whose line contains `needle`,
+/// until `entry` says it has what it looked for. For finding one entry in
+/// a transcript of any size: lines are read one at a time, and only those
+/// that can be the one are parsed. A line still being written, or one too
+/// long to be an entry ([`MAX_LINE`]), is passed over.
+pub fn scan(path: &Path, needle: &str, mut entry: impl FnMut(&Value) -> bool) -> std::io::Result<()> {
+    let mut reader = std::io::BufReader::new(std::fs::File::open(path)?);
+    let needle = needle.as_bytes();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let read = (&mut reader).take(MAX_LINE as u64 + 1).read_until(b'\n', &mut line)?;
+        if read == 0 {
+            return Ok(());
+        }
+        if line.last() != Some(&b'\n') {
+            // The end, or a line too long to be an entry: skip what is left of it.
+            if read > MAX_LINE {
+                let mut rest = Vec::new();
+                loop {
+                    rest.clear();
+                    let more = (&mut reader).take(MAX_LINE as u64).read_until(b'\n', &mut rest)?;
+                    if more == 0 || rest.last() == Some(&b'\n') {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        let holds = !needle.is_empty() && line.windows(needle.len()).any(|part| part == needle);
+        if holds
+            && let Ok(value) = serde_json::from_slice::<Value>(&line)
+            && entry(&value)
+        {
+            return Ok(());
+        }
+    }
+}
+
 /// Go through the first entries of a transcript. `entry` says whether what
 /// it looks for has been found, which decides how far to read ([`HEAD`]).
 pub fn head(path: &Path, mut entry: impl FnMut(&Value) -> bool) {

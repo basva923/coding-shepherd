@@ -74,6 +74,16 @@ pub enum BackendEvent {
 
 pub type EventSink = mpsc::UnboundedSender<BackendEvent>;
 
+/// A copy of a conversation that its agent still has to make: of the
+/// conversation `native_id`, up to and including its entry `upto`. (Claude
+/// Code copies when a process starts; GitHub Copilot at once, so a session
+/// of its never waits for one.)
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CopyOf {
+    pub native_id: String,
+    pub upto: String,
+}
+
 /// A live agent session on some backend.
 pub enum BackendSession {
     Copilot(crate::copilot::CopilotSession),
@@ -91,12 +101,15 @@ impl BackendSession {
         }
     }
 
-    /// Give the agent a message, with the pictures that came with it.
-    pub async fn send(&self, text: &str, mode: Delivery, pictures: Vec<Picture>) -> Result<(), String> {
+    /// Give the agent a message, with the pictures that came with it. `id`
+    /// names a message that begins a turn: the agent keeps the name with
+    /// the message in its own record of the conversation, which is how the
+    /// message is found there to fork the conversation above it.
+    pub async fn send(&self, id: Option<&str>, text: &str, mode: Delivery, pictures: Vec<Picture>) -> Result<(), String> {
         match self {
-            Self::Copilot(s) => s.send(text, mode, pictures).await,
-            Self::Claude(s) => s.send(text, mode, pictures).await,
-            Self::Mock(s) => s.send(text, mode, pictures).await,
+            Self::Copilot(s) => s.send(id, text, mode, pictures).await,
+            Self::Claude(s) => s.send(id, text, mode, pictures).await,
+            Self::Mock(s) => s.send(id, text, mode, pictures).await,
         }
     }
 

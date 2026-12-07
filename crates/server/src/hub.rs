@@ -42,6 +42,8 @@ const ASIDE_SINCE: &str = "0.4.0";
 /// commands of the user's.
 const PICTURES_SINCE: &str = "0.11.0";
 const SHELL_SINCE: &str = "0.11.0";
+/// The worker version that first forked a conversation.
+const FORK_SINCE: &str = "0.13.0";
 
 /// A message for connected browsers.
 #[derive(Clone)]
@@ -1063,6 +1065,78 @@ impl Hub {
             return Err(e);
         }
         Ok(session)
+    }
+
+    /// Fork a coding session above one of its messages (the event `seq` of
+    /// its trace): a new session whose conversation is this one up to that
+    /// message, and whose agent remembers it so. The session it comes from
+    /// is not touched, and neither is any file: the fork works in the same
+    /// folder, as it is now. An edited message is a fork with another
+    /// message sent to it.
+    ///
+    /// The trace of the fork is the server's to give (a trace lives here:
+    /// see [`store::fork_copy`]); what the agent remembers is the worker's,
+    /// which has the agent's own record of the conversation
+    /// ([`Request::Fork`]). The fork exists once both are done, and is
+    /// shown to nobody before.
+    pub async fn fork_session(&self, session_id: &str, seq: u64) -> Result<SessionRow, String> {
+        let source = self.session(session_id).ok_or("unknown session")?;
+        if source.kind != SessionKind::Coding {
+            return Err("there is one Shepherd: its conversation cannot be forked".into());
+        }
+        let project = source.project_id.clone().filter(|id| self.project(id).is_some()).ok_or("the project of this session was removed")?;
+        let worker = self.worker(&source.worker_id).ok_or("that worker no longer exists")?;
+        if !worker.online {
+            return Err(format!("worker \"{}\" is offline: the agent's record of the conversation is on that machine", worker.name));
+        }
+        self.worker_can(&source.worker_id, FORK_SINCE, "fork a conversation")?;
+
+        let now = now_ms();
+        let mut spec = source.spec.clone();
+        (spec.title, spec.resume) = (None, None);
+        let mut title = source.title.clone();
+        store::truncate_chars(&mut title, 190);
+        let mut fork = new_row(&source.worker_id, Some(project), spec.clone(), None, format!("{title} (fork)"), source.title_locked, now, now);
+        fork.model = source.model.clone();
+        (fork.context_tokens, fork.context_limit) = (0, source.context_limit);
+        // Whatever the worker has sent is stored before it is copied.
+        self.db.flush().await;
+        let (from, mut copy) = (session_id.to_owned(), fork.clone());
+        let copied = self
+            .db
+            .write(move |c| {
+                let target = copy.id.clone();
+                let at = match store::fork_copy(c, &from, seq, &target, &mut |event| drop(reduce(&mut copy, event)))? {
+                    Ok(at) => at,
+                    Err(refused) => return Ok(Err(refused)),
+                };
+                // A session that came into being now, at rest, and read by
+                // whoever made it: what the copied events say of states and
+                // of news was the other session's.
+                (copy.title, copy.created_at, copy.updated_at) = (fork.title, now, now);
+                (copy.state, copy.state_reason, copy.spoke) = (SessionState::Idle.as_str().into(), None, false);
+                (copy.read_seq, copy.news_seq) = (copy.last_seq, 0);
+                store::session_upsert(c, &copy)?;
+                Ok(Ok((copy, at)))
+            })
+            .await?;
+        let (fork, at) = copied?;
+
+        // Known before the worker makes it, so that what the worker then
+        // says of it is taken; told to nobody until the worker has made it.
+        self.sessions.write().unwrap().insert(fork.id.clone(), fork.clone());
+        let request = Request::Fork { session_id: fork.id.clone(), spec: Box::new(spec), from: session_id.to_owned(), at, seq: fork.last_seq };
+        if let Err(reason) = self.request(&source.worker_id, request, Duration::from_secs(90)).await {
+            self.sessions.write().unwrap().remove(&fork.id);
+            let id = fork.id.clone();
+            self.db.write_behind(move |c| store::session_delete(c, &id), |_| {});
+            // What a page may have seen of it in a list, in the meantime.
+            self.publish(None, json!({"t": "session_removed", "id": fork.id}), None);
+            return Err(reason);
+        }
+        let fork = self.session(&fork.id).unwrap_or(fork);
+        self.publish_session(&fork);
+        Ok(fork)
     }
 
     pub fn send_message(&self, session_id: &str, text: &str, mode: Delivery, source: &str) -> Result<(), String> {

@@ -191,6 +191,14 @@ const paths: Record<string, ReactNode> = {
   crook: <path d="M8.5 21V9.5a4.5 4.5 0 1 1 9 0V11a1.8 1.8 0 0 1-3.6 0V9.5" />,
   bookmark: <path d="M7 4h10a1 1 0 0 1 1 1v15l-6-4-6 4V5a1 1 0 0 1 1-1z" />,
   chart: <path d="M4 20h16M7 20v-7M12 20V5M17 20v-10" />,
+  fork: (
+    <>
+      <circle cx="6" cy="5" r="2.2" />
+      <circle cx="18" cy="5" r="2.2" />
+      <circle cx="12" cy="19" r="2.2" />
+      <path d="M6 7.2v2.3a3 3 0 0 0 3 3h6a3 3 0 0 0 3-3V7.2M12 12.5v4.3" />
+    </>
+  ),
 };
 
 export type IconName = keyof typeof paths;

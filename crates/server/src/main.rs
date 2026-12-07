@@ -197,6 +197,7 @@ fn router() -> Router {
                 .push(Router::with_path("events").get(api::events_handler))
                 .push(Router::with_path("messages").post(api::send_message_handler))
                 .push(Router::with_path("pictures").post(images::upload_handler))
+                .push(Router::with_path("fork").post(api::fork_handler))
                 .push(Router::with_path("shell").post(api::shell_handler))
                 .push(Router::with_path("shell/{shell}").delete(api::shell_stop_handler))
                 .push(Router::with_path("commands").get(api::commands_handler))

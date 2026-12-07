@@ -8,7 +8,7 @@
 //! restart) whatever is still in the spool is sent again — the server
 //! ignores duplicates by `(session, seq)`.
 
-use crate::backend::{BackendEvent, BackendSession, Picture};
+use crate::backend::{BackendEvent, BackendSession, CopyOf, Picture};
 use crate::{Shared, external, git, proc, shell, worktree};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -91,6 +91,10 @@ fn take_pictures(data: &mut Value, known: &mut HashSet<String>) -> Vec<Value> {
     parts
 }
 
+/// Why a conversation cannot be forked above a message that the trace has.
+pub(crate) const NOT_REMEMBERED: &str =
+    "the agent's own record of the conversation does not hold this message (any more), so the conversation cannot be forked there";
+
 /// Side questions one session answers at a time.
 const MAX_ASIDES: usize = 3;
 /// What the agent writes to its transcript this soon after its turn here
@@ -115,6 +119,8 @@ pub enum Cmd {
     /// A message that is in the trace already, because it came while the
     /// worktree was made: only the agent still has to get it.
     Deliver {
+        /// Its name in the trace, when it begins a turn (see [`Actor::send`]).
+        id: Option<String>,
         text: String,
         mode: Delivery,
         source: String,
@@ -179,6 +185,27 @@ pub enum Cmd {
     },
     /// The agent's own transcript of the conversation changed.
     Sync,
+    /// What a fork of this session starts from.
+    Origin {
+        reply: oneshot::Sender<Result<Origin, String>>,
+    },
+    /// First command of a session that was forked from `from`: say so.
+    Forked {
+        from: String,
+    },
+}
+
+/// What a session that is forked from another takes from it: where it
+/// works, and the conversation its agent has to remember the start of.
+pub struct Origin {
+    pub backend: String,
+    /// The directory the session works in (its worktree when isolated).
+    pub cwd: String,
+    /// The agent's own id of the conversation, once it has one.
+    pub native_id: Option<String>,
+    pub start_head: Option<String>,
+    pub worktree: Option<String>,
+    pub repo_root: Option<String>,
 }
 
 /// What survives a worker restart.
@@ -219,6 +246,10 @@ pub struct Meta {
     /// What the session cost, as the agent counted it (see [`Costs`]).
     #[serde(default)]
     pub costs: Costs,
+    /// The session was forked, and its agent still has to make its copy of
+    /// the conversation: it does when it next starts (see [`CopyOf`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork: Option<CopyOf>,
 }
 
 /// A total an agent keeps of what a session cost. It counts per process:
@@ -265,8 +296,20 @@ impl Costs {
         {
             let Some(reported) = fields.remove(name) else { continue };
             let Some(reported) = reported.as_f64().filter(|amount| amount.is_finite() && (0.0..1e15).contains(amount)) else { continue };
-            let running = total.running(reported);
+            // (Never below nothing: see `inherit`.)
+            let running = total.running(reported).max(0.0);
             fields.insert(name.into(), if whole { json!(running as u64) } else { json!(running) });
+        }
+    }
+
+    /// The agent's conversation is a copy of another, and the agent goes on
+    /// counting where that one stood (`counted`, as a `cost` event says
+    /// it). None of that was spent here: this session's totals are what is
+    /// added to it.
+    pub(crate) fn inherit(&mut self, counted: &Value) {
+        for (name, total) in [("usd", &mut self.usd), ("credits_nano", &mut self.credits_nano), ("premium_requests", &mut self.premium_requests)] {
+            let amount = counted.get(name).and_then(Value::as_f64).filter(|amount| amount.is_finite() && (0.0..1e15).contains(amount)).unwrap_or(0.0);
+            *total = Total { before: -amount, last: amount };
         }
     }
 }
@@ -291,7 +334,7 @@ impl Meta {
         self.transcript_offset = transcript(self).and_then(|path| external::complete_len(&path)).unwrap_or(0);
     }
 
-    fn save(&self, dir: &Path) {
+    pub(crate) fn save(&self, dir: &Path) {
         // Write-then-rename so a crash never leaves a half-written file.
         let tmp = dir.join("meta.json.tmp");
         let ok = serde_json::to_vec_pretty(self)
@@ -769,6 +812,7 @@ impl Actor {
                     // The turn is in the agent's transcript too: it is not news.
                     self.absorb();
                     self.settle = Some(Instant::now() + SETTLE);
+                    self.copied();
                 }
                 self.set_state(state, reason);
             }
@@ -792,15 +836,19 @@ impl Actor {
             None => command,
             Some(setup) => match command {
                 // What does not need the working directory goes on.
-                Cmd::Ack(_) | Cmd::Resync(_) | Cmd::Cwd { .. } | Cmd::Diff { .. } | Cmd::Sync | Cmd::Refresh => command,
+                Cmd::Ack(_) | Cmd::Resync(_) | Cmd::Cwd { .. } | Cmd::Diff { .. } | Cmd::Sync | Cmd::Refresh | Cmd::Origin { .. } => command,
                 Cmd::Abort => {
                     setup.stop();
                     return true;
                 }
                 Cmd::Send { text, mode, source, heard, images } => {
                     let Some(pictures) = self.pictures_of(&images) else { return true };
-                    self.record(&text, mode, &source, heard.is_some(), &pictures);
-                    self.deferred.push_back(Cmd::Deliver { text, mode, source, heard, pictures });
+                    // The first thing said begins the first turn, once the
+                    // worktree is there.
+                    let first = !self.deferred.iter().any(|waiting| matches!(waiting, Cmd::Deliver { .. }));
+                    let id = (first && self.meta.native_id.is_none()).then(crate::copilot::uuid_v4);
+                    self.record(id.as_deref(), &text, mode, &source, heard.is_some(), &pictures);
+                    self.deferred.push_back(Cmd::Deliver { id, text, mode, source, heard, pictures });
                     return true;
                 }
                 Cmd::Close { .. } => {
@@ -824,7 +872,7 @@ impl Actor {
             }
             Cmd::Sync => self.sync().await,
             Cmd::Send { text, mode, source, heard, images } => self.send(text, mode, source, heard, images).await,
-            Cmd::Deliver { text, mode, source, heard, pictures } => self.deliver(text, mode, source, heard, pictures).await,
+            Cmd::Deliver { id, text, mode, source, heard, pictures } => self.deliver(id, text, mode, source, heard, pictures).await,
             Cmd::Shell { id, command } => self.shell(id, command),
             Cmd::ShellStop { id } => {
                 if let Some(stop) = self.shells.get_mut(&id).and_then(|running| running.stop.take()) {
@@ -887,6 +935,30 @@ impl Actor {
                 };
                 let _ = reply.send(commands);
             }
+            Cmd::Origin { reply } => {
+                let origin = if self.meta.initialized {
+                    let meta = &self.meta;
+                    Ok(Origin {
+                        backend: meta.spec.backend.clone(),
+                        cwd: meta.cwd.clone(),
+                        native_id: meta.native_id.clone(),
+                        start_head: meta.start_head.clone(),
+                        worktree: meta.worktree.clone(),
+                        repo_root: meta.repo_root.clone(),
+                    })
+                } else {
+                    Err("the session's working directory is not ready".to_owned())
+                };
+                let _ = reply.send(origin);
+            }
+            Cmd::Forked { from } => {
+                // Where the copied part of the trace ends and this session's own begins.
+                self.persist(
+                    kind::INFO,
+                    json!({"sub": "fork", "text": "Forked from another session: the conversation up to here is a copy of it", "session": from}),
+                );
+                self.set_state(SessionState::Idle, None);
+            }
             Cmd::Cwd { reply } => {
                 let cwd =
                     if self.meta.initialized { Ok(PathBuf::from(&self.meta.cwd)) } else { Err("the session's working directory is not ready".to_owned()) };
@@ -931,7 +1003,9 @@ impl Actor {
             let order = worktree::Order { root, target, branch, base: wanted.base };
             // Recorded first, so that deleting the session removes it also
             // when the worker does not live to see it finished.
-            self.meta.worktree = Some(order.target.to_string_lossy().into_owned());
+            let target = order.target.to_string_lossy().into_owned();
+            self.shared.share_worktree(&target);
+            self.meta.worktree = Some(target);
             self.meta.repo_root = Some(order.root.to_string_lossy().into_owned());
             // At work: the worker does not update itself now, and after a
             // restart the session says that it was interrupted.
@@ -985,7 +1059,9 @@ impl Actor {
             }
             Err(message) => {
                 // Nothing of it is left to remove.
-                self.meta.worktree = None;
+                if let Some(target) = self.meta.worktree.take() {
+                    self.shared.leave_worktree(&target);
+                }
                 // The error answers the messages that waited.
                 self.deferred.retain(|command| !matches!(command, Cmd::Deliver { .. }));
                 let stopped = setup.stop.is_none();
@@ -1133,13 +1209,24 @@ impl Actor {
             }
             self.import().await;
         }
-        let resume = self.meta.native_id.clone();
-        let backend = match self.open_backend(resume.as_deref()).await {
+        // A session that was forked: its agent makes its copy of the
+        // conversation when it gets its first message. Until that copy is
+        // there, the agent starts as one.
+        let copy = match self.transcript_path() {
+            None => self.meta.fork.clone(),
+            Some(_) => {
+                self.meta.fork = None;
+                None
+            }
+        };
+        let resume = self.meta.native_id.clone().filter(|_| copy.is_none());
+        let backend = match self.open_backend(resume.as_deref(), copy.as_ref()).await {
             Ok(backend) => backend,
-            Err(first) if resume.is_some() => {
+            Err(first) if resume.is_some() || copy.is_some() => {
                 // The agent's own state can be gone (cleaned up, other
                 // machine). Keep the trace and continue with a fresh agent.
-                let backend = self.open_backend(None).await.map_err(|second| format!("{first}; starting fresh also failed: {second}"))?;
+                let backend = self.open_backend(None, None).await.map_err(|second| format!("{first}; starting fresh also failed: {second}"))?;
+                self.meta.fork = None;
                 self.persist(
                     kind::INFO,
                     json!({"sub": "resume", "text": "The agent's earlier conversation state was not available; continuing with a fresh agent session."}),
@@ -1154,6 +1241,12 @@ impl Actor {
             self.meta.transcript_offset = 0;
             self.transcript = None;
             self.importer = None;
+        }
+        if let Some(copy) = self.meta.fork.clone() {
+            // Its agent goes on counting where the conversation it copies stood.
+            let cwd = PathBuf::from(&self.meta.cwd);
+            let counted = tokio::task::spawn_blocking(move || crate::claude::counted(&copy.native_id, &cwd)).await.unwrap_or(Value::Null);
+            self.meta.costs.inherit(&counted);
         }
         self.shared.remember_native(&native_id, &self.id, &self.meta.spec.backend, &self.meta.cwd, self.meta.transcript_offset);
         self.meta.native_id = Some(native_id);
@@ -1187,7 +1280,10 @@ impl Actor {
         if !self.meta.initialized || self.meta.native_id.is_none() {
             return;
         }
-        if self.backend.is_some() && (self.state.is_some_and(SessionState::is_active) || self.settle.is_some()) {
+        // What a transcript gains while the agent makes its copy of the
+        // conversation is that copy: the trace has it already.
+        let working = self.state.is_some_and(SessionState::is_active) || self.settle.is_some();
+        if self.meta.fork.is_some() || (self.backend.is_some() && working) {
             self.absorb();
             return;
         }
@@ -1208,6 +1304,14 @@ impl Actor {
         if end != self.meta.transcript_offset {
             self.meta.transcript_offset = end;
             self.save_meta();
+        }
+    }
+
+    /// A turn ended: the agent of a session that was forked has made its
+    /// copy of the conversation once its transcript is there.
+    fn copied(&mut self) {
+        if self.meta.fork.is_some() && self.transcript_path().is_some() {
+            self.meta.fork = None;
         }
     }
 
@@ -1250,7 +1354,9 @@ impl Actor {
         }
     }
 
-    async fn open_backend(&self, resume: Option<&str>) -> Result<BackendSession, String> {
+    /// `copy`: start as a copy of another conversation, where the agent
+    /// makes one when it starts.
+    async fn open_backend(&self, resume: Option<&str>, copy: Option<&CopyOf>) -> Result<BackendSession, String> {
         let spec = &self.meta.spec;
         match spec.backend.as_str() {
             "copilot" => {
@@ -1259,7 +1365,7 @@ impl Actor {
             }
             "claude" => {
                 let context = crate::copilot::SessionContext { session_id: &self.id, spec, cwd: &self.meta.cwd };
-                self.shared.claude.open(context, resume, self.shared.tool_host.clone(), self.sink.clone()).await.map(BackendSession::Claude)
+                self.shared.claude.open(context, resume, copy, self.shared.tool_host.clone(), self.sink.clone()).await.map(BackendSession::Claude)
             }
             "mock" if self.shared.enable_mock => {
                 let options = crate::mock::MockOptions {
@@ -1298,18 +1404,30 @@ impl Actor {
         // passing something on, an update, a line typed a moment too soon).
         // Only an answer answers (`Cmd::Answer`, which names the question);
         // a message is a message, and waits behind the question.
-        self.record(&text, mode, &source, heard.is_some(), &pictures);
+        //
+        // A message that finds the session at rest begins a turn: what the
+        // trace holds before it is what the agent knows when it gets it.
+        // Such a message is given a name, which the agent keeps with it in
+        // its own record of the conversation, so that the conversation can
+        // be forked above it. One that joins a turn (steered, queued, held
+        // behind a question) has no such place and no name.
+        let begins = !self.state.is_some_and(SessionState::is_active) && self.questions.is_empty() && self.behind_question.is_empty();
+        let id = begins.then(crate::copilot::uuid_v4);
+        self.record(id.as_deref(), &text, mode, &source, heard.is_some(), &pictures);
         if !self.questions.is_empty() {
-            self.behind_question.push_back(Cmd::Deliver { text, mode, source, heard, pictures });
+            self.behind_question.push_back(Cmd::Deliver { id, text, mode, source, heard, pictures });
             return;
         }
-        self.deliver(text, mode, source, heard, pictures).await;
+        self.deliver(id, text, mode, source, heard, pictures).await;
     }
 
     /// Put what was said in the trace, with the pictures that came along:
     /// they leave the event there as any picture does (see [`take_pictures`]).
-    fn record(&mut self, text: &str, mode: Delivery, source: &str, interrupted: bool, pictures: &[Picture]) {
+    fn record(&mut self, id: Option<&str>, text: &str, mode: Delivery, source: &str, interrupted: bool, pictures: &[Picture]) {
         let mut said = json!({"text": text, "source": source, "mode": mode});
+        if let Some(id) = id {
+            said["id"] = json!(id);
+        }
         if interrupted {
             said["interrupted"] = json!(true);
         }
@@ -1320,7 +1438,7 @@ impl Actor {
     }
 
     /// Give it to the agent.
-    async fn deliver(&mut self, text: String, mode: Delivery, source: String, heard: Option<String>, pictures: Vec<Picture>) {
+    async fn deliver(&mut self, id: Option<String>, text: String, mode: Delivery, source: String, heard: Option<String>, pictures: Vec<Picture>) {
         if let Err(message) = self.attach().await {
             self.fail(message);
             return;
@@ -1334,7 +1452,7 @@ impl Actor {
         // how much of its last reply was heard, when this cut it short.
         let wire_text = shepherd_protocol::voice::wire_text(&self.told.before(&text), &source, heard.as_deref());
         let result = match &self.backend {
-            Some(backend) => backend.send(&wire_text, mode, pictures).await,
+            Some(backend) => backend.send(id.as_deref(), &wire_text, mode, pictures).await,
             None => Err("no agent attached".into()),
         };
         if let Err(message) = result {
@@ -1488,7 +1606,10 @@ impl Actor {
                 _ => {}
             }
         }
+        // A worktree goes with the last session that works in it: a fork
+        // works where the session it was forked from does.
         if let (Some(worktree), Some(root)) = (self.meta.worktree.as_deref(), self.meta.repo_root.as_deref())
+            && self.shared.leave_worktree(worktree)
             && let Err(e) = git::remove_worktree(Path::new(root), Path::new(worktree)).await
         {
             shepherd_protocol::warn!("could not remove worktree {worktree}: {e}");

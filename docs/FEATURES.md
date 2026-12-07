@@ -114,6 +114,26 @@ here has an end-to-end test (named in brackets; `smoke` is
   page that did not show the question — is a message: it is kept, and is
   the next turn once the question is answered [attention, smoke, unit test
   in `worker/lib.rs`].
+- **Fork a conversation above one of your messages**: a new session whose
+  conversation is this one up to that message, and whose agent remembers
+  that much and nothing after it. With GitHub Copilot, Claude Code and
+  conversations taken over from a terminal. The session it came from is not
+  touched and goes on by itself; the fork is named after it, says where it
+  was forked from, links back, and stays when the other is deleted. It
+  works in the same folder — the same worktree, which stays until the last
+  of them is deleted — with the files as they are now. What the other
+  session spent is not counted again [fork, smoke; unit tests in
+  `worker/lib.rs`, `claude.rs`, `copilot.rs` and `db.rs`].
+- **Edit a message you sent**: it is sent again, changed, in a fork made
+  above it, together with the pictures it came with; Enter sends, Esc
+  cancels. What was said stays said in the session it was said in. The
+  first message can be changed too: the fork then starts with nothing said
+  [fork].
+- Only a message that began a turn can be forked above or edited: one that
+  was steered into a running turn or queued behind it has no place of its
+  own in the conversation, and neither has a slash command. Messages from
+  before forking existed cannot be either, nor a conversation with Shepherd
+  [fork, smoke; unit test in `db.rs`].
 - **Side questions** (`/ask`): answered from a copy of the conversation, so
   neither question nor answer becomes part of what the agent remembers;
   possible while the agent works [session, smoke].

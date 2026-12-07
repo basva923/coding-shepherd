@@ -843,4 +843,84 @@ mod tests {
         assert_eq!(fts_query("a-b c"), Some("\"a\"* \"b\"* \"c\"*".into()));
         cleanup(&path);
     }
+
+    /// What a fork is given of the trace it is forked from (`store::fork_copy`).
+    #[test]
+    fn a_fork_gets_the_trace_above_the_message_it_is_made_above() {
+        use crate::store;
+        use serde_json::json;
+        use shepherd_protocol::{Event, kind};
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate(&mut conn).unwrap();
+        let event = |seq: u64, kind: &str, data: serde_json::Value| Event { seq, ts: seq as i64 * 10, kind: kind.into(), data };
+        let trace = vec![
+            event(1, kind::USER, json!({"id": "m1", "text": "paint it red", "source": "user"})),
+            event(2, kind::STATE, json!({"state": "running"})),
+            event(3, kind::IMAGE, json!({"id": "pic1", "mime": "image/png", "size": 3, "offset": 0, "bytes": 3})),
+            event(4, kind::TOOL_START, json!({"id": "c1", "name": "view", "args": {"path": "red.png"}})),
+            event(5, kind::TOOL_END, json!({"id": "c1", "ok": true, "output": "", "images": [{"id": "pic1", "mime": "image/png", "size": 3}]})),
+            event(6, kind::USAGE, json!({"model": "m", "input": 10, "output": 2})),
+            event(7, kind::ASSISTANT, json!({"id": "a1", "text": "Painted red."})),
+            event(8, kind::COST, json!({"usd": 0.5})),
+            event(9, kind::STATE, json!({"state": "idle"})),
+            // Next to the conversation, and not over when the next message came.
+            event(10, kind::TOOL_START, json!({"id": "sh_1", "name": "shell", "by": "user", "args": {"command": "sleep 100"}})),
+            event(11, kind::TOOL_START, json!({"id": "sh_2", "name": "shell", "by": "user", "args": {"command": "true"}})),
+            event(12, kind::TOOL_END, json!({"id": "sh_2", "ok": true, "output": "", "exit_code": 0})),
+            event(13, kind::ASIDE, json!({"id": "as_1", "question": "why red?"})),
+            event(14, kind::USER, json!({"id": "m2", "text": "now paint it blue", "source": "user"})),
+            event(15, kind::IMAGE, json!({"id": "pic2", "mime": "image/png", "size": 4, "offset": 0, "bytes": 4})),
+            event(16, kind::ASSISTANT, json!({"id": "a2", "text": "Painted blue."})),
+            event(17, kind::USER, json!({"text": "and the door", "source": "user", "mode": "steer"})),
+            event(18, kind::USER, json!({"id": "m3", "text": "/compact", "source": "user", "command": true})),
+        ];
+        store::events_insert(&conn, "ses_a", &trace).unwrap();
+        let picture = |id: &str, data: &[u8]| crate::images::Part { id: id.into(), offset: 0, size: data.len() as u64, data: data.to_vec() };
+        store::image_parts_insert(&conn, "ses_a", &[picture("pic1", b"red"), picture("pic2", b"blue")]).unwrap();
+
+        let mut told = Vec::new();
+        let at = store::fork_copy(&conn, "ses_a", 14, "ses_b", &mut |event| told.push((event.seq, event.kind.clone()))).unwrap();
+        assert_eq!(at, Ok("m2".to_owned()));
+        let copy = store::events_after(&conn, "ses_b", 0, 100).unwrap();
+        // Numbered anew, without what was spent, and with what was still going on ended.
+        let kinds: Vec<(u64, &str)> = copy.iter().map(|e| (e.seq, e.kind.as_str())).collect();
+        let expected = [
+            (1, kind::USER),
+            (2, kind::STATE),
+            (3, kind::IMAGE),
+            (4, kind::TOOL_START),
+            (5, kind::TOOL_END),
+            (6, kind::ASSISTANT),
+            (7, kind::STATE),
+            (8, kind::TOOL_START),
+            (9, kind::TOOL_START),
+            (10, kind::TOOL_END),
+            (11, kind::ASIDE),
+            (12, kind::TOOL_END),
+            (13, kind::ASIDE_DONE),
+        ];
+        assert_eq!(kinds, expected);
+        assert_eq!(told, expected.map(|(seq, kind)| (seq, kind.to_owned())), "the summary is told the same events");
+        assert_eq!((copy[11].data["id"].as_str(), copy[11].data["ok"].as_bool()), (Some("sh_1"), Some(false)));
+        assert_eq!(copy[12].data["id"], "as_1");
+        assert_eq!(copy[0].ts, 10, "when it was said, not when it was copied");
+        // The pictures the copy names came along, the later one did not; and it is found by what it says.
+        assert_eq!(store::image(&conn, "ses_b", "pic1").unwrap().as_deref(), Some(&b"red"[..]));
+        assert_eq!(store::image(&conn, "ses_b", "pic2").unwrap(), None);
+        let mut found: Vec<u64> = store::search(&conn, "painted", Some("ses_b"), 10).unwrap().iter().map(|hit| hit.seq).collect();
+        found.sort();
+        assert_eq!(found, [1, 6], "the message and the reply, under their new numbers");
+        // The session it came from is untouched.
+        assert_eq!(store::events_after(&conn, "ses_a", 0, 100).unwrap(), trace);
+
+        // Above the first message nothing was said: nothing is copied.
+        assert_eq!(store::fork_copy(&conn, "ses_a", 1, "ses_c", &mut |_| panic!("nothing to tell")).unwrap(), Ok("m1".to_owned()));
+        assert!(store::events_after(&conn, "ses_c", 0, 100).unwrap().is_empty());
+        // Only above a message that began a turn: not one that joined a turn, a command, a reply, or nothing.
+        for seq in [17, 18, 16, 99] {
+            let refused = store::fork_copy(&conn, "ses_a", seq, "ses_d", &mut |_| {}).unwrap();
+            assert!(refused.is_err_and(|why| why.contains("cannot be forked")), "{seq}");
+        }
+        assert!(store::events_after(&conn, "ses_d", 0, 100).unwrap().is_empty());
+    }
 }

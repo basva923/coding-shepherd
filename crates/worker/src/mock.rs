@@ -13,7 +13,9 @@
 //! at a picture, as an agent that reads an image file does; with `large` it
 //! is megabytes, and with `twice` it looks at the same one again), `invoice`
 //! (reports what the session cost so far, in every unit there is: a quarter
-//! of a dollar, a premium request and one and a half credits per such turn).
+//! of a dollar, a premium request and one and a half credits per such turn),
+//! `recall` (the reply is what was said to it before, which is all it
+//! remembers of a conversation: what a fork of one has to remember too).
 //! Pictures that come with a message are part of what it says it was told
 //! (`[with 1 image: image/png, 2048 bytes]` — "image", since `picture` is
 //! one of the words above).
@@ -36,6 +38,42 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{Notify, mpsc, oneshot};
+
+/// What the scripted agent remembers of a conversation: what was said to
+/// it, each message under the name it came with. Kept for as long as the
+/// worker runs, as a real agent keeps its transcript.
+#[derive(Default, Clone)]
+struct Remembered {
+    said: Vec<(Option<String>, String)>,
+    /// The turns it counts as paid for when it starts: those of the
+    /// conversation it is a copy of, as a real agent goes on counting where
+    /// the original stood.
+    invoiced: u64,
+}
+
+fn memory() -> std::sync::MutexGuard<'static, HashMap<String, Remembered>> {
+    static MEMORY: std::sync::OnceLock<Mutex<HashMap<String, Remembered>>> = std::sync::OnceLock::new();
+    MEMORY.get_or_init(Default::default).lock().unwrap()
+}
+
+/// What `turns` turns that were asked what they cost come to, in every unit.
+fn invoice(turns: u64) -> Value {
+    json!({"usd": 0.25 * turns as f64, "premium_requests": turns, "credits_nano": 1_500_000_000 * turns})
+}
+
+/// Copy a conversation up to the message named `at`: the copy remembers
+/// what was said before it. Answers with the copy's id and what it counts
+/// itself to have cost already.
+pub fn fork(native_id: &str, at: &str) -> Result<(String, Value), String> {
+    let mut memory = memory();
+    let said = memory.get(native_id).map(|known| known.said.clone()).unwrap_or_default();
+    let index = said.iter().position(|(id, _)| id.as_deref() == Some(at)).ok_or(crate::session::NOT_REMEMBERED)?;
+    let said = said[..index].to_vec();
+    let invoiced = said.iter().filter(|(_, text)| text.to_lowercase().contains("invoice")).count() as u64;
+    let copy = shepherd_protocol::enc::new_id("mock");
+    memory.insert(copy.clone(), Remembered { said, invoiced });
+    Ok((copy, if invoiced > 0 { invoice(invoiced) } else { Value::Null }))
+}
 
 struct Shared {
     native_id: String,
@@ -85,15 +123,17 @@ impl MockSession {
     pub fn open(native_id: Option<&str>, options: MockOptions, sink: EventSink) -> MockSession {
         let instructions = options.tool_host.as_ref().and_then(|host| host.instructions(options.kind)).unwrap_or_default();
         let tools = options.tool_host.filter(|_| options.kind == SessionKind::Orchestrator).map(|host| (host, options.session_id));
+        let native_id = native_id.map(str::to_owned).unwrap_or_else(|| shepherd_protocol::enc::new_id("mock"));
+        let invoiced = memory().get(&native_id).map_or(0, |known| known.invoiced);
         let shared = Arc::new(Shared {
-            native_id: native_id.map(str::to_owned).unwrap_or_else(|| shepherd_protocol::enc::new_id("mock")),
+            native_id,
             cwd: options.cwd,
             sink,
             auto_approve: AtomicBool::new(options.auto_approve),
             long_context: AtomicBool::new(options.long_context),
             counter: AtomicU64::new(0),
             turns: AtomicU64::new(0),
-            invoiced: AtomicU64::new(0),
+            invoiced: AtomicU64::new(invoiced),
             abort: Notify::new(),
             aborted: AtomicBool::new(false),
             waiting: Mutex::new(HashMap::new()),
@@ -132,8 +172,9 @@ impl MockSession {
         &self.shared.native_id
     }
 
-    pub async fn send(&self, text: &str, mode: Delivery, pictures: Vec<Picture>) -> Result<(), String> {
+    pub async fn send(&self, id: Option<&str>, text: &str, mode: Delivery, pictures: Vec<Picture>) -> Result<(), String> {
         let text = with_pictures(text, &pictures);
+        memory().entry(self.shared.native_id.clone()).or_default().said.push((id.map(str::to_owned), text.clone()));
         match mode {
             Delivery::Steer => self.shared.steering.lock().unwrap().push(text),
             Delivery::Enqueue => self.queue.send(text).map_err(|_| "mock session ended".to_owned())?,
@@ -532,13 +573,22 @@ impl Shared {
                 tokio::time::sleep(Duration::from_millis(850)).await;
             }
         }
-        let reply = if has("parrot") { prompt.to_owned() } else { format!("Done. You said: {prompt}") };
+        let reply = if has("parrot") {
+            prompt.to_owned()
+        } else if has("recall") {
+            let said = memory().get(&self.native_id).map(|known| known.said.clone()).unwrap_or_default();
+            let before = said.iter().rposition(|(_, text)| text == prompt).unwrap_or(said.len());
+            let earlier: Vec<String> = said[..before].iter().map(|(_, text)| format!("“{text}”")).collect();
+            if earlier.is_empty() { "Nothing was said before this.".to_owned() } else { format!("Before this you said: {}.", earlier.join(", ")) }
+        } else {
+            format!("Done. You said: {prompt}")
+        };
         self.say(&reply, pace).await;
         self.usage(prompt);
         if has("invoice") {
             // Running totals, as agents report them: of this process.
             let turns = self.invoiced.fetch_add(1, Ordering::Relaxed) + 1;
-            self.persist(kind::COST, json!({"usd": 0.25 * turns as f64, "premium_requests": turns, "credits_nano": 1_500_000_000 * turns}));
+            self.persist(kind::COST, invoice(turns));
         }
         Ok(())
     }

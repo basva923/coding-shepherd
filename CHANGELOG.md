@@ -6,6 +6,30 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-07
+
+### Added
+
+- **Fork a conversation above any of your messages.** Every message that
+  began a turn has a fork button: it makes a new session whose conversation
+  is this one up to that message, and whose agent remembers exactly that
+  much — with GitHub Copilot, Claude Code and conversations brought in from
+  a terminal. The session you forked stays as it is. A fork works in the
+  same folder (and worktree), with the files as they are now: nothing is
+  changed back. It says where it came from and links there, and it counts
+  only what it spends itself.
+- **Edit a message you sent.** The pencil on a message turns it into a box:
+  change it and send, and it is sent in a fork made above it, with the
+  pictures it came with. What was said in the original session stays said;
+  the fork goes on with the message as it should have been. This works for
+  the first message too.
+
+### Changed
+
+- Messages sent before this version have no fork and edit buttons: an
+  agent's own record of a conversation only names the messages sent from
+  now on. With GitHub Copilot it needs CLI 1.0.116 or newer.
+
 ## [0.12.0] - 2026-12-04
 
 ### Added

@@ -707,6 +707,49 @@ console.log('spending');
   check((await api('GET', '/api/spend', undefined, { anonymous: true })).status === 401, 'and is for the owner only');
 }
 
+console.log('forking a conversation');
+{
+  const forkRepo = tempRepo();
+  res = await startIn(forkRepo, { prompt: 'the first invoice', title: 'Forked' });
+  const source = res.json;
+  await eventsUntil(source.id, reached('idle'));
+  await api('POST', `/api/sessions/${source.id}/messages`, { text: 'the second invoice' });
+  run = await eventsUntil(source.id, (ev) => ev.filter((e) => e.kind === 'cost').length === 2 && lastState(ev) === 'idle');
+  const [first, second] = run.events.filter((e) => e.kind === 'user');
+  check(typeof second.data.id === 'string' && second.data.id && second.data.id !== first.data.id, 'a message that begins a turn has a name of its own', JSON.stringify(second.data));
+
+  res = await api('POST', `/api/sessions/${source.id}/fork`, { seq: second.seq });
+  const fork = res.json?.session;
+  check(res.status === 200 && fork.title === 'Forked (fork)' && fork.project_id === source.project_id && fork.state === 'idle' && fork.id !== source.id, 'a session is forked above one of its messages', res.text);
+  let copy = await eventsUntil(fork.id, (ev) => ev.some((e) => e.kind === 'info' && e.data.sub === 'fork' && e.data.session === source.id) && lastState(ev) === 'idle');
+  const kinds = copy.events.map((e) => e.kind);
+  const told = copy.events.filter((e) => e.kind === 'user').map((e) => e.data.text);
+  check(copy.events.every((e, i) => e.seq === i + 1) && !kinds.includes('usage') && !kinds.includes('cost') && told.join() === 'the first invoice', 'its trace is the other one\'s up to there, numbered anew and without what was spent', kinds.join(' '));
+  check(copy.session.cost_usd === 0 && copy.session.model_calls === 0 && copy.session.news_seq <= copy.session.read_seq, 'it has spent nothing and holds no news', JSON.stringify(copy.session));
+  check((await api('GET', `/api/search?q=invoice&session=${fork.id}`)).json.hits?.length >= 1, 'what it holds is found by searching it');
+
+  await api('POST', `/api/sessions/${fork.id}/messages`, { text: 'recall, with an invoice' });
+  copy = await eventsUntil(fork.id, (ev) => ev.some((e) => e.kind === 'cost') && lastState(ev) === 'idle');
+  check(copy.events.findLast((e) => e.kind === 'assistant').data.text === 'Before this you said: “the first invoice”.', 'its agent remembers what was said above the message, and nothing after');
+  // The scripted agent counts on from the copy, as the real ones do: two invoices by now.
+  check(copy.session.cost_usd === 0.25 && copy.session.cost === 1 && copy.session.credits_nano === 1.5e9, 'it counts what it spent itself, not what the copy had cost', JSON.stringify(copy.session));
+  res = await api('GET', '/api/spend?days=1');
+  const spent = res.json.total.find((row) => row.project_id === source.project_id);
+  check(spent.usd === 0.75 && spent.premium === 3 && spent.calls === 3, 'and what was spent before the fork is counted once', JSON.stringify(spent));
+
+  for (const [seq, what] of [[second.seq + 1, 'what is not a message'], [99999, 'what is not there']]) {
+    res = await api('POST', `/api/sessions/${source.id}/fork`, { seq });
+    check(res.status === 400 && res.json.error.includes('cannot be forked'), `it is not forked above ${what}`, res.text);
+  }
+  check((await api('POST', `/api/sessions/${source.id}/fork`, { seq: second.seq }, { anonymous: true })).status === 401, 'forking is for the owner');
+  // A fork is a session of its own: it stays when the other one goes.
+  await api('DELETE', `/api/sessions/${source.id}`);
+  await api('POST', `/api/sessions/${fork.id}/messages`, { text: 'recall' });
+  copy = await eventsUntil(fork.id, (ev) => ev.filter((e) => e.kind === 'assistant').length === 3 && lastState(ev) === 'idle');
+  check(copy.events.findLast((e) => e.kind === 'assistant').data.text.includes('“the first invoice”, “recall, with an invoice”'), 'deleting the session it came from leaves it whole');
+  await api('DELETE', `/api/sessions/${fork.id}`);
+}
+
 console.log('routines without a schedule: prompts that are kept');
 {
   const stream = await liveStream();
@@ -915,8 +958,10 @@ check((await api('PUT', '/api/settings', { ...settings, shepherd_context_limit: 
   await api('PUT', '/api/settings', { ...settings, shepherd_context_limit: 10000 });
   await tell(`list projects ${'and all there is to say about them '.repeat(80)}`);
   run = await eventsUntil(orch, (ev) => ev.some((e) => e.kind === 'info' && e.data.sub === 'command' && e.data.command === 'compact'));
-  const asked = run.events.findLast((e) => e.kind === 'user' && e.data.command);
-  check(asked.data.text === '/compact' && asked.data.source === 'system' && run.session.context_tokens > 10000, 'a conversation that grew past the limit is compacted by itself', JSON.stringify(asked.data));
+  // (What its context is now says nothing: an update about a session may have started its next turn already.)
+  const at = run.events.findLastIndex((e) => e.kind === 'user' && e.data.command);
+  const [ended, asked] = [run.events[at - 1], run.events[at]];
+  check(asked.data.text === '/compact' && asked.data.source === 'system' && ended.kind === 'state' && ended.data.state === 'idle', 'a conversation that grew past the limit is compacted by itself, when its turn is over', JSON.stringify([ended, asked]));
 }
 res = await api('PUT', '/api/settings', { ...settings, proxy: { https: 'http://user:secret@proxy.invalid:3128', no_proxy: 'localhost,.internal' } });
 check(res.status === 200 && res.json.settings.proxy.https.includes('secret'), 'a proxy is stored');
@@ -1041,6 +1086,18 @@ if (!WORKER_BIN) {
   await api('POST', `/api/sessions/${s5}/messages`, { text: 'continue after restart' });
   run = await eventsUntil(s5, (ev) => lastState(ev) === 'idle' && ev.some((e) => e.kind === 'assistant' && e.data.text.includes('continue after restart')));
   check(true, 'the session continues after the worker restart');
+
+  // A fork is made by the worker that has the agent's record of the conversation.
+  const asked = run.events.find((e) => e.kind === 'user' && e.data.text === 'continue after restart');
+  res = await api('POST', `/api/sessions/${s5}/fork`, { seq: asked.seq });
+  check(res.status === 200 && res.json.session.worker_id === workerId, 'a session on a remote worker is forked there', res.text);
+  const forked = res.json.session.id;
+  await api('POST', `/api/sessions/${forked}/messages`, { text: 'recall' });
+  const recalled = (ev) => ev.findLastIndex((e) => e.kind === 'user' && e.data.text === 'recall');
+  run = await eventsUntil(forked, (ev) => lastState(ev) === 'idle' && recalled(ev) >= 0 && ev.findLastIndex((e) => e.kind === 'assistant') > recalled(ev));
+  check(run.events.every((e, i) => e.seq === i + 1) && run.events.some((e) => e.kind === 'info' && e.data.sub === 'fork'), 'its trace goes on from the copy without a gap', run.events.map((e) => e.seq).join(' '));
+  // (The scripted agent remembers for as long as its worker runs: this one was restarted.)
+  check(run.events.findLast((e) => e.kind === 'assistant').data.text === 'Nothing was said before this.', 'and its agent has what the agent of the other session had');
 
   // A picture of megabytes crosses the worker link as events, in parts.
   res = await api('POST', '/api/sessions', { backend: 'mock', project_id: remoteProject.id, prompt: 'look at the large picture twice' });

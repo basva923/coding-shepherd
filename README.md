@@ -45,6 +45,9 @@ UI.
 - **Steer while it works.** Reply, queue a follow-up, inject a correction
   into the running turn, stop it, change the model, approve or deny tool
   requests, answer the agent's questions.
+- **Fork and edit.** Fork a conversation above any message you sent, or
+  edit the message: it is sent again in a fork, and the agent there
+  remembers only what came before it. The original stays as it was.
 - **Side questions.** `/ask` gets an answer from the conversation without
   adding to it: handy for follow-ups that the agent need not remember.
 - **Your own commands.** `!npm test` runs in the session's folder without

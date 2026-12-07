@@ -792,6 +792,110 @@ pub fn image(conn: &Connection, session_id: &str, id: &str) -> Sql<Option<Vec<u8
     Ok(whole.filter(|size| *size == bytes.len() as u64).map(|_| bytes))
 }
 
+/// Give the session `target` the start of its trace: what `source` held
+/// above its event `seq`, the message a fork is made above. Answers with
+/// the name of that message ([`kind::USER`]'s `id`), or with why the
+/// conversation cannot be forked there. `each` is told every event the copy
+/// holds, in order.
+///
+/// A copy, not a reference: a fork is a session of its own from the first
+/// event, read, searched and deleted like any other, whatever becomes of
+/// the session it came from. It is not everything, though:
+/// - What was spent stays with the session that spent it (`usage`, `cost`).
+/// - The events are numbered anew, so the trace has no holes.
+/// - What was still going on next to the conversation — a command of the
+///   user's, a side question — never ends in the copy, so the copy ends it.
+/// - A conversation in which nothing was said yet is not copied at all.
+/// - The pictures the copied events name come along.
+pub fn fork_copy(conn: &Connection, source: &str, seq: u64, target: &str, each: &mut dyn FnMut(&Event)) -> Sql<Result<String, String>> {
+    let refused = || {
+        Ok(Err("the conversation cannot be forked above this: it is not a message that began a turn, or it was sent before conversations could be forked"
+            .to_owned()))
+    };
+    let message: Option<(String, String)> = conn
+        .query_row("SELECT kind, data FROM events WHERE session_id = ?1 AND seq = ?2", params![source, seq], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?;
+    let Some((kind, data)) = message else { return refused() };
+    let data: Value = serde_json::from_str(&data).unwrap_or(Value::Null);
+    let name = data.get("id").and_then(Value::as_str).filter(|id| !id.is_empty() && id.len() <= 64);
+    let (Some(at), kind::USER, None) = (name, kind.as_str(), data.get("command")) else { return refused() };
+    let said: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM events WHERE session_id = ?1 AND seq < ?2 AND kind IN ('user', 'assistant'))",
+        params![source, seq],
+        |row| row.get(0),
+    )?;
+    if !said {
+        return Ok(Ok(at.to_owned()));
+    }
+
+    const BATCH: usize = 200;
+    let mut batch: Vec<Event> = Vec::with_capacity(BATCH);
+    let mut next = 1;
+    // What runs next to the conversation and has not ended, in order.
+    let (mut steps, mut asides): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+    let mut pictures: Vec<String> = Vec::new();
+    let mut last_ts = 0;
+    {
+        let mut read = conn.prepare_cached("SELECT seq, ts, kind, data FROM events WHERE session_id = ?1 AND seq < ?2 ORDER BY seq")?;
+        let mut rows = read.query(params![source, seq])?;
+        while let Some(row) = rows.next()? {
+            let mut event = event_from_row(row)?;
+            let id = || event.data.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
+            match event.kind.as_str() {
+                kind::USAGE | kind::COST => continue,
+                kind::TOOL_START
+                    if event.data.get("by").and_then(Value::as_str) == Some("user") || event.data.get("name").and_then(Value::as_str) == Some("worktree") =>
+                {
+                    steps.push(id())
+                }
+                kind::TOOL_END => {
+                    let ended = id();
+                    steps.retain(|open| *open != ended);
+                }
+                kind::ASIDE => asides.push(id()),
+                kind::ASIDE_DONE => {
+                    let answered = id();
+                    asides.retain(|open| *open != answered);
+                }
+                kind::IMAGE => {
+                    let picture = id();
+                    if !pictures.contains(&picture) {
+                        pictures.push(picture);
+                    }
+                }
+                _ => {}
+            }
+            event.seq = next;
+            next += 1;
+            last_ts = event.ts;
+            each(&event);
+            batch.push(event);
+            if batch.len() == BATCH {
+                events_insert(conn, target, &batch)?;
+                batch.clear();
+            }
+        }
+    }
+    let unfinished =
+        steps.into_iter().map(|id| (kind::TOOL_END, serde_json::json!({"id": id, "ok": false, "output": "[still running when the conversation was forked]"})));
+    let unanswered =
+        asides.into_iter().map(|id| (kind::ASIDE_DONE, serde_json::json!({"id": id, "error": "not answered yet when the conversation was forked"})));
+    for (kind, data) in unfinished.chain(unanswered).collect::<Vec<_>>() {
+        let event = Event { seq: next, ts: last_ts, kind: kind.to_owned(), data };
+        next += 1;
+        each(&event);
+        batch.push(event);
+    }
+    events_insert(conn, target, &batch)?;
+    let mut copy = conn.prepare_cached(
+        "INSERT OR IGNORE INTO images (session_id, id, offset, size, data) SELECT ?1, id, offset, size, data FROM images WHERE session_id = ?2 AND id = ?3",
+    )?;
+    for picture in pictures {
+        copy.execute(params![target, source, picture])?;
+    }
+    Ok(Ok(at.to_owned()))
+}
+
 fn event_from_row(row: &rusqlite::Row<'_>) -> Sql<Event> {
     Ok(Event { seq: row.get(0)?, ts: row.get(1)?, kind: row.get(2)?, data: serde_json::from_str(&row.get::<_, String>(3)?).unwrap_or(Value::Null) })
 }

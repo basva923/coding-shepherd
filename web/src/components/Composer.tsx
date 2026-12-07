@@ -8,7 +8,7 @@ import { openQuestion } from '../attention';
 import { appCommands, commandsFor, loadAgentCommands, matching, parseCommand, parseShell, runShell, type CommandContext, type MenuEntry } from '../commands';
 import { isActive, modKey, usePrefs, wasGlanced } from '../lib';
 import { fillPrompt, kept } from '../prompts';
-import { attempt, notify, useStore } from '../store';
+import { attempt, notify, sendMessage, useStore } from '../store';
 import type { AgentCommand, Delivery, Session, Worker } from '../types';
 import { Button, Dialog, Icon, IconButton } from '../ui';
 import { Dictation, endLive, interruptLive, LIVE_LABEL, muteLive, startLive, stopSpeaking, useLive, type LiveSnapshot } from '../voice';
@@ -203,9 +203,13 @@ export function Composer({ session, worker, onNewSession, onToggleTrace, onShort
 
   /** Send a message, with the pictures that wait in the box: they go first, the message names them. */
   const post = async (message: string, mode: Delivery, source = 'user') => {
-    const images: string[] = [];
-    for (const picture of pictures) images.push((await api.upload<{ id: string }>(`/api/sessions/${session.id}/pictures`, picture.blob)).id);
-    await api.post(`/api/sessions/${session.id}/messages`, { text: message, mode, source, images });
+    await sendMessage(
+      session.id,
+      message,
+      mode,
+      pictures.map((picture) => picture.blob),
+      source,
+    );
     release(pictures);
     keep([]);
   };

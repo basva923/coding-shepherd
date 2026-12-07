@@ -280,6 +280,29 @@ impl CopilotHub {
         }
     }
 
+    /// Copy a conversation up to one of its messages: what was said before
+    /// `at` (the message's name, see [`fork_point`]), and nothing after it.
+    /// Answers with the copy's id and what the CLI counts it to have cost
+    /// already: a copy goes on counting where its original stood.
+    pub async fn fork(&self, native_id: &str, at: &str) -> Result<(String, Value), String> {
+        let log = events_file(native_id).filter(|path| path.is_file()).ok_or("GitHub Copilot no longer has this conversation on this machine")?;
+        let name = at.to_owned();
+        let event = tokio::task::spawn_blocking(move || fork_point(&log, &name)).await.map_err(|e| e.to_string())??;
+        let conn = self.conn().await?;
+        let forked = conn
+            .client
+            .call_timeout("sessions.fork", json!({"sessionId": native_id, "toEventId": event}), Duration::from_secs(60))
+            .await
+            .map_err(|e| format!("GitHub Copilot could not copy the conversation: {e}"))?;
+        let copy =
+            forked.get("sessionId").and_then(Value::as_str).filter(|id| is_session_id(id)).ok_or("GitHub Copilot did not copy the conversation")?.to_owned();
+        let counted = match events_file(&copy) {
+            Some(log) => tokio::task::spawn_blocking(move || counted(&log)).await.unwrap_or(Value::Null),
+            None => Value::Null,
+        };
+        Ok((copy, counted))
+    }
+
     /// Create a session, or re-attach to `resume` (a native session id).
     pub async fn open(
         &self,
@@ -324,6 +347,7 @@ impl CopilotHub {
             cwd: cwd.to_owned(),
             host: host.clone(),
             noted: self.noted.clone(),
+            names_turns: names_turns(&conn.version),
         });
         tokio::spawn(pump(shared.clone(), rx, sink.clone(), host));
         let gate = self.trust_gate(&shared, method, params).await;
@@ -409,6 +433,8 @@ struct Shared {
     cwd: String,
     host: Option<Arc<dyn ToolHost>>,
     noted: Arc<Mutex<HashSet<String>>>,
+    /// This CLI takes our name for a message (see [`names_turns`]).
+    names_turns: bool,
 }
 
 impl Shared {
@@ -440,14 +466,30 @@ impl Shared {
     }
 }
 
+/// The first CLI that was seen to take `clientTurnId` with a message and
+/// to write it to its event log. An older one refuses a message with a
+/// field it does not know, so it is not sent one: its conversations cannot
+/// be forked, and work as ever.
+const NAMES_TURNS_SINCE: &str = "1.0.116";
+
+fn names_turns(version: &str) -> bool {
+    version == NAMES_TURNS_SINCE || crate::update::is_newer(version, NAMES_TURNS_SINCE)
+}
+
 /// The parameters of `session.send` for a message and its pictures. A
 /// picture travels as a blob attachment, as the CLI's own clients paste one.
-fn send_params(text: &str, mode: Delivery, pictures: &[Picture]) -> Value {
+/// `id`: our name for the message, which the CLI writes down with it
+/// (`clientTurnId`): how the message is found again in its event log, to
+/// fork the conversation above it.
+fn send_params(id: Option<&str>, text: &str, mode: Delivery, pictures: &[Picture]) -> Value {
     let mode = match mode {
         Delivery::Enqueue => "enqueue",
         Delivery::Steer => "immediate",
     };
     let mut params = json!({"prompt": text, "mode": mode});
+    if let Some(id) = id {
+        params["clientTurnId"] = json!(id);
+    }
     if !pictures.is_empty() {
         let blob = |(n, picture): (usize, &Picture)| json!({"type": "blob", "data": picture.base64(), "mimeType": picture.mime, "displayName": format!("picture-{}.{}", n + 1, picture.extension())});
         params["attachments"] = pictures.iter().enumerate().map(blob).collect();
@@ -466,7 +508,7 @@ struct TrustGate {
     method: &'static str,
     params: Value,
     /// What was said in the meantime.
-    held: Vec<(String, Delivery, Vec<Picture>)>,
+    held: Vec<(Option<String>, String, Delivery, Vec<Picture>)>,
 }
 
 pub struct CopilotSession {
@@ -486,12 +528,13 @@ impl CopilotSession {
         self.shared.client.call(method, params).await.map_err(|e| e.to_string())
     }
 
-    pub async fn send(&self, text: &str, mode: Delivery, pictures: Vec<Picture>) -> Result<(), String> {
+    pub async fn send(&self, id: Option<&str>, text: &str, mode: Delivery, pictures: Vec<Picture>) -> Result<(), String> {
         if let Some(gate) = self.gate.lock().unwrap().as_mut() {
-            gate.held.push((text.to_owned(), mode, pictures));
+            gate.held.push((id.map(str::to_owned), text.to_owned(), mode, pictures));
             return Ok(());
         }
-        self.call("session.send", send_params(text, mode, &pictures)).await.map(drop)
+        let id = id.filter(|_| self.shared.names_turns);
+        self.call("session.send", send_params(id, text, mode, &pictures)).await.map(drop)
     }
 
     pub async fn abort(&self) -> Result<(), String> {
@@ -623,8 +666,8 @@ impl CopilotSession {
             let _ = self.shared.sink.send(after);
         }
         outcome?;
-        for (text, mode, pictures) in gate.held {
-            self.send(&text, mode, pictures).await?;
+        for (id, text, mode, pictures) in gate.held {
+            self.send(id.as_deref(), &text, mode, pictures).await?;
         }
         Ok(())
     }
@@ -1195,6 +1238,35 @@ pub(crate) fn events_file(native_id: &str) -> Option<std::path::PathBuf> {
     is_session_id(native_id).then(|| copilot_home().join("session-state").join(native_id).join("events.jsonl"))
 }
 
+/// The event of a conversation's log that is the message named `name`: by
+/// the name we gave it when we sent it, or — typed in a terminal — by the
+/// CLI's own id for it. A copy made up to that event ends just above it.
+pub(crate) fn fork_point(log: &std::path::Path, name: &str) -> Result<String, String> {
+    let mut found = None;
+    crate::external::scan(log, name, |entry| {
+        let is = |pointer: &str| entry.pointer(pointer).and_then(Value::as_str) == Some(name);
+        if entry.get("type").and_then(Value::as_str) == Some("user.message") && (is("/data/clientTurnId") || is("/id")) {
+            found = entry.get("id").and_then(Value::as_str).map(str::to_owned);
+        }
+        found.is_some()
+    })
+    .map_err(|e| format!("GitHub Copilot's record of the conversation cannot be read: {e}"))?;
+    found.ok_or_else(|| crate::session::NOT_REMEMBERED.to_owned())
+}
+
+/// What the CLI counts a conversation to have cost, by the last checkpoint
+/// in its log, as a `cost` event says it.
+fn counted(log: &std::path::Path) -> Value {
+    let mut last = Value::Null;
+    let _ = crate::external::scan(log, "session.usage_checkpoint", |entry| {
+        if entry.get("type").and_then(Value::as_str) == Some("session.usage_checkpoint") {
+            last = json!({"credits_nano": entry.pointer("/data/totalNanoAiu"), "premium_requests": entry.pointer("/data/totalPremiumRequests")});
+        }
+        false
+    });
+    last
+}
+
 /// The few fields of a conversation's `workspace.yaml` that matter here.
 #[derive(Clone, Default)]
 pub struct Workspace {
@@ -1357,7 +1429,14 @@ impl Importer {
                 }
             }
             "user.message" if !text("content").trim().is_empty() => {
-                out.push(Imported { ts, kind: kind::USER, data: json!({"text": text("content"), "source": "terminal", "mode": Delivery::Enqueue}) })
+                let mut said = json!({"text": text("content"), "source": "terminal", "mode": Delivery::Enqueue});
+                // The log is in the order things happened: what precedes a
+                // message there is what the agent knew — unless the message
+                // was put into a turn that was running.
+                if let Some(id) = entry.get("id").and_then(Value::as_str).filter(|_| text("delivery") != "steering") {
+                    said["id"] = json!(id);
+                }
+                out.push(Imported { ts, kind: kind::USER, data: said })
             }
             "session.error" => out.push(Imported { ts, kind: kind::ERROR, data: json!({"message": text("message"), "code": data.get("errorType")}) }),
             "session.usage_record" => {
@@ -1800,9 +1879,9 @@ mod tests {
 
     #[test]
     fn pictures_go_with_a_message_as_attachments() {
-        assert_eq!(send_params("hello", Delivery::Enqueue, &[]), json!({"prompt": "hello", "mode": "enqueue"}));
+        assert_eq!(send_params(None, "hello", Delivery::Enqueue, &[]), json!({"prompt": "hello", "mode": "enqueue"}));
         let pictures = [Picture { mime: "image/png", bytes: b"\x89PNG".to_vec() }, Picture { mime: "image/jpeg", bytes: vec![0xff, 0xd8, 0xff] }];
-        let params = send_params("what is this", Delivery::Steer, &pictures);
+        let params = send_params(None, "what is this", Delivery::Steer, &pictures);
         assert_eq!((params["prompt"].as_str(), params["mode"].as_str()), (Some("what is this"), Some("immediate")));
         assert_eq!(
             params["attachments"],
@@ -1848,6 +1927,45 @@ mod tests {
         std::fs::write(dir.join("version"), "1.0.5").unwrap();
         let hub = CopilotHub::new(Some(fake_cli(&dir, true)));
         assert_eq!(hub.conn().await.unwrap().version, "1.0.0");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// As the CLI 1.0.121 was seen to do it: a message is written to the
+    /// log with the name it was sent under, and a copy is made up to an
+    /// event, which goes on counting from the last checkpoint it holds.
+    #[test]
+    fn a_message_is_found_in_the_log_by_its_name() {
+        assert_eq!(send_params(Some("turn-1"), "hello", Delivery::Enqueue, &[]), json!({"prompt": "hello", "mode": "enqueue", "clientTurnId": "turn-1"}));
+        assert!(names_turns("1.0.116") && names_turns("1.0.121") && names_turns("1.1.0"));
+        assert!(!names_turns("1.0.103") && !names_turns("unknown"), "an older CLI is not sent a field it would refuse");
+
+        let dir = test_dir();
+        let log = dir.join("events.jsonl");
+        let lines = [
+            json!({"type": "session.start", "id": "e0", "data": {}}),
+            json!({"type": "user.message", "id": "e1", "data": {"content": "first", "clientTurnId": "turn-1"}}),
+            json!({"type": "assistant.message", "id": "e2", "data": {"content": "you called it turn-2"}}),
+            json!({"type": "session.usage_checkpoint", "id": "e3", "data": {"totalNanoAiu": 150, "totalPremiumRequests": 1}}),
+            json!({"type": "user.message", "id": "e4", "data": {"content": "typed in a terminal"}}),
+            json!({"type": "user.message", "id": "e5", "data": {"content": "second", "clientTurnId": "turn-2"}}),
+            json!({"type": "session.usage_checkpoint", "id": "e6", "data": {"totalNanoAiu": 400, "totalPremiumRequests": 3}}),
+        ];
+        std::fs::write(&log, lines.iter().map(|line| format!("{line}\n")).collect::<String>()).unwrap();
+        // By the name we gave it, or by the CLI's own for one typed elsewhere.
+        assert_eq!(fork_point(&log, "turn-2"), Ok("e5".to_owned()));
+        assert_eq!(fork_point(&log, "e4"), Ok("e4".to_owned()));
+        // Not an event that mentions the name, not one that is no message, not one that is not there.
+        for name in ["e2", "e3", "turn-9"] {
+            assert!(fork_point(&log, name).unwrap_err().contains("cannot be forked"), "{name}");
+        }
+        assert_eq!(counted(&log), json!({"credits_nano": 400, "premium_requests": 3}));
+
+        // What was typed in a terminal is known by its event; what was put into a running turn has no place of its own.
+        let mut out = Vec::new();
+        let mut importer = Importer::default();
+        importer.entry(&json!({"type": "user.message", "id": "e4", "data": {"content": "typed in a terminal", "delivery": "idle"}}), &mut out);
+        importer.entry(&json!({"type": "user.message", "id": "e7", "data": {"content": "no, the other one", "delivery": "steering"}}), &mut out);
+        assert_eq!((out[0].data["id"].as_str(), out[1].data.get("id")), (Some("e4"), None));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

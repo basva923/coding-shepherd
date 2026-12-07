@@ -3,11 +3,11 @@
 // group so long agent runs stay readable; every row expands to full detail.
 
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
-import { api } from '../api';
-import { clock, duration, filePath, isActive, navigate, sessionPath, useNow } from '../lib';
+import { api, errorMessage } from '../api';
+import { clock, duration, filePath, isActive, modKey, navigate, sessionPath, useNow, usePrefs } from '../lib';
 import { FileLinks, Markdown } from '../markdown';
 import { parseReference, REVIEW_HEADING } from '../review';
-import { attempt, previewKey, type Trace as TraceData } from '../store';
+import { attempt, forkSession, notify, previewKey, sendMessage, useStore, type Trace as TraceData } from '../store';
 import type { Session, TraceEvent } from '../types';
 import { Button, Icon, IconButton, Spinner, type IconName } from '../ui';
 import { speak } from '../voice';
@@ -58,6 +58,7 @@ type Item =
   | { type: 'aside'; key: string; question: string; answer?: string; error?: string; streaming?: string }
   | { type: 'error'; key: string; event: TraceEvent }
   | { type: 'note'; key: string; text: string }
+  | { type: 'fork'; key: string; from: string }
   | { type: 'output'; key: string; command: string; text: string }
   | { type: 'raw'; key: string; event: TraceEvent };
 
@@ -138,6 +139,8 @@ function buildItems(trace: TraceData, full: boolean): Item[] {
       case 'info':
         // What a slash command printed.
         if (d.sub === 'command') items.push({ type: 'output', key, command: d.command, text: d.text });
+        // Where a fork's copy of another conversation ends and its own begins.
+        else if (d.sub === 'fork') items.push({ type: 'fork', key, from: String(d.session ?? '') });
         // Backend chatter ("Disabled tools: …") is only for the full trace.
         else if (full || d.sub !== 'info') items.push({ type: 'note', key, text: d.text });
         break;
@@ -153,7 +156,7 @@ function buildItems(trace: TraceData, full: boolean): Item[] {
     const item = items[index]!;
     const preview = (item.type === 'reasoning' || item.type === 'assistant') && item.streaming;
     if (item.type === 'reasoning' && preview && followed) items[index] = { ...item, streaming: false };
-    if (!preview && item.type !== 'raw' && item.type !== 'note') followed = true;
+    if (!preview && item.type !== 'raw' && item.type !== 'note' && item.type !== 'fork') followed = true;
   }
   return items;
 }
@@ -405,10 +408,111 @@ function ReviewText({ text, sessionId }: { text: string; sessionId: string }) {
   );
 }
 
-function UserMessage({ event, sessionId }: { event: TraceEvent; sessionId: string }) {
+/**
+ * A message being changed. What was said stays said: the changed message is
+ * sent in a fork of the conversation, made above the message, and this
+ * session is left as it is.
+ */
+function EditMessage({ event, sessionId, onClose }: { event: TraceEvent; sessionId: string; onClose: () => void }) {
+  const prefs = usePrefs();
+  const [text, setText] = useState(String(event.data.text ?? ''));
+  const [sending, setSending] = useState(false);
+  const pictures = namedPictures(event.data.images);
+  const input = useRef<HTMLTextAreaElement>(null);
+  useEffect(() => {
+    const el = input.current;
+    el?.focus();
+    el?.setSelectionRange(el.value.length, el.value.length);
+  }, []);
+  useEffect(() => {
+    const el = input.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${el.scrollHeight}px`;
+  }, [text]);
+  const empty = !text.trim() && pictures.length === 0;
+  const send = async () => {
+    if (empty || sending) return;
+    setSending(true);
+    try {
+      // The pictures it came with go with it again.
+      const again = await Promise.all(pictures.map((picture) => api.blob(tracePicture(sessionId, picture.id), picture.mime)));
+      const fork = await forkSession(sessionId, event.seq);
+      try {
+        await sendMessage(fork.id, text.trim(), 'enqueue', again);
+      } catch (error) {
+        // The fork is there: the message waits in its box.
+        sessionStorage.setItem(`draft.${fork.id}`, text);
+        notify('error', errorMessage(error));
+      }
+      onClose();
+      navigate(sessionPath(fork.id));
+    } catch (error) {
+      notify('error', errorMessage(error));
+      setSending(false);
+    }
+  };
+  const enterSends = prefs.enterSends && !window.matchMedia('(pointer: coarse)').matches;
+  return (
+    <div className="msg msg-user">
+      <div className="msg-edit" role="group" aria-label="Edit the message">
+        <textarea
+          ref={input}
+          rows={1}
+          value={text}
+          aria-label="The message, changed"
+          disabled={sending}
+          onChange={(change) => setText(change.target.value)}
+          onKeyDown={(key) => {
+            if (key.nativeEvent.isComposing) return;
+            if (key.key === 'Escape') {
+              key.preventDefault();
+              onClose();
+            } else if (key.key === 'Enter' && (enterSends ? !key.shiftKey && !key.ctrlKey && !key.metaKey : key.ctrlKey || key.metaKey)) {
+              key.preventDefault();
+              void send();
+            }
+          }}
+        />
+        <Pictures sessionId={sessionId} pictures={pictures} what="Picture with this message" />
+        <div className="msg-edit-bar">
+          <span className="msg-edit-hint">
+            Sent in a fork of this conversation, made above this message: this session stays as it is, and so do the files. {enterSends ? 'Enter' : `${modKey}+Enter`} sends, Esc
+            cancels.
+          </span>
+          <Button variant="text" onClick={onClose} disabled={sending}>
+            Cancel
+          </Button>
+          <Button variant="filled" icon="fork" onClick={send} busy={sending} disabled={empty}>
+            Send in a fork
+          </Button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** Where a fork begins: above it, the trace is a copy of the conversation it was forked from. */
+function ForkNote({ from }: { from: string }) {
+  const source = useStore((s) => s.sessions[from]);
+  return (
+    <div className="note note-fork">
+      <Icon name="fork" size={14} />
+      <span>
+        Forked from {source ? <a href={`#${sessionPath(from)}`}>{source.title}</a> : 'a session that is gone'}: the conversation up to here is a copy of it. The files are as they are now, not as
+        they were then.
+      </span>
+    </div>
+  );
+}
+
+/** `actions`: offer to fork the conversation above the message, and to change it (the page of one session). */
+function UserMessage({ event, sessionId, actions }: { event: TraceEvent; sessionId: string; actions: boolean }) {
   const { text, source, mode, command, interrupted } = event.data;
   const [open, setOpen] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [forking, setForking] = useState(false);
   if (source === 'system' && command) {
     // The server's own housekeeping, such as compacting a long conversation.
     return <div className="note">{text === '/compact' ? 'The conversation was compacted to keep its context small' : `Automatic: ${text}`}</div>;
@@ -425,6 +529,16 @@ function UserMessage({ event, sessionId }: { event: TraceEvent; sessionId: strin
       </div>
     );
   }
+  // A message that began a turn has a name: the conversation can be forked above it.
+  const forkable = actions && typeof event.data.id === 'string' && !command;
+  const fork = async () => {
+    setForking(true);
+    const made = await attempt(() => forkSession(sessionId, event.seq));
+    setForking(false);
+    if (made) navigate(sessionPath(made.id));
+  };
+  if (editing) return <EditMessage event={event} sessionId={sessionId} onClose={() => setEditing(false)} />;
+  const keepable = !command && String(text).trim() && source !== 'orchestrator';
   const review = String(text).startsWith(REVIEW_HEADING);
   return (
     <div className={`msg msg-user ${source === 'orchestrator' ? 'msg-orchestrator' : ''} ${command ? 'msg-command' : ''} ${review ? 'msg-review' : ''}`}>
@@ -439,10 +553,12 @@ function UserMessage({ event, sessionId }: { event: TraceEvent; sessionId: strin
           {interrupted && <span title="Said while the reply was still being read aloud: the agent was told how far it was heard">· interrupting</span>}
           {mode === 'steer' && <span>· steered</span>}
           <span>{clock(event.ts)}</span>
-          {/* What was worth saying once may be worth saying again. */}
-          {!command && String(text).trim() && source !== 'orchestrator' && (
+          {(forkable || keepable) && (
             <span className="msg-actions">
-              <IconButton icon="bookmark" label="Keep as a routine" size={14} onClick={() => setSaving(true)} />
+              {forkable && <IconButton icon="edit" label="Edit this message" size={14} onClick={() => setEditing(true)} />}
+              {forkable && <IconButton icon="fork" label="Fork above this message" size={14} busy={forking} onClick={fork} />}
+              {/* What was worth saying once may be worth saying again. */}
+              {keepable && <IconButton icon="bookmark" label="Keep as a routine" size={14} onClick={() => setSaving(true)} />}
             </span>
           )}
         </div>
@@ -626,7 +742,7 @@ export const TraceView = memo(function TraceView({ session, trace, full, canSpea
       {items.map((item) => {
         switch (item.type) {
           case 'user':
-            return <UserMessage key={item.key} event={item.event} sessionId={session.id} />;
+            return <UserMessage key={item.key} event={item.event} sessionId={session.id} actions={keys && session.kind === 'coding'} />;
           case 'assistant':
             return <AssistantMessage key={item.key} text={item.text} ts={item.ts} streaming={item.streaming} canSpeak={canSpeak} />;
           case 'reasoning':
@@ -657,6 +773,8 @@ export const TraceView = memo(function TraceView({ session, trace, full, canSpea
                 {item.text}
               </div>
             );
+          case 'fork':
+            return <ForkNote key={item.key} from={item.from} />;
           case 'output':
             return (
               <div key={item.key} className="command-output">

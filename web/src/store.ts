@@ -15,7 +15,7 @@ import { useSyncExternalStore } from 'react';
 import { ApiError, api, errorMessage, setUnauthorizedHandler } from './api';
 import { groups, unread } from './attention';
 import { clearReview, pruneReviews } from './review';
-import type { Bootstrap, Defaults, Project, Routine, Session, TraceEvent, VoiceStatus, Worker } from './types';
+import type { Bootstrap, Defaults, Delivery, Project, Routine, Session, TraceEvent, VoiceStatus, Worker } from './types';
 
 export interface Trace {
   events: TraceEvent[];
@@ -158,6 +158,23 @@ function removeSession(id: string) {
 
 export async function createSession(body: object): Promise<Session> {
   const session = await api.post<Session>('/api/sessions', body);
+  upsertSession(session);
+  return session;
+}
+
+/** Send a message to a session, with its pictures: they go first, the message names them. */
+export async function sendMessage(sessionId: string, text: string, mode: Delivery, pictures: Blob[] = [], source = 'user') {
+  const images: string[] = [];
+  for (const picture of pictures) images.push((await api.upload<{ id: string }>(`/api/sessions/${sessionId}/pictures`, picture)).id);
+  await api.post(`/api/sessions/${sessionId}/messages`, { text, mode, source, images });
+}
+
+/**
+ * Fork a session above one of its messages (the event `seq` of its trace):
+ * a new session whose conversation is this one up to that message.
+ */
+export async function forkSession(id: string, seq: number): Promise<Session> {
+  const { session } = await api.post<{ session: Session }>(`/api/sessions/${id}/fork`, { seq });
   upsertSession(session);
   return session;
 }

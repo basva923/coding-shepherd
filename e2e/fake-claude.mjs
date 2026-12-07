@@ -13,6 +13,7 @@
 //   show instructions repeats the instructions it was given
 //   /context          a slash command with output and no model turn
 //   show version      says which version its process is
+//   recall            says what was said to it before, by its transcript
 //   (pictures)        a message that comes with pictures is answered with what they are
 //   list sessions     (Shepherd) calls the list_sessions tool of the host
 //   start: <task>     (Shepherd) starts a session with the scripted mock agent
@@ -22,6 +23,13 @@
 // and a record of the running process under $CLAUDE_CONFIG_DIR/sessions/.
 // So a conversation can be resumed by a new process, and the worker's
 // import and sync of transcripts is tested against the same files.
+//
+// A conversation is forked as the real CLI (2.1.336) was seen to do it:
+// a message is filed under the uuid it came with; `--resume <id>
+// --fork-session --session-id <new> --resume-session-at <uuid>` is a copy of
+// <id> up to that entry, written when the copy gets its first message; and
+// the copy goes on counting what the conversation cost where the original
+// stood (its last `cost-state`).
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -73,10 +81,22 @@ if (argv[0] === 'auth') {
 
 const projects = path.join(configDir, 'projects');
 const resumed = flag('--resume');
-const sessionId = resumed || flag('--session-id') || '00000000-0000-4000-8000-000000000000';
+// A copy of the conversation that is resumed, under an id of its own.
+const copyOf = argv.includes('--fork-session') ? resumed : undefined;
+const sessionId = (copyOf ? flag('--session-id') : resumed) || flag('--session-id') || '00000000-0000-4000-8000-000000000000';
 const find = (id) => (fs.existsSync(projects) ? fs.readdirSync(projects).map((dir) => path.join(projects, dir, `${id}.jsonl`)).find((file) => fs.existsSync(file)) : undefined);
-const transcript = (resumed && find(resumed)) || path.join(projects, process.cwd().replace(/[^a-zA-Z0-9]/g, '-'), `${sessionId}.jsonl`);
-if (resumed && !fs.existsSync(transcript)) {
+const transcript = (resumed && !copyOf && find(resumed)) || path.join(projects, process.cwd().replace(/[^a-zA-Z0-9]/g, '-'), `${sessionId}.jsonl`);
+const entriesOf = (file) =>
+  fs
+    .readFileSync(file, 'utf8')
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+if (copyOf && !find(copyOf)) {
+  process.stderr.write(`No conversation found with session ID: ${copyOf}\n`);
+  process.exit(1);
+}
+if (resumed && !copyOf && !fs.existsSync(transcript)) {
   process.stderr.write(`No conversation found with session ID: ${resumed}\n`);
   process.exit(1);
 }
@@ -85,10 +105,26 @@ let effort = flag('--effort') || '';
 
 const out = (message) => process.stdout.write(`${JSON.stringify(message)}\n`);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-const remember = (entry) => {
+// The entry the next one follows.
+let last = resumed && !copyOf ? (entriesOf(transcript).findLast((entry) => entry.uuid)?.uuid ?? null) : null;
+// A copy is written with the first thing there is to remember in it.
+let copied = !copyOf;
+// What the conversation cost before this process: a copy counts on from there.
+let costBefore = 0;
+if (copyOf) costBefore = entriesOf(find(copyOf)).findLast((entry) => entry.type === 'cost-state')?.totalCostUSD ?? 0;
+const remember = (entry, uuid = crypto.randomUUID()) => {
   if (argv.includes('--no-session-persistence')) return;
   fs.mkdirSync(path.dirname(transcript), { recursive: true });
-  const line = { ...entry, isSidechain: false, cwd: process.cwd(), sessionId, timestamp: new Date().toISOString(), uuid: crypto.randomUUID() };
+  if (!copied) {
+    copied = true;
+    const upto = flag('--resume-session-at');
+    const source = entriesOf(find(copyOf)).filter((entry) => entry.uuid);
+    const kept = upto ? source.slice(0, source.findIndex((entry) => entry.uuid === upto) + 1) : source;
+    fs.writeFileSync(transcript, kept.map((entry) => `${JSON.stringify({ ...entry, sessionId })}\n`).join(''));
+    last = kept.at(-1)?.uuid ?? null;
+  }
+  const line = entry.type === 'cost-state' ? { ...entry, sessionId } : { ...entry, isSidechain: false, cwd: process.cwd(), sessionId, timestamp: new Date().toISOString(), uuid, parentUuid: last };
+  if (line.uuid) last = line.uuid;
   fs.appendFileSync(transcript, `${JSON.stringify(line)}\n`);
 };
 // The process says which conversation it has open, as the real CLI does.
@@ -148,11 +184,11 @@ async function tool(name, input, output, ok = true) {
   return allowed;
 }
 
-async function turn(text) {
+async function turn(text, uuid) {
   busy = true;
   interrupted = false;
   turns += 1;
-  remember({ type: 'user', message: { role: 'user', content: text } });
+  remember({ type: 'user', message: { role: 'user', content: text } }, uuid);
   const lower = text.toLowerCase();
   let failed = '';
   try {
@@ -202,12 +238,19 @@ async function turn(text) {
           await sleep(250);
         }
       }
-      if (!interrupted) await say(`Claude heard: ${text}`);
+      if (lower.includes('recall')) {
+        const earlier = entriesOf(transcript)
+          .filter((entry) => entry.type === 'user' && typeof entry.message?.content === 'string')
+          .slice(0, -1)
+          .map((entry) => `“${entry.message.content}”`);
+        await say(earlier.length ? `Before this you said: ${earlier.join(', ')}.` : 'Nothing was said before this.');
+      } else if (!interrupted) await say(`Claude heard: ${text}`);
     }
   } catch (error) {
     failed = String(error);
   }
-  const cost = 0.0123 * turns;
+  const cost = costBefore + 0.0123 * turns;
+  remember({ type: 'cost-state', totalCostUSD: cost });
   out({
     type: 'result',
     subtype: interrupted ? 'error_during_execution' : failed ? 'error_during_execution' : 'success',
@@ -220,7 +263,7 @@ async function turn(text) {
   });
   busy = false;
   const next = queue.shift();
-  if (next) void turn(next);
+  if (next) void turn(next.text, next.uuid);
 }
 
 let lastAnswers = null;
@@ -293,8 +336,8 @@ lines.on('line', (line) => {
       .join('\n');
     const text = images.length ? `${said} [with ${images.length} image${images.length === 1 ? '' : 's'}: ${images.join('; ')}]`.trim() : said;
     // A message during a turn is folded into it by the real CLI; here it waits.
-    if (busy) queue.push(text);
-    else void turn(text);
+    if (busy) queue.push({ text, uuid: message.uuid });
+    else void turn(text, message.uuid);
   }
 });
 lines.on('close', () => process.exit(0));

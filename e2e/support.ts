@@ -152,6 +152,24 @@ export async function idleSession(request: APIRequestContext, name: string, file
   return { ...session, cwd };
 }
 
+/** Fork a session above one of its messages, as the conversation's button does. */
+export async function fork(request: APIRequestContext, id: string, message: string): Promise<SessionInfo> {
+  const said = (await trace(request, id)).find((event) => event.kind === 'user' && event.data.text === message);
+  expect(said, `nothing like "${message}" was said`).toBeTruthy();
+  return (await api(request, 'post', `/api/sessions/${id}/fork`, { seq: said!.seq })).session;
+}
+
+/** What a fork is refused with: the status and the reason. */
+export async function forkRefused(request: APIRequestContext, id: string, seq: number): Promise<[number, string]> {
+  const response = await request.post(`/api/sessions/${id}/fork`, { headers, data: { seq } });
+  return [response.status(), (await response.json()).error];
+}
+
+/** The last thing a session's agent said. */
+export async function lastReply(request: APIRequestContext, id: string): Promise<string> {
+  return (await trace(request, id)).findLast((event) => event.kind === 'assistant')?.data.text ?? '';
+}
+
 /** Say something to a session without the page, and wait for the turn to end. */
 export async function tell(request: APIRequestContext, id: string, text: string) {
   const before = (await sessionInfo(request, id)).last_seq as number;

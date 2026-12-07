@@ -91,6 +91,10 @@ sequence number. Everything else is derived:
 - Not everything in a trace is the agent's doing: a step says so when it was
   the user's (`tool_start` with `by: "user"`, see *Commands of the user's
   own*), as a message says where it came from.
+- A message that began a turn carries a name (`user` with `id`), which the
+  agent keeps with the message in its own record of the conversation: the
+  one link between a place in a trace and a place in that record (see
+  *Forks*).
 - A streamed preview has a place in the trace: the UI remembers the last
   stored event there was when its text began and draws it right after that
   one, so a thought that came between two tool calls stays between them
@@ -449,6 +453,84 @@ backend module reads its own format).
 - Cost: a look is a directory listing and a `stat` per conversation; a
   transcript is read only from its offset. The 596 MB of transcripts on a
   developer's machine import in about 1.5 s.
+
+## Forks
+
+A conversation can be forked above any message that began a turn: the
+result is a new session whose conversation is the old one up to that
+message. Changing a message that was sent is the same thing with one more
+step: a fork above the message, and the message sent to it as it should
+have been. There is one mechanism, and it never changes what happened.
+
+- **A fork is a session.** Not a branch inside one, not a pointer into
+  another: it has its own row, trace, agent conversation and read status,
+  so the lists, search, archiving, Shepherd and deleting work on forks
+  because they work on sessions. Deleting either leaves the other whole.
+- **Two halves, each made where it lives.** A conversation exists twice:
+  as the trace, on the server, and as the agent's own record of it, on the
+  worker's machine. The server copies the trace (`store::fork_copy`); the
+  worker has the agent copy its record (`Request::Fork`). A fork exists once
+  both are done, in that order — the server gives the fork its row and
+  trace first, so that what the worker then says of it is taken, and shows
+  it to nobody until the worker has answered. A worker that refuses (the
+  agent no longer has the conversation, the message is not in it) leaves
+  nothing behind, and the reason is what the person is told.
+- **Only where the two agree.** A cut is only right if everything above it
+  in the trace is exactly what the agent knew at that point. That holds for
+  a message that began a turn, and not for one that joined a turn: a
+  queued message is in the trace when it was typed, and in the agent's
+  record when the turn before it was over. The session's actor is where
+  that is known, so it is said there: a message that finds the session at
+  rest gets a name (`id`), and only a message with a name can be forked
+  above. Conversations brought in from a terminal are in the order of the
+  agent's record to begin with, and their messages are named by the
+  record's own ids.
+- **The name travels to the agent, by what each CLI offers.** Claude Code
+  files a message under the `uuid` it is sent with. Copilot writes down the
+  `clientTurnId` of `session.send` (since CLI 1.0.116; an older one is not
+  sent the field, because it refuses messages with fields it does not
+  know, and its conversations simply cannot be forked). Finding a message
+  again is then a search of the transcript for one string
+  (`external::scan`): no table of our own that could go out of step, and
+  nothing is guessed from order, text or time.
+- **The agent makes its own copy.** Copilot: `sessions.fork` with
+  `toEventId`, at once. Claude Code: `--resume <id> --fork-session
+  --resume-session-at <entry>`, which copies when the process gets its
+  first message — so the fork records what it still has to copy
+  (`Meta::fork`) until its own transcript is there, and what that
+  transcript gains meanwhile is the copy, not news to import. Writing a
+  transcript ourselves would be shorter and would tie us to two private
+  file formats. Above the first message there is nothing of the
+  conversation to copy: Claude Code is simply started anew, and the trace
+  of such a fork starts empty.
+- **What the copy of the trace leaves out** — because it happened to the
+  other session, not in the conversation: what was spent (`usage`, `cost`),
+  so nothing is counted twice in a summary or in the ledger; and the
+  running state of what went on beside the conversation, a command of the
+  user's or a side question that had not ended when the message was sent,
+  which the copy ends, since nothing will end it there. Events are numbered
+  anew, so a trace has no holes; the pictures they name are copied with
+  them. The first event of the fork's own is a note that says where it
+  came from (`info`, `sub: "fork"`), which the page shows as a link.
+- **Agents go on counting where the copy stood.** Both CLIs restore what a
+  conversation has cost when they continue it, and a copy counts as a
+  continuation: the first total a fork's agent reports includes all the
+  other session ever cost. The actor that carries totals across process
+  restarts (`Costs`) starts a fork below zero by that amount
+  (`Costs::inherit`), read from where the CLI itself reads it: Copilot's
+  last `session.usage_checkpoint` in the copy, Claude Code's last
+  `cost-state` in the original.
+- **Files are not part of it.** A fork works in the folder of the session
+  it came from, as that folder is now, and says so. Its worktree is the
+  same worktree: a worker counts the sessions that work in one, and removes
+  it with the last of them. (See *Decisions that said no*.)
+- **Not Shepherd's conversation.** There is one Shepherd; a fork of it
+  would be a second.
+
+Cost: a fork reads the trace once and writes the part above the message
+again, in one transaction; the agent's transcript is read once to find the
+message. Both are proportional to the conversation, and neither holds more
+than one event or one line in memory.
 
 ## A question is answered by an answer
 
@@ -1182,7 +1264,8 @@ supported. This machine itself is never reached through a proxy.
 
 `/ask` puts a question to a *copy* of the conversation: the backend forks
 the agent's session, asks the fork, reports its answer and deletes the
-fork (`copilot.rs`, `sessions.fork`). The session itself never sees the
+fork (`copilot.rs`, `sessions.fork`). (A copy that is kept, as a session
+of its own, is a fork: see *Forks*.) The session itself never sees the
 question or the answer, so follow-up questions cost it no context. The
 copy may read but not change: every permission request other than a read
 is refused, and of the orchestrator's tools only the ones that look things
@@ -1471,6 +1554,36 @@ restores.
 - **Archiving unread results with "Archive all".** One click would hide
   work that nobody looked at. It archives what was read; the rest is one
   "Mark read" away for someone who really means it.
+
+- **Editing a message in place.** What a chat usually does: the message
+  changes, and everything after it is gone. Here a trace is what happened
+  and is stored for good; a worker replays events by number and the server
+  ignores the numbers it has, so taking events back would need both sides
+  to forget in step; and the work an agent did after that message is in
+  the files whatever the trace says. A changed message is sent in a fork,
+  and the session it was said in keeps what was said.
+- **Forks as branches inside one session.** A tree of messages with arrows
+  to walk between siblings, as chat apps have it. Every reader of a trace
+  — the page, search, Shepherd, voice, the summary, read status — would
+  have to learn which branch it is on. Sessions are already the thing that
+  is listed, read, followed and deleted; a fork is one more of them.
+- **A fork that points at the trace it came from** instead of copying it.
+  No storage at all for the shared part, and a session that breaks when
+  another is deleted, or that keeps a deleted one's events alive. The copy
+  is text; pictures are the larger part, and are copied only as far as the
+  copied events name them.
+- **Putting the files back when a conversation is forked.** A fork "from
+  before the agent broke it" suggests the files from before, and both CLIs
+  can restore what their own tools changed. They cannot restore what a
+  shell command, a build or the person changed, a fork shares its folder
+  with a session that may be at work in it, and half a restore is worse
+  than none. The fork says that the files are as they are now; putting
+  them back is one message to the agent, or `git`.
+- **Finding the message by counting.** "The third message" in the trace is
+  the third in the transcript until something was steered, queued,
+  compacted or typed in a terminal. A fork in the wrong place looks
+  exactly like one in the right place. A message is found by its name, or
+  the fork is refused.
 
 - **A terminal in the browser.** The obvious way to "run something in the
   session's folder": a pseudo-terminal on the worker and a terminal emulator

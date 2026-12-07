@@ -93,11 +93,15 @@ pub struct Event {
 /// streamed to connected clients and never stored.
 pub mod kind {
     // ---- persisted -------------------------------------------------------
-    /// `{text, source: "user"|"voice"|"orchestrator"|"system"|"terminal"|"routine", mode: "enqueue"|"steer", command?: true, interrupted?: true, images?}`.
+    /// `{text, source: "user"|"voice"|"orchestrator"|"system"|"terminal"|"routine", mode: "enqueue"|"steer", id?, command?: true, interrupted?: true, images?}`.
     /// `terminal`: typed into the agent's own CLI, outside Shepherd, and
     /// imported from its transcript. `routine`: the prompt of a routine.
     /// `interrupted`: spoken while the agent's reply was still being read aloud.
     /// `images`: pictures that came with it, as on [`TOOL_END`].
+    /// `id`: the name by which the agent's own record of the conversation
+    /// knows the message. A message has one when it began a turn: everything
+    /// before it in the trace is then what the agent knew when it got it, so
+    /// the conversation can be forked there (see [`super::Request::Fork`]).
     pub const USER: &str = "user";
     /// `{id, text, model?}` a complete assistant message.
     pub const ASSISTANT: &str = "assistant";
@@ -710,6 +714,24 @@ pub enum Request {
         size: u64,
         offset: u64,
         data: String,
+    },
+    /// Make a session that continues another one's conversation from above
+    /// one of its messages: the agent of the new session remembers what was
+    /// said before that message and nothing after it. It works in the same
+    /// folder as the session it was forked from; no file is touched. The
+    /// server has given the new session the trace up to there already.
+    /// Answered once the new session exists, or with the reason it cannot.
+    Fork {
+        /// The new session.
+        session_id: String,
+        spec: Box<SessionSpec>,
+        /// The session it is forked from.
+        from: String,
+        /// The message to fork above: its `id` in the trace ([`kind::USER`]).
+        at: String,
+        /// How many events the new session's trace starts with: the worker
+        /// numbers what happens next from there.
+        seq: u64,
     },
     /// Part of a file as it is on one side of a diff, for showing a picture
     /// that changed: in the commit compared with ([`DiffResult::base_id`]),
