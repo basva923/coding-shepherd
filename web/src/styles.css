@@ -4159,6 +4159,39 @@ button.live-orb {
   text-transform: uppercase;
 }
 
+/* The sign-in ran out: a small prompt over the app, above any dialog. */
+.sign-in-again {
+  position: fixed;
+  top: 16px;
+  left: 50%;
+  z-index: 70;
+  transform: translateX(-50%);
+  width: min(440px, calc(100% - 32px));
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px 16px;
+  padding: 14px 16px;
+  border: 1px solid var(--outline-variant);
+  border-radius: var(--radius-md);
+  background: var(--surface-container-high);
+  box-shadow: var(--shadow-3);
+}
+.sign-in-again-text {
+  flex: 1 1 200px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.sign-in-again-actions {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+.sign-in-again .banner {
+  flex: 1 1 100%;
+}
+
 /* ---- narrow screens: the side panels become overlays -------------------------------------------- */
 
 .backdrop {

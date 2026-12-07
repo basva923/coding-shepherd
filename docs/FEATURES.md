@@ -531,8 +531,15 @@ here has an end-to-end test (named in brackets; `smoke` is
 - Passkey-only sign-in; a registration token adds a device; passkeys can be
   added and removed, and removing one signs its device out. The passkey
   this browser signed in with is marked [auth, settings, smoke].
+- A sign-in lasts four hours, however busy it is. When it runs out the
+  app stays as it is: a small prompt asks for the passkey, a message being
+  written can be finished and sent meanwhile, and what was being done
+  happens once the passkey has been shown. A tab that was waiting too
+  carries on with it. Being signed out from elsewhere closes the app
+  [auth, smoke].
 - Sign out every other browser at once [settings, smoke].
-- A sign-in that ends — here or from another browser — takes its open live
+- A sign-in that ends — here, from another browser, or because its time
+  is up — takes its open live
   updates and voice conversation with it, and adding a passkey it had begun
   [auth, smoke].
 - Nobody who has not signed in can keep the owner or the workers out: wrong

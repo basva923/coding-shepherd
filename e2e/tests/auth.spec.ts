@@ -1,8 +1,9 @@
 // Signing in: passkeys only. These tests use their own browser state and a
 // virtual authenticator, so they do not disturb the shared login.
 import { expect, test, type BrowserContext, type Page } from '@playwright/test';
-import { navigation } from '../support';
+import { composer, idleSession, navigation, openSession, said } from '../support';
 import { registrationToken } from '../global-setup';
+import { STATE_FILE } from '../playwright.config';
 
 test.use({ storageState: { cookies: [], origins: [] } });
 
@@ -77,4 +78,113 @@ test('a new device registers with a token, signs out and signs in again', async 
   expect(question).toContain('you will be signed out');
   expect(await page.evaluate(() => (window as any).liveEnded)).toBe(true);
   expect((await page.request.get('/api/bootstrap')).status()).toBe(401);
+});
+
+test('a sign-in that runs out asks for the passkey and work carries on where it was', async ({ page, context, browser }) => {
+  // A session to work in, made with the shared sign-in.
+  const owner = await browser.newContext({ storageState: STATE_FILE });
+  const session = await idleSession(owner.request, 'sign-in-ends');
+  await owner.close();
+
+  await withAuthenticator(context, page);
+  await page.clock.install();
+  await page.goto('/');
+  await page.getByRole('button', { name: 'New device? Use a registration token' }).click();
+  await page.getByLabel('Registration token').fill(registrationToken());
+  await page.getByRole('button', { name: 'Create passkey' }).click();
+  await expect(navigation(page)).toBeVisible();
+  const prompt = page.getByRole('dialog', { name: 'Sign in again' });
+  const cookie = async () => (await context.cookies()).find((c) => c.name === 'shepherd_session')!;
+  const first = await cookie();
+  // Time is the page's own here, so the server has to be told: when four
+  // hours have really passed, the browser has dropped the cookie by itself.
+  const forget = () => context.clearCookies({ name: 'shepherd_session' });
+  // The browser forgets the cookie when the sign-in ends: four hours.
+  expect(first.expires - Date.now() / 1000).toBeGreaterThan(4 * 3600 - 120);
+  expect(first.expires - Date.now() / 1000).toBeLessThanOrEqual(4 * 3600);
+
+  // Half-way through a message when the four hours are over.
+  await openSession(page, session.id);
+  await composer(page).fill('half a thought');
+  await page.clock.fastForward('03:59:00');
+  await expect(prompt).toHaveCount(0);
+  await page.clock.fastForward('02:00');
+  await forget();
+  await expect(prompt).toBeVisible();
+  await expect(prompt).toContainText('Everything is as you left it');
+  // Nothing went away, and the keyboard is still in the message.
+  await expect(navigation(page)).toBeVisible();
+  await expect(composer(page)).toBeFocused();
+  await expect(composer(page)).toHaveValue('half a thought');
+
+  // The message is finished and sent: it waits for the passkey, and goes.
+  await page.keyboard.type(', finished');
+  await composer(page).press('Enter');
+  await expect(prompt).toBeVisible();
+  await expect(said(page).filter({ hasText: 'half a thought, finished' })).toHaveCount(0);
+  await prompt.getByRole('button', { name: 'Continue' }).click();
+  await expect(prompt).toHaveCount(0);
+  await expect(said(page).filter({ hasText: 'half a thought, finished' })).toHaveCount(1);
+  // It is a new sign-in, and updates flow again.
+  const second = await cookie();
+  expect(second.value).not.toBe(first.value);
+  await expect(page.locator('.conn-live')).toBeVisible();
+
+  // The machine slept through the end (no timer fired) and the server said
+  // no to what was done next: the same prompt, and the same happy end.
+  await page.clock.setSystemTime(await page.evaluate(() => Date.now() + 5 * 3600e3));
+  await forget();
+  await composer(page).fill('after a long sleep');
+  await composer(page).press('Enter');
+  await expect(prompt).toBeVisible();
+  // A passkey prompt that is dismissed is said, and can be tried again.
+  await page.evaluate(() => {
+    const real = navigator.credentials.get.bind(navigator.credentials);
+    navigator.credentials.get = () => {
+      navigator.credentials.get = real;
+      return Promise.reject(new DOMException('no', 'NotAllowedError'));
+    };
+  });
+  await prompt.getByRole('button', { name: 'Continue' }).click();
+  await expect(prompt.getByRole('alert')).toContainText('dismissed or timed out');
+  await prompt.getByRole('button', { name: 'Continue' }).click();
+  await expect(prompt).toHaveCount(0);
+  await expect(said(page).filter({ hasText: 'after a long sleep' })).toHaveCount(1);
+
+  // Another tab that was waiting too carries on without a passkey of its
+  // own. (The clock is the browser's: it runs for both tabs.)
+  const other = await context.newPage();
+  await other.goto('/#/settings');
+  await expect(other.getByRole('heading', { name: 'Settings' })).toBeVisible();
+  const otherPrompt = other.getByRole('dialog', { name: 'Sign in again' });
+  await page.clock.fastForward('04:01:00');
+  await forget();
+  await expect(otherPrompt).toBeVisible();
+  await expect(prompt).toBeVisible();
+  await prompt.getByRole('button', { name: 'Continue' }).click();
+  await expect(prompt).toHaveCount(0);
+  await expect(otherPrompt).toHaveCount(0);
+
+  // Being signed out from elsewhere is not running out: the app goes away.
+  await other.close();
+  await page.request.post('/api/auth/logout', { headers: { origin: new URL(page.url()).origin } });
+  await composer(page).fill('too late');
+  await composer(page).press('Enter');
+  await expect(page.getByRole('button', { name: 'Sign in with passkey' })).toBeVisible();
+  await expect(prompt).toHaveCount(0);
+
+  // "Sign out" on the prompt does the same, for who is done for the day.
+  await page.getByRole('button', { name: 'Sign in with passkey' }).click();
+  await expect(navigation(page)).toBeVisible();
+  await page.clock.fastForward('04:01:00');
+  await forget();
+  await prompt.getByRole('button', { name: 'Sign out' }).click();
+  await expect(page.getByRole('button', { name: 'Sign in with passkey' })).toBeVisible();
+
+  // Leave the account as it was found: without this test's passkey.
+  await page.getByRole('button', { name: 'Sign in with passkey' }).click();
+  await page.goto('/#/settings');
+  page.once('dialog', (dialog) => void dialog.accept());
+  await page.getByRole('region', { name: 'Passkeys' }).locator('li').filter({ hasText: 'this sign-in' }).getByRole('button', { name: 'Remove this passkey' }).click();
+  await expect(page.getByRole('button', { name: 'Sign in with passkey' })).toBeVisible();
 });

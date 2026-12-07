@@ -12,7 +12,8 @@
 // polls, so the app keeps working (just less lively).
 
 import { useSyncExternalStore } from 'react';
-import { ApiError, api, errorMessage, setUnauthorizedHandler } from './api';
+import { ApiError, api, errorMessage, setSignInGate } from './api';
+import { signIn } from './webauthn';
 import { groups, unread } from './attention';
 import { clearReview, pruneReviews } from './review';
 import type { Bootstrap, Defaults, Delivery, Project, Routine, Session, TraceEvent, VoiceStatus, Worker } from './types';
@@ -49,6 +50,11 @@ export interface Notice {
 
 export interface State {
   auth: 'loading' | 'setup' | 'signed-out' | 'signed-in';
+  /**
+   * The sign-in ran out while the app was open. The app stays as it is,
+   * with a small prompt for the passkey; `auth` is still `signed-in`.
+   */
+  signInEnded: boolean;
   serverOrigin: string;
   user: { id: string; name: string } | null;
   version: string;
@@ -73,6 +79,7 @@ const PAGE = 400;
 
 let state: State = {
   auth: 'loading',
+  signInEnded: false,
   serverOrigin: '',
   user: null,
   version: '',
@@ -640,7 +647,7 @@ function closeStream() {
 }
 
 function connect() {
-  if (source || state.auth !== 'signed-in') return;
+  if (source || state.auth !== 'signed-in' || state.signInEnded) return;
   clearTimeout(reconnectTimer);
   const stream = new EventSource('/api/live');
   source = stream;
@@ -659,7 +666,7 @@ function connect() {
 
 /** The stream went away: keep the app working by polling, and try again. */
 function lost() {
-  if (state.auth !== 'signed-in') return;
+  if (state.auth !== 'signed-in' || state.signInEnded) return;
   set({ connection: 'polling' });
   startPolling();
   clearTimeout(reconnectTimer);
@@ -759,16 +766,128 @@ export async function refreshVoice() {
 }
 
 // ---- sign-in lifecycle -------------------------------------------------------------
+//
+// A sign-in lasts a few hours (the server decides how many) and nothing
+// extends it. When it runs out under someone who is working, the app does
+// not go away: everything stays on screen, a small prompt asks for the
+// passkey, and what they were doing carries on afterwards — including the
+// request that ran into the end (see `send` in api.ts).
+//
+//   signed-in ──(runs out)──▶ signed-in + signInEnded ──(passkey)──▶ signed-in
+//       │                              │
+//       └──(signed out, here or from elsewhere)──▶ signed-out
+//
+// Running out is told apart from being signed out by the time: the page
+// knows when its sign-in ends. A refusal before that means the sign-in was
+// ended on purpose (signed out elsewhere, passkey removed), and then the
+// app does go away.
+
+interface AuthState {
+  setup_needed: boolean;
+  authenticated: boolean;
+  origin: string;
+  /** How long the sign-in still lasts. A duration: our clock need not be the server's. */
+  expires_in_ms: number | null;
+}
+
+/** When the sign-in runs out, by this page's clock. */
+let signInEnds = Infinity;
+let signInTimer: number | undefined;
+/** A refusal this close to the end is the end: the answer took time to get here. */
+const END_SLACK = 30_000;
+/** Timers do not go further than this (24.8 days). */
+const LONGEST_TIMER = 2 ** 31 - 1;
+
+/** Pending while the passkey is being asked for; see `SignInGate`. */
+let back: { promise: Promise<void>; resolve: () => void; reject: (reason: Error) => void } | null = null;
+
+/** Other tabs of this browser share the cookie, so a new sign-in in one is a new sign-in in all. */
+const tabs = typeof BroadcastChannel === 'function' ? new BroadcastChannel('shepherd-sign-in') : null;
+
+function signedInFor(ms: number | null) {
+  clearTimeout(signInTimer);
+  signInEnds = ms === null ? Infinity : Date.now() + ms;
+  if (ms !== null) signInTimer = window.setTimeout(checkSignIn, Math.min(Math.max(ms, 0) + 1000, LONGEST_TIMER));
+}
+
+/** The timer, or a look at the clock after the machine slept through it. */
+function checkSignIn() {
+  if (state.auth !== 'signed-in' || state.signInEnded) return;
+  if (Date.now() >= signInEnds) signInRanOut();
+  else signedInFor(signInEnds - Date.now());
+}
+
+function stopLive() {
+  closeStream();
+  stopPolling();
+  clearTimeout(reconnectTimer);
+}
+
+function signInRanOut(): Promise<void> {
+  if (!back) {
+    let resolve!: () => void, reject!: (reason: Error) => void;
+    const promise = new Promise<void>((yes, no) => ((resolve = yes), (reject = no)));
+    // Nobody may be waiting; that is not an error.
+    promise.catch(() => {});
+    back = { promise, resolve, reject };
+    clearTimeout(signInTimer);
+    stopLive();
+    set({ signInEnded: true, connection: 'connecting' });
+  }
+  return back.promise;
+}
+
+setSignInGate({
+  waiting: () => back?.promise ?? null,
+  refused() {
+    if (state.auth !== 'signed-in') return null;
+    if (back || Date.now() >= signInEnds - END_SLACK) return signInRanOut();
+    // Ended on purpose, from somewhere else.
+    signedOut();
+    return null;
+  },
+});
+
+/** There is a sign-in again: let go of what waited, and catch up. */
+function signedInAgain(auth: AuthState) {
+  signedInFor(auth.expires_in_ms);
+  const waited = back;
+  back = null;
+  set({ signInEnded: false });
+  waited?.resolve();
+  // The stream belonged to the sign-in that is gone; a new one catches up.
+  reconnect();
+}
+
+/** Ask for the passkey and carry on. Throws what the prompt should show. */
+export async function continueSignIn() {
+  await signIn();
+  const auth = await api.get<AuthState>('/api/auth/state');
+  if (!auth.authenticated) throw new Error('Signing in did not work; please try again.');
+  signedInAgain(auth);
+  tabs?.postMessage('signed-in');
+}
+
+/** Another tab may have signed in (again): see what that means here. */
+async function lookAgain() {
+  if (state.auth !== 'signed-in') return;
+  const auth = await api.get<AuthState>('/api/auth/state').catch(() => null);
+  if (!auth?.authenticated || state.auth !== 'signed-in') return;
+  if (state.signInEnded) signedInAgain(auth);
+  else signedInFor(auth.expires_in_ms);
+}
+if (tabs) tabs.onmessage = () => void lookAgain();
 
 /** Find out who we are and, if signed in, load everything and go live. */
 export async function start() {
   try {
-    const auth = await api.get<{ setup_needed: boolean; authenticated: boolean; origin: string }>('/api/auth/state');
+    const auth = await api.get<AuthState>('/api/auth/state');
     set({ serverOrigin: auth.origin });
     if (!auth.authenticated) {
       set({ auth: auth.setup_needed ? 'setup' : 'signed-out' });
       return;
     }
+    signedInFor(auth.expires_in_ms);
     applyBootstrap(await api.get<Bootstrap>('/api/bootstrap'));
     connect();
   } catch (error) {
@@ -777,25 +896,29 @@ export async function start() {
   }
 }
 
-export async function signOut() {
-  await api.post('/api/auth/logout').catch(() => {});
-  closeStream();
-  stopPolling();
-  set({ auth: 'signed-out', sessions: {}, traces: {}, workers: {}, projects: {}, routines: {}, user: null });
+/** The sign-in is gone for good: nothing of the account stays in the page. */
+function signedOut() {
+  stopLive();
+  clearTimeout(signInTimer);
+  signInEnds = Infinity;
+  const waited = back;
+  back = null;
+  set({ auth: 'signed-out', signInEnded: false, sessions: {}, traces: {}, workers: {}, projects: {}, routines: {}, user: null });
+  waited?.reject(new Error('signed out'));
 }
 
-setUnauthorizedHandler(() => {
-  if (state.auth === 'signed-in') {
-    closeStream();
-    stopPolling();
-    clearTimeout(reconnectTimer);
-    set({ auth: 'signed-out' });
-  }
-});
+export async function signOut() {
+  await api.post('/api/auth/logout').catch(() => {});
+  signedOut();
+}
 
-// Back from the background or from offline: reconnect promptly.
+// Back from the background or from offline: reconnect promptly — or find
+// that the sign-in ran out meanwhile, or that another tab renewed it.
 const wake = () => {
-  if (document.visibilityState === 'visible' && state.auth === 'signed-in' && !source) {
+  if (document.visibilityState !== 'visible' || state.auth !== 'signed-in') return;
+  if (state.signInEnded) return void lookAgain();
+  checkSignIn();
+  if (!state.signInEnded && !source) {
     reconnectDelay = 500;
     connect();
   }

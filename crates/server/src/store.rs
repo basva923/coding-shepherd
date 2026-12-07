@@ -167,8 +167,12 @@ pub fn login_insert(conn: &Connection, login: &Login, user_agent: &str) -> Sql<(
     .map(drop)
 }
 
-pub fn login_all(conn: &Connection) -> Sql<Vec<Login>> {
-    conn.execute("DELETE FROM logins WHERE expires_at < ?1", [shepherd_protocol::now_ms()])?;
+/// The logins that are still good. None lasts longer than `ttl_ms` from
+/// when it was made, whatever was promised to it then: a server that starts
+/// with a shorter lifetime applies it to the logins it already had.
+pub fn login_all(conn: &Connection, ttl_ms: i64) -> Sql<Vec<Login>> {
+    conn.execute("UPDATE logins SET expires_at = created_at + ?1 WHERE expires_at > created_at + ?1", [ttl_ms])?;
+    login_delete_expired(conn, shepherd_protocol::now_ms())?;
     conn.prepare("SELECT token_hash, user_id, expires_at, credential_id FROM logins")?
         .query_map([], |row| Ok(Login { token_hash: row.get(0)?, user_id: row.get(1)?, expires_at: row.get(2)?, credential_id: row.get(3)? }))?
         .collect()
@@ -184,9 +188,8 @@ pub fn login_delete_others(conn: &Connection, keep: &[u8; 32]) -> Sql<usize> {
     conn.execute("DELETE FROM logins WHERE token_hash <> ?1", [keep])
 }
 
-pub fn login_touch(conn: &Connection, token_hash: &[u8; 32], expires_at: i64) -> Sql<()> {
-    conn.execute("UPDATE logins SET last_seen_at = ?2, expires_at = ?3 WHERE token_hash = ?1", params![token_hash, shepherd_protocol::now_ms(), expires_at])
-        .map(drop)
+pub fn login_delete_expired(conn: &Connection, now: i64) -> Sql<()> {
+    conn.execute("DELETE FROM logins WHERE expires_at < ?1", [now]).map(drop)
 }
 
 pub fn login_delete(conn: &Connection, token_hash: &[u8; 32]) -> Sql<()> {

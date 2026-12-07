@@ -309,7 +309,7 @@ async fn serve(options: HashMap<String, String>) -> Result<(), String> {
     let logins = db
         .write(|c| {
             store::audit_prune(c, store::AUDIT_KEEP)?;
-            store::login_all(c)
+            store::login_all(c, auth::LOGIN_TTL_MS)
         })
         .await?;
     let (stored_settings, stored_skills, stored_routines) = db.read(|c| Ok((settings::load(c)?, store::skill_all(c)?, store::routine_all(c)?))).await?;

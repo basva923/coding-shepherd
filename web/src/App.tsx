@@ -11,7 +11,7 @@ import { archiveDone, archiveSessions, attempt, dismiss, getState, keepUnread, m
 import type { Session } from './types';
 import { Button, Empty, IconButton, Spinner } from './ui';
 import { currentLive, endLive, interruptLive, muteLive, startLive, useLive } from './voice';
-import { Auth } from './components/Auth';
+import { Auth, SignInAgain } from './components/Auth';
 import { Board } from './components/Board';
 import { Chat } from './components/Chat';
 import { DiffView } from './components/Diff';
@@ -418,6 +418,7 @@ export function App() {
       {creating !== null && <NewSession prompt={creating.prompt} project={creating.project} onClose={() => setCreating(null)} />}
       {palette && <Palette actions={actions} onOpenSession={(id) => navigate(sessionPath(id))} onClose={() => setPalette(false)} />}
       {shortcutHelp && <ShortcutHelp shortcuts={shortcuts} onClose={() => setShortcutHelp(false)} />}
+      <SignInAgain />
       <Snackbars />
     </div>
   );

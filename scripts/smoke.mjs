@@ -307,6 +307,26 @@ if (res.json.setup_needed) {
   res = await api('POST', '/api/auth/login/finish', signIn);
   check(res.status === 200 && cookie !== '', 'the passkey signs in, whatever number of sign-ins strangers started meanwhile', JSON.stringify(res.json));
   check((await api('POST', '/api/auth/login/finish', signIn, { keepCookie: true })).status === 400, 'a sign-in cannot be replayed');
+  {
+    // A sign-in lasts four hours and says so, so the page can ask for the
+    // passkey in time. Using it does not make it last longer.
+    const left = async () => (await api('GET', '/api/auth/state')).json.expires_in_ms;
+    const first = await left();
+    check(first > 4 * 3600e3 - 60e3 && first <= 4 * 3600e3, 'a sign-in lasts four hours', String(first));
+    await api('GET', '/api/bootstrap');
+    check((await left()) <= first, 'and being used does not extend it');
+    check((await api('GET', '/api/auth/state', undefined, { anonymous: true })).json.expires_in_ms === null, 'a visitor has none');
+    // The passkey again makes a new sign-in, in place of the one the browser had.
+    const before = cookie;
+    res = await api('POST', '/api/auth/login/start', {});
+    res = await api('POST', '/api/auth/login/finish', { flow: res.json.flow, ...passkey.get(res.json.options) });
+    check(res.status === 200 && cookie !== before, 'the passkey signs in again');
+    const now = cookie;
+    cookie = before;
+    check((await api('GET', '/api/bootstrap')).status === 401, 'which ends the sign-in it replaces');
+    cookie = now;
+    check((await api('GET', '/api/bootstrap')).status === 200 && (await left()) >= first - 1000, 'and starts the four hours anew');
+  }
 } else {
   console.log('  (an account already exists; set SHEPHERD_COOKIE to reuse a login)');
   cookie = process.env.SHEPHERD_COOKIE || '';

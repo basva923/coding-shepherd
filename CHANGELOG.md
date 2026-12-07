@@ -6,8 +6,17 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-07
+
 ### Changed
 
+- **A sign-in lasts four hours.** It used to last for as long as it was
+  used. When the four hours are over, nothing is lost: the app stays as it
+  is and a small prompt asks for your passkey. You can finish what you
+  were typing first; what you send or do meanwhile happens as soon as you
+  have used the passkey, and other open tabs carry on with it. A browser
+  that signed in more than four hours before the update signs in once
+  more.
 - **Up to date.** Built with the latest stable Rust and dependencies;
   building from source now needs Rust 1.100+ and Node 26 (LTS).
 

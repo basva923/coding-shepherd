@@ -9,34 +9,74 @@ export class ApiError extends Error {
   }
 }
 
-let onUnauthorized: () => void = () => {};
-export function setUnauthorizedHandler(handler: () => void) {
-  onUnauthorized = handler;
+/**
+ * What the app does about a sign-in that is no longer good. Sign-ins end
+ * after a few hours, and that must not cost the person what they were doing:
+ * a request that runs into the end waits here and is then made again.
+ */
+export interface SignInGate {
+  /** Set while the sign-in has ended and the passkey is being asked for: resolves when there is a new one, rejects when the person signs out instead. */
+  waiting(): Promise<void> | null;
+  /** The server refused a request for want of a sign-in. As `waiting`; null when there is nothing to wait for. */
+  refused(): Promise<void> | null;
 }
 
-async function request<T>(method: string, path: string, body?: unknown, init?: RequestInit): Promise<T> {
-  let response: Response;
-  try {
-    response = await fetch(path, {
-      method,
-      credentials: 'same-origin',
-      headers: body === undefined ? undefined : { 'content-type': 'application/json' },
-      body: body === undefined ? undefined : JSON.stringify(body),
-      ...init,
-    });
-  } catch {
-    throw new ApiError(0, 'The server cannot be reached.');
+let gate: SignInGate = { waiting: () => null, refused: () => null };
+export function setSignInGate(to: SignInGate) {
+  gate = to;
+}
+
+const signInNeeded = () => new ApiError(401, 'Sign in to continue.');
+
+/**
+ * Every request to the server goes through here, so that the end of a
+ * sign-in is handled in one place and the same for all of them.
+ *
+ * - A request that changes something is something the person did. While
+ *   the passkey is being asked for it waits, and happens once they are back.
+ * - A request that only reads fails at once while waiting: pages refresh
+ *   themselves on timers, and those must not pile up behind the prompt.
+ * - A request that finds out (a 401) waits and is made once more.
+ *
+ * The sign-in endpoints themselves are exempt: they are how one gets in.
+ */
+async function send(path: string, init: RequestInit = {}): Promise<Response> {
+  const open = path.startsWith('/api/auth/');
+  const reads = !init.method || init.method === 'GET';
+  for (let attempt = 0; ; attempt++) {
+    const waiting = open ? null : gate.waiting();
+    if (waiting) {
+      if (reads && attempt === 0) throw signInNeeded();
+      await waiting.catch(() => Promise.reject(signInNeeded()));
+    }
+    let response: Response;
+    try {
+      response = await fetch(path, { credentials: 'same-origin', ...init });
+    } catch (error) {
+      if (init.signal?.aborted) throw error;
+      throw new ApiError(0, 'The server cannot be reached.');
+    }
+    if (response.status !== 401 || open) return response;
+    const again = attempt === 0 ? gate.refused() : null;
+    if (!again) return response;
+    await again.catch(() => Promise.reject(signInNeeded()));
   }
-  if (response.status === 401 && !path.startsWith('/api/auth/')) onUnauthorized();
-  const text = await response.text();
-  let data: any = null;
-  try {
-    data = text ? JSON.parse(text) : null;
-  } catch {
-    /* non-JSON error page */
-  }
-  if (!response.ok) throw new ApiError(response.status, data?.error ?? `Request failed (${response.status})`);
-  return data as T;
+}
+
+/** The server's own message for a response that is not a success. */
+async function failure(response: Response, fallback: string): Promise<ApiError> {
+  const data = await response.json().catch(() => null);
+  return new ApiError(response.status, data?.error ?? `${fallback} (${response.status})`);
+}
+
+const json = (body: unknown): RequestInit => ({ headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+const bytes = (body: BodyInit): RequestInit => ({ method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body });
+
+async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const response = await send(path, { method, ...(body === undefined ? {} : json(body)) });
+  if (!response.ok) throw await failure(response, 'Request failed');
+  // An empty answer is a valid one.
+  return (await response.json().catch(() => null)) as T;
 }
 
 export const api = {
@@ -48,15 +88,9 @@ export const api = {
 
   /** Upload a file as the raw request body. */
   async upload<T>(path: string, file: Blob): Promise<T> {
-    let response: Response;
-    try {
-      response = await fetch(path, { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/octet-stream' }, body: file });
-    } catch {
-      throw new ApiError(0, 'The server cannot be reached.');
-    }
-    const data = await response.json().catch(() => null);
-    if (!response.ok) throw new ApiError(response.status, data?.error ?? `Upload failed (${response.status})`);
-    return data as T;
+    const response = await send(path, bytes(file));
+    if (!response.ok) throw await failure(response, 'Upload failed');
+    return (await response.json()) as T;
   },
 
   /**
@@ -65,17 +99,8 @@ export const api = {
    * worth any amount of memory.
    */
   async blob(path: string, type: string, max = Infinity, signal?: AbortSignal): Promise<Blob> {
-    let response: Response;
-    try {
-      response = await fetch(path, { credentials: 'same-origin', signal });
-    } catch {
-      throw new ApiError(0, 'The server cannot be reached.');
-    }
-    if (response.status === 401) onUnauthorized();
-    if (!response.ok) {
-      const data = await response.json().catch(() => null);
-      throw new ApiError(response.status, data?.error ?? `Request failed (${response.status})`);
-    }
+    const response = await send(path, { signal });
+    if (!response.ok) throw await failure(response, 'Request failed');
     const parts: BlobPart[] = [];
     const reader = response.body!.getReader();
     for (let size = 0; ; ) {
@@ -95,24 +120,15 @@ export const api = {
 
   /** Raw 16 kHz mono PCM16 → transcript. */
   async transcribe(pcm: Int16Array): Promise<string> {
-    const response = await fetch('/api/voice/stt', { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/octet-stream' }, body: pcm.buffer as ArrayBuffer });
-    const data = await response.json().catch(() => null);
-    if (!response.ok) throw new ApiError(response.status, data?.error ?? 'Transcription failed');
-    return data.text as string;
+    const response = await send('/api/voice/stt', bytes(pcm.buffer as ArrayBuffer));
+    if (!response.ok) throw await failure(response, 'Transcription failed');
+    return (await response.json()).text as string;
   },
 
   /** Text → WAV bytes. */
   async speak(text: string, voice: string, speed: number): Promise<ArrayBuffer> {
-    const response = await fetch('/api/voice/tts', {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ text, voice, speed }),
-    });
-    if (!response.ok) {
-      const data = await response.json().catch(() => null);
-      throw new ApiError(response.status, data?.error ?? 'Speech synthesis failed');
-    }
+    const response = await send('/api/voice/tts', { method: 'POST', ...json({ text, voice, speed }) });
+    if (!response.ok) throw await failure(response, 'Speech synthesis failed');
     return response.arrayBuffer();
   },
 };

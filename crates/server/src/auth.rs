@@ -7,6 +7,11 @@
 //!   required). There are no passwords to phish, leak or brute-force.
 //! - A sign-in yields a random session token in an HttpOnly, SameSite=Strict
 //!   cookie; only its SHA-256 is stored.
+//! - A sign-in lasts [`LOGIN_TTL_MS`] from the moment the passkey was used,
+//!   however busy it is: nothing extends it. Carrying on takes the passkey
+//!   again, which makes a new sign-in in place of the old one. What a stolen
+//!   cookie is worth is therefore bounded by time, not by how long its owner
+//!   keeps working.
 //! - State-changing requests must carry this site's `Origin`, which blocks
 //!   cross-site request forgery independently of the cookie policy.
 //! - A ceremony in progress is kept by the browser, not by the server
@@ -29,7 +34,8 @@ use shepherd_protocol::{enc, now_ms};
 use std::collections::HashMap;
 use std::sync::{Mutex, RwLock};
 
-const LOGIN_TTL_MS: i64 = 30 * 24 * 3600 * 1000;
+/// How long a sign-in lasts, from the passkey to its end.
+pub const LOGIN_TTL_MS: i64 = 4 * 3600 * 1000;
 const FLOW_TTL_MS: i64 = 5 * 60 * 1000;
 const TOKEN_KEY: &str = "registration_token";
 /// Wrong registration tokens written to the security log per minute. The
@@ -175,14 +181,18 @@ impl Auth {
         Some(enc::sha256(&enc::unb64(req.cookie(self.cookie_name())?.value())?))
     }
 
-    /// The login a request is made with, if it is a valid one.
+    /// The login a request is made with, if it is a valid one. This is the
+    /// one place that decides so, for requests of every kind.
     fn login(&self, req: &Request) -> Option<Login> {
-        let login = self.logins.read().unwrap().get(&self.login_id(req)?).cloned()?;
-        (login.expires_at >= now_ms()).then_some(login)
+        self.valid(&self.login_id(req)?, now_ms())
     }
 
-    /// Whether a request is made with a valid login. Only looks: it does
-    /// not count as using the login.
+    /// The login of that name, if it exists and has not run out at `now`.
+    fn valid(&self, id: &[u8; 32], now: i64) -> Option<Login> {
+        self.logins.read().unwrap().get(id).filter(|login| login.expires_at >= now).cloned()
+    }
+
+    /// Whether a request is made with a valid login.
     pub fn signed_in(&self, req: &Request) -> bool {
         self.login(req).is_some()
     }
@@ -202,50 +212,66 @@ impl Auth {
         self.login(req).map(|login| login.token_hash)
     }
 
-    /// Returns once `login` has been ended (signed out, here or from another
-    /// browser, or its passkey removed). A response that outlives its
-    /// request waits for this next to its work, so that ending a login also
-    /// ends what was already flowing to it.
+    /// Returns once `login` is over: ended (signed out, here or from another
+    /// browser, its passkey removed, replaced by a new sign-in) or run out.
+    /// A response that outlives its request waits for this next to its
+    /// work, so that the end of a login is also the end of what was already
+    /// flowing to it — a stream is checked once, when it is opened, and
+    /// would otherwise outlive the sign-in by as long as it stays open.
     pub async fn ended(&self, login: [u8; 32]) {
         let mut revoked = self.revoked.subscribe();
-        while self.logins.read().unwrap().contains_key(&login) {
-            if revoked.changed().await.is_err() {
-                return;
+        loop {
+            let now = now_ms();
+            let Some(expires_at) = self.valid(&login, now).map(|login| login.expires_at) else { return };
+            // The clock that decides is the wall clock (`valid`); the sleep
+            // only says when to look at it again.
+            let left = std::time::Duration::from_millis((expires_at - now) as u64 + 1);
+            tokio::select! {
+                changed = revoked.changed() => if changed.is_err() { return },
+                _ = tokio::time::sleep(left) => {}
             }
         }
     }
 
     /// The signed-in user for a request, if any.
     pub fn user_id(&self, req: &Request) -> Option<String> {
-        let hash = self.login_id(req)?;
-        let now = now_ms();
-        let login = self.logins.read().unwrap().get(&hash).cloned()?;
-        if login.expires_at < now {
-            self.end_logins(|other| other.token_hash != hash);
-            return None;
-        }
-        // Sliding expiry, written at most once a day per login.
-        if login.expires_at - now < LOGIN_TTL_MS - 24 * 3600 * 1000 {
-            let expires_at = now + LOGIN_TTL_MS;
-            if let Some(entry) = self.logins.write().unwrap().get_mut(&hash) {
-                entry.expires_at = expires_at;
-            }
-            app().hub.db.write_behind(move |c| store::login_touch(c, &hash, expires_at), |_| {});
-        }
-        Some(login.user_id)
+        self.login(req).map(|login| login.user_id)
     }
 
-    async fn sign_in(&self, res: &mut Response, user_id: &str, credential_id: &[u8], user_agent: &str) -> Result<(), ApiError> {
+    /// How much longer the login of a request lasts, for the page to know
+    /// when to ask for the passkey again. A duration, not a time: the
+    /// browser's clock need not agree with ours.
+    fn time_left(&self, req: &Request) -> Option<i64> {
+        self.login(req).map(|login| login.expires_at - now_ms())
+    }
+
+    /// Make the sign-in of a browser that just showed its passkey. It takes
+    /// the place of the one the browser had, if any: a browser has one
+    /// sign-in, and the cookie that was just replaced is worth nothing.
+    async fn sign_in(&self, req: &Request, res: &mut Response, user_id: &str, credential_id: &[u8]) -> Result<(), ApiError> {
         let raw = enc::random::<32>();
-        let login = Login {
-            token_hash: enc::sha256(&raw),
-            user_id: user_id.to_owned(),
-            expires_at: now_ms() + LOGIN_TTL_MS,
-            credential_id: Some(credential_id.to_vec()),
-        };
-        let (stored, agent) = (login.clone(), user_agent.chars().take(200).collect::<String>());
-        app().hub.db.write(move |c| store::login_insert(c, &stored, &agent)).await.map_err(ApiError::internal)?;
+        let now = now_ms();
+        let login =
+            Login { token_hash: enc::sha256(&raw), user_id: user_id.to_owned(), expires_at: now + LOGIN_TTL_MS, credential_id: Some(credential_id.to_vec()) };
+        let previous = self.login_id(req);
+        let agent: String = req.header::<String>("user-agent").unwrap_or_default().chars().take(200).collect();
+        let stored = login.clone();
+        app()
+            .hub
+            .db
+            .write(move |c| {
+                // Also where the logins that ran out leave the table: only a
+                // passkey gets here, so no stranger decides when.
+                store::login_delete_expired(c, now)?;
+                if let Some(previous) = previous {
+                    store::login_delete(c, &previous)?;
+                }
+                store::login_insert(c, &stored, &agent)
+            })
+            .await
+            .map_err(ApiError::internal)?;
         self.logins.write().unwrap().insert(login.token_hash, login);
+        self.end_logins(|other| other.expires_at >= now && Some(other.token_hash) != previous);
         let cookie = Cookie::build((self.cookie_name(), enc::b64(&raw)))
             .http_only(true)
             .same_site(SameSite::Strict)
@@ -334,12 +360,14 @@ pub async fn require_login(req: &mut Request, depot: &mut Depot, res: &mut Respo
 async fn state(req: &mut Request) -> Api {
     let app = app();
     let owner = app.hub.db.read(store::owner).await.map_err(ApiError::internal)?;
-    let user_id = app.auth.user_id(req);
+    let time_left = app.auth.time_left(req);
     Ok(json!({
         "setup_needed": owner.is_none(),
-        "authenticated": user_id.is_some(),
-        "user": owner.filter(|_| user_id.is_some()),
+        "authenticated": time_left.is_some(),
+        "user": owner.filter(|_| time_left.is_some()),
         "origin": app.auth.rp.origin,
+        // How long this sign-in still lasts, when there is one.
+        "expires_in_ms": time_left,
     }))
 }
 crate::endpoint!(state_handler => state);
@@ -468,8 +496,7 @@ async fn finish_registration(req: &mut Request, res: &mut Response, adding: Opti
         return Err(ApiError::forbidden("the registration token was already used or expired"));
     }
     if adding.is_none() {
-        let agent = req.header::<String>("user-agent").unwrap_or_default();
-        app.auth.sign_in(res, &user.id, &credential_id, &agent).await?;
+        app.auth.sign_in(req, res, &user.id, &credential_id).await?;
     }
     Ok(json!({"ok": true, "user": user}))
 }
@@ -551,8 +578,7 @@ async fn login_finish(req: &mut Request, res: &mut Response) -> Api {
         })
         .await
         .map_err(ApiError::internal)?;
-    let agent = req.header::<String>("user-agent").unwrap_or_default();
-    app.auth.sign_in(res, &passkey.user_id, &credential_id, &agent).await?;
+    app.auth.sign_in(req, res, &passkey.user_id, &credential_id).await?;
     Ok(json!({"ok": true}))
 }
 
@@ -725,6 +751,42 @@ mod tests {
         flows.spend(&flows.open(&next).unwrap()).unwrap();
         let spent = flows.spent.lock().unwrap();
         assert!(!spent.contains_key(&short.challenge) && spent.len() == 2, "{}", spent.len());
+    }
+
+    fn login(id: u8, expires_at: i64) -> Login {
+        Login { token_hash: [id; 32], user_id: "usr_1".into(), expires_at, credential_id: None }
+    }
+
+    fn auth(logins: Vec<Login>) -> Auth {
+        Auth::new(RelyingParty { id: "localhost".into(), origin: "http://localhost".into() }, false, logins)
+    }
+
+    #[test]
+    fn a_login_is_good_until_it_runs_out() {
+        let now = now_ms();
+        let auth = auth(vec![login(1, now + 60_000), login(2, now - 1)]);
+        assert!(auth.valid(&[1; 32], now).is_some());
+        assert!(auth.valid(&[1; 32], now + 60_000).is_some() && auth.valid(&[1; 32], now + 60_001).is_none(), "nothing extends it");
+        assert!(auth.valid(&[2; 32], now).is_none() && auth.valid(&[3; 32], now).is_none());
+    }
+
+    #[tokio::test]
+    async fn what_was_opened_with_a_login_ends_when_it_runs_out_or_is_ended() {
+        use std::time::Duration;
+        let now = now_ms();
+        let auth = auth(vec![login(1, now + 150), login(2, now + 3_600_000), login(3, now + 3_600_000)]);
+        // One that is over already, or never was, is over at once.
+        tokio::time::timeout(Duration::from_millis(50), auth.ended([9; 32])).await.expect("unknown");
+        // One that runs out ends then, not before and without anyone asking.
+        assert!(tokio::time::timeout(Duration::from_millis(40), auth.ended([1; 32])).await.is_err(), "still good");
+        tokio::time::timeout(Duration::from_secs(5), auth.ended([1; 32])).await.expect("ran out");
+        // Ending another login does not end this one; ending this one does.
+        let waiting = auth.ended([2; 32]);
+        tokio::pin!(waiting);
+        auth.end_logins(|login| login.token_hash != [3; 32]);
+        assert!(tokio::time::timeout(Duration::from_millis(40), &mut waiting).await.is_err());
+        auth.end_logins(|login| login.token_hash != [2; 32]);
+        tokio::time::timeout(Duration::from_secs(5), waiting).await.expect("ended");
     }
 
     #[test]

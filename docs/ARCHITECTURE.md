@@ -965,10 +965,12 @@ site and each tab holds one. Real deployments are behind HTTPS.
 
 A stream outlives the request that opened it, so the check made on that
 request is not enough: a stream belongs to the sign-in it was opened with
-and waits, next to its work, for that sign-in to end (`Auth::ended`).
-Signing out, "sign out everywhere else" and removing a passkey therefore
-also stop what a browser was still receiving — which is the point of doing
-them when a device is lost. The same holds for a voice conversation.
+and waits, next to its work, for that sign-in to be over (`Auth::ended`):
+ended on purpose, or run out. Signing out, "sign out everywhere else" and
+removing a passkey therefore also stop what a browser was still receiving
+— which is the point of doing them when a device is lost — and a stream
+does not outlast the four hours of its sign-in by staying open. The same
+holds for a voice conversation.
 
 **Live voice travels the same way** (see *Live voice* below): an event
 stream, uploads and downloads on the page's own connection. Only the worker
@@ -988,6 +990,48 @@ prints; `shepherd token` makes one later, for a new device. A sign-in is a
 random token in an `HttpOnly`, `SameSite=Strict` cookie of which only the
 hash is stored, and every request that changes something must carry this
 site's `Origin`.
+
+**A sign-in lasts four hours, and work goes on across the end of one.**
+
+- *On the server it is one rule.* A sign-in is good from the passkey until
+  `LOGIN_TTL_MS` later, and nothing extends it: not being used, not a
+  stream that stays open. What a stolen cookie is worth is bounded by
+  time, not by how long its owner keeps working — which a sliding expiry
+  cannot say of someone who works all day. `Auth::valid` is the one place
+  that decides whether a sign-in is good, for requests and streams alike.
+  The lifetime is applied to the sign-ins the server already has when it
+  starts (`store::login_all`), so shortening it later shortens those too.
+- *Carrying on is signing in.* There is no "renew": the passkey makes a
+  new sign-in, with a new cookie, and it takes the place of the one the
+  browser had (`Auth::sign_in`). One ceremony, one endpoint, one kind of
+  sign-in to reason about; a cookie that was replaced is worth nothing.
+  The answer to `GET /api/auth/state` says how much longer the sign-in
+  lasts — as a duration, because the browser's clock need not be ours.
+- *The page keeps what the person was doing* (`store.ts`, sign-in
+  lifecycle). When the time is up — by its own timer, by a look at the
+  clock after the machine slept, or because the server refused a request
+  at that time — the app is not replaced by the sign-in page. It stays as
+  it is, with a small prompt that is not modal: a sentence being typed
+  can be finished. Live updates and polling stop; nothing is cleared.
+- *Requests wait, in one place* (`send` in `api.ts`, through which every
+  request goes). A request that changes something is something the person
+  did: it waits for the passkey and then happens. A request that ran into
+  the end (a 401) waits and is made once more. A request that only reads
+  and was started while waiting fails at once, because pages refresh on
+  timers and those must not pile up behind a prompt nobody is looking at.
+  So the set of waiting requests is bounded by what one person does.
+- *Running out is not being signed out.* The page tells them apart by the
+  time: a refusal before its sign-in was due to end means the sign-in was
+  ended on purpose (from another browser, or its passkey was removed),
+  and then the app does go away and what it held is cleared. The server
+  need not remember sign-ins that are over to say which it was.
+- *Tabs share the cookie*, so a passkey shown in one is a sign-in for all:
+  it is announced on a `BroadcastChannel`, and a tab that comes back to
+  the foreground looks for itself.
+
+What it costs: the passkey is asked for a few times in a working day, and
+a voice conversation that spans the end is cut and has to be started
+again.
 
 **A ceremony in progress is kept by the browser, not by the server.**
 Between the start of a sign-in and its finish the server would have to
@@ -1649,6 +1693,18 @@ restores.
   it.
 - **A table of sign-ins in progress.** For the same reason: whoever can
   fill it decides whose sign-in survives.
+- **A sign-in that lasts as long as it is used.** It was thirty days from
+  the last request, so in practice for ever: whoever got hold of a cookie
+  kept the server for as long as its owner kept working. A fixed four
+  hours costs a passkey touch now and then — made cheap by not losing
+  anything over it.
+- **Renewing a sign-in before it ends, or a second, longer-lived token to
+  renew it with.** Either is a credential that does what the passkey
+  does, without the passkey. The prompt comes when the time is up; work
+  waits for it rather than being lost to it.
+- **A modal sign-in dialog, or the sign-in page, when a sign-in runs
+  out.** Both take the screen and the keyboard from someone in the middle
+  of something, for an event they did not cause.
 - **Asking for the passkey again before adding or removing one.** It would
   make a stolen sign-in worth less — if a sign-in were not already a shell:
   it can start an agent on the server's own worker, and that agent can run

@@ -1,8 +1,9 @@
-// Sign-in and first-time registration.
+// Sign-in and first-time registration, and signing in again when a sign-in
+// ran out under someone who was working.
 
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { errorMessage } from '../api';
-import { start, useStore } from '../store';
+import { continueSignIn, signOut, start, useStore } from '../store';
 import { Banner, Button, Field } from '../ui';
 import { passkeysSupported, registerWithToken, signIn } from '../webauthn';
 
@@ -86,6 +87,58 @@ export function Auth() {
         )}
         {error && <Banner kind="error">{error}</Banner>}
       </div>
+    </div>
+  );
+}
+
+/**
+ * The sign-in ran out while the app was open. A small prompt on top of the
+ * app, which stays as it was: nothing is covered or cleared, a text being
+ * written can be finished, and whatever is done meanwhile happens once the
+ * passkey has been shown.
+ *
+ * Not a modal dialog on purpose: it must not take the keyboard away from
+ * someone in the middle of a sentence.
+ */
+export function SignInAgain() {
+  const ended = useStore((s) => s.signInEnded);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const button = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    setError('');
+    // The keyboard goes to the prompt only when it was nowhere else.
+    if (ended && (!document.activeElement || document.activeElement === document.body)) button.current?.querySelector('button')?.focus();
+  }, [ended]);
+  if (!ended) return null;
+
+  const again = async () => {
+    setBusy(true);
+    setError('');
+    try {
+      await continueSignIn();
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="sign-in-again" role="dialog" aria-label="Sign in again">
+      <div className="sign-in-again-text">
+        <strong>Your sign-in has ended</strong>
+        <span className="muted">Everything is as you left it. Use your passkey to carry on.</span>
+      </div>
+      <div className="sign-in-again-actions" ref={button}>
+        <Button variant="filled" icon="key" busy={busy} onClick={() => void again()}>
+          Continue
+        </Button>
+        <button type="button" className="link" onClick={() => void signOut()}>
+          Sign out
+        </button>
+      </div>
+      {error && <Banner kind="error">{error}</Banner>}
     </div>
   );
 }
