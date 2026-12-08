@@ -40,6 +40,11 @@ const SHIPPED: &[Shipped] = &[
         body: include_str!("../../../docs/guide/dev-containers.md"),
     },
     Shipped {
+        name: "port-forwarding",
+        description: "How a port of a worker's machine is opened as localhost on another machine, with a worker or the forwarding script; use it when the user wants to look at what runs on a worker.",
+        body: include_str!("../../../docs/guide/port-forwarding.md"),
+    },
+    Shipped {
         name: "projects",
         description: "What projects are and how to add, change or remove one; use it when the user asks about projects or wants one added.",
         body: include_str!("../../../docs/guide/projects.md"),

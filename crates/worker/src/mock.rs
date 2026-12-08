@@ -28,7 +28,10 @@
 //! `what needs me`, `stop <session>`, `diff <session>`,
 //! `approve <session>: <request id>`, `use skill <name>`, `list routines`,
 //! `routine <name> in <project> at <cron schedule>: <prompt>`,
-//! `remove routine <name>`, and `show instructions` (what it was told to be).
+//! `remove routine <name>`, `list forwards`,
+//! `forward port <port> of <worker> to <machine> [as <port there>]`,
+//! `stop forwarding port <port> of <worker>`, and `show instructions` (what
+//! it was told to be).
 
 use crate::backend::{BackendEvent, EventSink, Picture, ToolHost};
 use serde_json::{Value, json};
@@ -353,7 +356,7 @@ fn parse_instruction(prompt: &str) -> Instruction {
     if lower.starts_with("archive ") {
         return Instruction::Tool("archive_sessions", json!({"session_ids": [text[8..].trim()]}));
     }
-    if lower.starts_with("stop ") {
+    if lower.starts_with("stop ") && !lower.starts_with("stop forwarding port ") {
         return Instruction::Tool("stop_session", json!({"session_id": text[5..].trim()}));
     }
     if lower.contains("list routines") {
@@ -372,6 +375,30 @@ fn parse_instruction(prompt: &str) -> Instruction {
             "save_routine",
             json!({"name": name.trim(), "project": project.trim(), "schedule": schedule.trim(), "prompt": prompt.trim()}),
         );
+    }
+    if lower.contains("list forwards") {
+        return Instruction::Tool("list_forwards", json!({}));
+    }
+    // `forward port <port> of <worker> to <machine> [as <port there>]`
+    if lower.starts_with("forward port ")
+        && let Some((port, rest)) = text[13..].split_once(" of ")
+        && let Some((worker, to)) = rest.split_once(" to ")
+        && let Ok(port) = port.trim().parse::<u64>()
+    {
+        let mut args = json!({"worker": worker.trim(), "port": port, "to": to.trim()});
+        if let Some((to, there)) = to.split_once(" as ")
+            && let Ok(there) = there.trim().parse::<u64>()
+        {
+            args["to"] = json!(to.trim());
+            args["local_port"] = json!(there);
+        }
+        return Instruction::Tool("forward_port", args);
+    }
+    if lower.starts_with("stop forwarding port ")
+        && let Some((port, worker)) = text[21..].split_once(" of ")
+        && let Ok(port) = port.trim().parse::<u64>()
+    {
+        return Instruction::Tool("forward_port", json!({"worker": worker.trim(), "port": port, "remove": true}));
     }
     if lower.contains("list workers") {
         return Instruction::Tool("list_workers", json!({}));
@@ -694,6 +721,19 @@ mod tests {
         );
         assert_eq!(parse_instruction("remove routine Nightly"), Instruction::Tool("save_routine", json!({"name": "nightly", "delete": true})));
         assert_eq!(parse_instruction("list routines"), Instruction::Tool("list_routines", json!({})));
+        assert_eq!(parse_instruction("list forwards"), Instruction::Tool("list_forwards", json!({})));
+        assert_eq!(
+            parse_instruction("forward port 5173 of Build box to Work laptop as 8080"),
+            Instruction::Tool("forward_port", json!({"worker": "Build box", "port": 5173, "to": "Work laptop", "local_port": 8080}))
+        );
+        assert_eq!(
+            parse_instruction("forward port 3000 of This server to laptop"),
+            Instruction::Tool("forward_port", json!({"worker": "This server", "port": 3000, "to": "laptop"}))
+        );
+        assert_eq!(
+            parse_instruction("stop forwarding port 3000 of This server"),
+            Instruction::Tool("forward_port", json!({"worker": "This server", "port": 3000, "remove": true}))
+        );
         assert_eq!(parse_instruction("hello"), Instruction::Unknown);
     }
 }

@@ -250,6 +250,7 @@ async fn worker_socket(mut socket: WebSocket, peer: String) {
     }
     shepherd_protocol::info!("worker {worker_id} connected from {peer}");
     hub.join_projects(&worker_id, projects);
+    app().forwards.worker_attached(&worker_id);
 
     let (mut sink, mut stream) = socket.split();
     let mut ping = tokio::time::interval(PING_EVERY);
@@ -267,13 +268,14 @@ async fn worker_socket(mut socket: WebSocket, peer: String) {
                     Some(ToServer::Leave) => {
                         // Uninstalled on its machine: nothing left to tell it.
                         if hub.remove_worker(&worker_id, false).await.is_ok() {
+                            app().forwards.worker_removed(&worker_id).await;
                             shepherd_protocol::info!("worker {worker_id} was uninstalled on its machine");
                             let detail = worker_id.clone();
                             hub.db.write_behind(move |c| store::audit(c, &detail, "worker.left", ""), |_| {});
                         }
                         break;
                     }
-                    Some(message) => hub.on_worker_message(&worker_id, message),
+                    Some(message) => crate::forward::from_worker(&worker_id, message),
                     None => shepherd_protocol::debug!("unreadable message from worker {worker_id}"),
                 }
             }
@@ -292,6 +294,8 @@ async fn worker_socket(mut socket: WebSocket, peer: String) {
             }
         }
     }
-    hub.detach_worker(&worker_id, generation);
+    if hub.detach_worker(&worker_id, generation) {
+        app().forwards.worker_detached(&worker_id);
+    }
     shepherd_protocol::info!("worker {worker_id} disconnected");
 }

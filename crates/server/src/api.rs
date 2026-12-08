@@ -30,6 +30,7 @@ async fn bootstrap(_req: &mut Request) -> Api {
         "workers": app.hub.workers(),
         "projects": app.hub.projects(),
         "routines": app.routines.views(),
+        "forwarding": app.forwards.snapshot(),
         "timezone": crate::routines::zone_name(),
         "sessions": app.hub.sessions(),
         "voice": app.voice.status(),
@@ -585,6 +586,7 @@ async fn remove_worker(req: &mut Request) -> Api {
     let id = known_worker(req)?;
     let hub = &app().hub;
     let uninstalling = hub.remove_worker(&id, true).await?;
+    app().forwards.worker_removed(&id).await;
     let detail = format!("{id}{}", if uninstalling { " (uninstalling)" } else { " (offline: uninstalls when it connects)" });
     hub.db.write_behind(move |c| store::audit(c, "owner", "worker.removed", &detail), |_| {});
     Ok(json!({"ok": true, "uninstalling": uninstalling}))

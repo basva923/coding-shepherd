@@ -8,6 +8,7 @@ mod cbor;
 mod cron;
 mod db;
 mod files;
+mod forward;
 mod guard;
 mod http;
 mod hub;
@@ -230,6 +231,10 @@ fn router() -> Router {
         .push(Router::with_path("workers/enroll").post(api::enroll_handler))
         .push(Router::with_path("join-keys").get(api::join_keys_handler).post(api::create_join_key_handler))
         .push(Router::with_path("join-keys/{id}").delete(api::revoke_join_key_handler))
+        .push(Router::with_path("forwards").get(forward::list_handler).post(forward::create_handler))
+        .push(Router::with_path("forwards/{id}").delete(forward::remove_handler))
+        .push(Router::with_path("forwarders").post(forward::add_forwarder_handler))
+        .push(Router::with_path("forwarders/{id}").delete(forward::remove_forwarder_handler))
         .push(Router::with_path("update").get(update::status_handler))
         .push(Router::with_path("update/check").post(update::check_handler))
         .push(Router::with_path("update/install").post(update::install_handler))
@@ -279,6 +284,11 @@ fn router() -> Router {
         .hoop(security_headers)
         .push(api)
         .push(Router::with_path("join.sh").get(install::join_script_handler))
+        // The forwarding script and its link: a program, not a page, which
+        // proves itself with a code or a token (see `forward.rs`).
+        .push(Router::with_path("forward.py").get(forward::script_handler))
+        .push(Router::with_path("forward/enroll").post(forward::enroll_handler))
+        .push(Router::with_path("forward/ws").goal(forward::socket_handler))
         .push(Router::with_path("dl/worker/{target}").get(install::download_handler).push(Router::with_path("manifest").get(install::manifest_handler)))
         .push(Router::with_path("{**path}").get(assets::handler))
 }
@@ -313,6 +323,7 @@ async fn serve(options: HashMap<String, String>) -> Result<(), String> {
         })
         .await?;
     let (stored_settings, stored_skills, stored_routines) = db.read(|c| Ok((settings::load(c)?, store::skill_all(c)?, store::routine_all(c)?))).await?;
+    let (stored_forwards, stored_forwarders) = db.read(|c| Ok((store::forward_all(c)?, store::forwarder_all(c)?))).await?;
     // Also makes the stored proxy settings those of this process.
     let settings = settings::SettingsStore::new(stored_settings);
 
@@ -330,6 +341,7 @@ async fn serve(options: HashMap<String, String>) -> Result<(), String> {
         settings,
         skills: skills::Skills::new(stored_skills),
         routines: routines::Routines::new(stored_routines),
+        forwards: forward::Forwards::new(stored_forwards, stored_forwarders),
     });
 
     orchestrator::start_local_worker(&hub, data_dir.join("worker"), mock);

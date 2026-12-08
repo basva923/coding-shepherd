@@ -2,7 +2,8 @@
 // machine has one worker; the folders its agents work in are its projects.
 // Add a machine with a one-line command, or hand out a join key so
 // containers add themselves; sign its agents in; rename, refresh or
-// uninstall it.
+// uninstall it. And port forwarding: a port of one machine as localhost on
+// another (Forwarding.tsx).
 
 import { useEffect, useRef, useState } from 'react';
 import { api, errorMessage } from '../api';
@@ -10,28 +11,9 @@ import { agentLabel, copyText, timeAgo, useNow } from '../lib';
 import { attempt, notify, useStore } from '../store';
 import type { BackendInfo, JoinKey, LoginPrompt, Worker } from '../types';
 import { Banner, Button, Dialog, Field, FieldGroup, Icon, IconButton, Segmented, Spinner } from '../ui';
+import { Copyable } from './Copyable';
+import { Forwarding } from './Forwarding';
 import { AddProject } from './Projects';
-
-function Copyable({ text, label }: { text: string; label: string }) {
-  const [copied, setCopied] = useState(false);
-  return (
-    <div className="command">
-      <pre>{text}</pre>
-      <IconButton
-        icon={copied ? 'check' : 'copy'}
-        label={`Copy ${label}`}
-        onClick={async () => {
-          if (await copyText(text)) {
-            setCopied(true);
-            setTimeout(() => setCopied(false), 1500);
-          } else {
-            notify('warn', 'Copy failed — select the text and copy it by hand.');
-          }
-        }}
-      />
-    </div>
-  );
-}
 
 /** One machine, added by hand with a command that works once. */
 function AddOnce({ onClose, onAddProject }: { onClose: () => void; onAddProject: (workerId: string) => void }) {
@@ -532,6 +514,7 @@ export function Workers() {
         {list.map((worker) => (
           <WorkerCard key={worker.id} worker={worker} onAddProject={setProjectFor} />
         ))}
+        <Forwarding />
         <JoinKeys keys={keys} reload={loadKeys} />
       </div>
       {adding && <AddWorker onClose={() => setAdding(false)} onKeyCreated={loadKeys} onAddProject={setProjectFor} />}

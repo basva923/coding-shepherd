@@ -6,6 +6,26 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-08
+
+### Added
+
+- **Port forwarding: open what an agent built, on your own computer.** A
+  program that listens on a worker's machine — the app a session just
+  started on port 3000 — becomes `http://localhost:3000` on another of
+  your machines. Under **Workers → Port forwarding**, choose the worker,
+  the port and where to forward it to; or ask Shepherd ("forward port 3000
+  of the build box to my laptop"). Nothing is exposed to anyone: the
+  connection travels over the links your machines already have with the
+  server, and both ends only touch their own localhost.
+- **Two ways to receive a port.** A worker on your laptop, or — where you
+  cannot install one, such as a company laptop — a small Python script:
+  **Add a computer without a worker** gives you one file to download and
+  one command to run. It needs Python 3.8 and nothing else, only listens
+  on that computer's localhost, and runs no agents or commands. Removing
+  the computer on the Workers page cuts it off.
+- A new guide, *Port forwarding*, which Shepherd knows too.
+
 ## [0.14.0] - 2026-12-07
 
 ### Changed

@@ -362,6 +362,32 @@ const SCHEMA: &[&str] = &[
     ALTER TABLE sessions ADD COLUMN news_seq INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE sessions ADD COLUMN spoke INTEGER NOT NULL DEFAULT 0;
     ",
+    // v11: port forwarding. A forward is a port of a worker's machine that
+    // another machine listens for on its own localhost: another worker, or
+    // a forwarder — the forwarding script, known by the hash of its token
+    // (and, until it traded it in, by the hash of its one-time code). One
+    // port of a machine is listened for once.
+    "
+    CREATE TABLE forwarders (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        token_hash BLOB,
+        code_hash BLOB,
+        code_expires_at INTEGER,
+        created_at INTEGER NOT NULL,
+        last_seen_at INTEGER
+    );
+    CREATE TABLE forwards (
+        id TEXT PRIMARY KEY,
+        worker_id TEXT NOT NULL,
+        port INTEGER NOT NULL,
+        to_kind TEXT NOT NULL,
+        to_id TEXT NOT NULL,
+        local_port INTEGER NOT NULL,
+        created_at INTEGER NOT NULL,
+        UNIQUE (to_kind, to_id, local_port)
+    );
+    ",
 ];
 
 pub struct Db {

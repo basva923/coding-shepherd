@@ -14,6 +14,7 @@ this file in the same commit.
                            │          audit log, settings, skills, routines, what was spent
                            ├─ hub: live state of workers, projects and sessions
                            ├─ routines: sessions started on a schedule
+                           ├─ forwards: ports of workers as localhost elsewhere
                            ├─ voice: speech-to-text / text-to-speech on CPU, and
                            │         the spoken conversation with a session
                            ├─ built-in worker ── Shepherd (the orchestrator) + local sessions
@@ -25,6 +26,7 @@ this file in the same commit.
    │  (stream-JSON), a scripted mock
    ├─ confined file access, git diffs and worktrees
    ├─ commands of the user's own, run in a session's folder
+   ├─ forwarded ports: listening on localhost, or connecting to it
    └─ self-update from its server; agents updated by their own CLI
 ```
 
@@ -43,9 +45,9 @@ Three nouns carry the model, and each is owned in one place:
 
 | Part | Role |
 | --- | --- |
-| `crates/protocol` | Wire messages between server and workers, the backend-neutral event model, and small shared helpers (encoding, ids, Ed25519 signing, logging, proxy rules). |
+| `crates/protocol` | Wire messages between server and workers, the backend-neutral event model, the frames of forwarded connections, and small shared helpers (encoding, ids, Ed25519 signing, logging, proxy rules). |
 | `crates/worker` | The worker: session actors, backends, file access, git, the link to the server, self-update, and the `shepherd-worker` command. Also embedded in the server as the built-in worker. |
-| `crates/server` | The `shepherd` command: HTTP API, live stream, SQLite storage, passkey authentication, the hub (workers, projects, sessions), the orchestrator's tools and skills, routines and their schedules, the ledger of what was spent, settings, worker distribution, updates, live voice, the embedded UI. |
+| `crates/server` | The `shepherd` command: HTTP API, live stream, SQLite storage, passkey authentication, the hub (workers, projects, sessions), the orchestrator's tools and skills, routines and their schedules, the ledger of what was spent, port forwarding and its script, settings, worker distribution, updates, live voice, the embedded UI. |
 | `crates/voice` | On-device speech-to-text and text-to-speech. |
 | `web/` | The React UI (Vite + TypeScript; React is the only runtime dependency, plus Mermaid, loaded only to draw a diagram). |
 | `e2e/` | Playwright tests of the UI. |
@@ -1296,6 +1298,95 @@ is small, rejected attempts are logged at a limited rate, and messages
 after it are capped — workers batch their events by size to stay under the
 cap.
 
+## Port forwarding
+
+An agent on a server somewhere starts the application it built; its owner
+wants to click through it in the browser on their laptop. A **forward**
+makes a port of a worker's machine `localhost:<port>` on another machine
+(`protocol/forward.rs`, `worker/forward.rs`, `server/forward.rs`).
+
+- **Localhost on both ends, and nothing in between to reach.** The machine
+  that listens binds `127.0.0.1` (and `::1`); the worker at the far end
+  connects to its own `127.0.0.1`. No port is opened on any network, no
+  address is handed out, and the application is never served under the
+  server's own origin (see *Decisions that said no*).
+- **A forward is a row; where a connection leads is the row's to say.**
+  `forwards`: this port of this worker, on that port of that machine. Only
+  the owner makes one — signed in, or through Shepherd when they ask
+  (`forward_port` waits for the user during an automatic turn, like
+  everything that outlasts one). The machine that listens accepts a
+  connection and names the *forward* it came in on; the server looks up
+  the worker and the port. A listener can therefore open connections for
+  its own forwards and nothing else, and has no way to name a destination.
+- **The far end is a port number.** There is no host in a forward, and a
+  worker only ever connects to itself: a forward is a way to look at what
+  runs on a machine, not a way into the network that machine is on.
+- **Two kinds of machine listen.** Another *worker* — its link is
+  authenticated both ways already. Or a *forwarder*: the forwarding script
+  (`server/forward/shepherd-forward.py`, handed out at `/forward.py`), for
+  a laptop on which a worker binary cannot be installed. It is one file of
+  Python with no dependencies, and it can do one thing: listen for the
+  forwards the owner gave it. It never dials, runs or reads anything, so
+  the laptop exposes nothing of itself.
+- **The script proves itself with a token, got for a code.** The owner
+  adds a forwarder by name and gets a command with a one-time code (160
+  bits, 15 minutes), as for a worker. The script trades it
+  (`POST /forward/enroll`) for a token it keeps in a file only its user can
+  read; the server keeps the hash. A long-lived secret is thus never on a
+  screen, in a shell history or in an address. Python's standard library
+  has no signatures, so unlike a worker the script cannot prove itself
+  with a key pair: its link is TLS (the script refuses a plain `http://`
+  server that is not on its own machine) and a bearer token. What that
+  token is worth is the ports forwarded to that one computer, for as long
+  as they are — which is why a forwarder is not a worker, and its token
+  opens nothing in the API. Removing the forwarder drops its link at once.
+- **Who it is, is settled before there is a socket.** The script's link
+  (`GET /forward/ws`) carries the token in the request that opens it, so a
+  stranger is answered `401` and never holds a socket that waits for a
+  first word (compare the worker link, which needs places for those). A
+  page is turned away by its `Origin`, as on the worker link.
+- **The bytes travel over the links there are.** A connection is a
+  *stream* of small frames (`Frame`: `open`, `dial`, `data`, `credit`,
+  `eof`, `close`) inside a worker's link, or the script's. No second
+  connection per forwarded one: that would be a new endpoint to guard, a
+  TLS handshake per request of a page, and nothing the built-in worker —
+  which has no socket at all — could use. Files and pictures already cross
+  the link in parts; this is the same road.
+- **Flow control is end to end, and the server counts along.** Each end
+  may have sent 256 kB of a stream that the other has not confirmed
+  writing to its socket (`credit`). A download faster than its reader
+  waits at its source, and neither the links nor the server queue more
+  than a window per stream — which is what makes it safe to share a link
+  with session events: a part is at most 32 kB, and a stream can never
+  put more than its window in front of them. The server holds every
+  stream to its window itself (`Stream::admit`): an end that sends beyond
+  it, or parts larger than a part, loses the stream. Confirmations of
+  nothing are dropped, so no frame that is free to send can pile up for
+  the other end. Streams are counted per listener.
+- **The two directions do not wait for each other**, as in TCP: a worker
+  (and the script) carries each stream as a reader and a writer side by
+  side, and passes on a half-close. A stream that ended in good order is
+  closed *after* the bytes still queued for it; one that failed, at once.
+- **Listening is reported, not assumed.** The server tells a listener all
+  its forwards whenever they change and whenever it connects (`listen`),
+  and the listener says for each whether it listens or why not (the port
+  is taken). That state belongs to a connection: when the machine goes
+  away the forward is `offline`, and its streams are ended at the other
+  end.
+- **A stream is named by the listener**, with enough random bits that two
+  never pick the same; the server answers for a stream only to the two
+  machines that are its ends, so a name that leaked is of no use to a
+  third.
+- **What it does not protect against** is the machine that listens: a
+  forwarded port is a local port, open to every program and user there,
+  and to pages in its browser as any development server is. And the server
+  relays the bytes in the clear, as it does everything else that passes
+  it.
+
+Cost: a megabyte through a forward is a megabyte and a third on the link
+(base64 in JSON, as for files) and two copies in the server. Through the
+script, 8 MB of a page arrive in about a tenth of a second on one machine.
+
 ## Proxies
 
 `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY` are understood everywhere
@@ -1635,6 +1726,34 @@ restores.
   compacted or typed in a terminal. A fork in the wrong place looks
   exactly like one in the right place. A message is found by its name, or
   the fork is refused.
+
+- **Serving a worker's application through the server**, at a path or a
+  sub-domain of it. One click and no listener on the laptop — and the
+  application an agent wrote from a stranger's repository would run as a
+  page of the origin that holds the owner's sign-in, or next to it under a
+  wildcard certificate and DNS the owner has to set up, with every
+  absolute path in the application rewritten. `localhost` is what a
+  development server expects to be, and it is nobody else's.
+- **A connection of its own for every forwarded connection.** Each end
+  dialling the server again per connection gives raw sockets, the kernel's
+  own flow control and no shared link. It is also a second public endpoint
+  with tickets to hand out and guard, a TLS handshake for every request a
+  page makes, and it does not exist for the built-in worker, which has no
+  socket. A window per stream on the link that is there costs forty lines
+  on each side.
+- **A forwarding script that is a small worker.** One kind of machine
+  would be simpler to explain. But a worker proves itself with a key pair
+  the standard library of Python cannot make, runs agents, and takes
+  orders to connect to its own ports. The script on a company laptop
+  should be something its owner can read in ten minutes and that cannot
+  be asked to do anything but listen.
+- **Forwarding to any host a worker can reach.** `host:port` instead of a
+  port would also reach the database next to the worker — and make every
+  worker a way into its network for whoever holds a forwarder's token.
+- **Letting a session forward a port.** The agent knows which port it
+  started something on, and could offer it. It also runs code from the
+  repository it works on; what gets a listener on the owner's laptop is
+  the owner's decision, made on a page or said to Shepherd.
 
 - **A terminal in the browser.** The obvious way to "run something in the
   session's folder": a pseudo-terminal on the worker and a terminal emulator

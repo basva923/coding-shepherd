@@ -14,6 +14,7 @@
 //!   is kept verbatim as [`kind::RAW`] so the trace stays complete.
 
 pub mod enc;
+pub mod forward;
 pub mod image;
 pub mod log;
 pub mod proxy;
@@ -464,6 +465,10 @@ pub enum ToServer {
     /// The worker was uninstalled on its machine: forget it. (The other
     /// direction is [`ToWorker::Uninstall`].)
     Leave,
+    /// About a forwarded connection this worker is an end of (see [`forward`]).
+    Forward {
+        frame: forward::Frame,
+    },
     Pong,
 }
 
@@ -620,6 +625,12 @@ pub enum ToWorker {
     Request {
         id: u64,
         req: Request,
+    },
+    /// About port forwarding: the forwards this worker listens for, a port
+    /// of its machine to connect to, the bytes of a connection (see
+    /// [`forward`]).
+    Forward {
+        frame: forward::Frame,
     },
     Ping,
 }

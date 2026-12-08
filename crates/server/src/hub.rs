@@ -390,13 +390,14 @@ impl Hub {
         (generation, resume)
     }
 
-    pub fn detach_worker(&self, worker_id: &str, generation: u64) {
+    /// Returns whether this was still the worker's connection.
+    pub fn detach_worker(&self, worker_id: &str, generation: u64) -> bool {
         {
             let mut workers = self.workers.write().unwrap();
-            let Some(entry) = workers.get_mut(worker_id) else { return };
+            let Some(entry) = workers.get_mut(worker_id) else { return false };
             // A newer connection may already have replaced this one.
             if entry.conn.as_ref().is_none_or(|c| c.generation != generation) {
-                return;
+                return false;
             }
             entry.conn = None;
             entry.row.last_seen_at = Some(now_ms());
@@ -404,6 +405,7 @@ impl Hub {
         // Calls in flight will never be answered.
         self.pending.lock().unwrap().retain(|_, (owner, _)| owner != worker_id);
         self.publish_worker(worker_id);
+        true
     }
 
     pub async fn rename_worker(&self, id: &str, name: &str) -> Result<(), String> {
@@ -632,6 +634,12 @@ impl Hub {
         conn.tx.send(message).map_err(|_| format!("worker \"{}\" is offline", entry.row.name))
     }
 
+    /// Say something about a forwarded connection to a worker that is an
+    /// end of it (see `forward.rs`).
+    pub fn forward_to_worker(&self, worker_id: &str, frame: shepherd_protocol::forward::Frame) -> Result<(), String> {
+        self.send_to_worker(worker_id, ToWorker::Forward { frame })
+    }
+
     /// Call a worker and wait for its reply.
     pub async fn request(&self, worker_id: &str, req: Request, timeout: Duration) -> Result<Value, String> {
         let id = self.next_request.fetch_add(1, Ordering::Relaxed);
@@ -698,8 +706,9 @@ impl Hub {
                     self.adopt(worker_id, conversations);
                 }
             }
-            // Leaving is handled by the link, which then ends (see `ws.rs`).
-            ToServer::Pong | ToServer::Leave | ToServer::Enroll { .. } | ToServer::Auth { .. } => {}
+            // Leaving is handled by the link, which then ends (see `ws.rs`),
+            // and forwarded connections never get here (`forward::from_worker`).
+            ToServer::Pong | ToServer::Leave | ToServer::Enroll { .. } | ToServer::Auth { .. } | ToServer::Forward { .. } => {}
         }
     }
 
@@ -1184,7 +1193,7 @@ impl Hub {
     /// Whether a session's worker is new enough for something that workers
     /// learned at version `since`; a worker updates itself, so it is a
     /// matter of a moment.
-    fn worker_can(&self, worker_id: &str, since: &str, what: &str) -> Result<(), String> {
+    pub fn worker_can(&self, worker_id: &str, since: &str, what: &str) -> Result<(), String> {
         let worker = self.worker(worker_id).ok_or("that worker no longer exists")?;
         if worker.online && shepherd_worker::update::is_newer(since, &worker.info.version) {
             return Err(format!("worker \"{}\" runs an older version that cannot {what} yet; it updates itself when idle", worker.name));

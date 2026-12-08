@@ -43,9 +43,9 @@ here has an end-to-end test (named in brackets; `smoke` is
   read, changed, switched off and put back, and you can write your own
   [skills, smoke].
 - **It knows the product.** The guides in `docs/guide/` (workers, dev
-  containers, projects, routines) ship as skills, so Shepherd can explain
-  how to add a machine, set up a dev container, add a project or make a
-  routine [skills, unit tests in
+  containers, port forwarding, projects, routines) ship as skills, so
+  Shepherd can explain how to add a machine, set up a dev container,
+  forward a port, add a project or make a routine [skills, unit tests in
   `skills.rs`].
 - Standing instructions that always apply; changes reach conversations that
   are already open [settings, smoke].
@@ -443,6 +443,38 @@ here has an end-to-end test (named in brackets; `smoke` is
 - Workers reconnect by themselves and update themselves to their server's
   build [smoke].
 
+## Port forwarding
+
+- **Open what an agent runs on a worker as `localhost` on your own
+  computer.** A forward makes a port of a worker's machine a port of
+  another machine's `localhost`; the connection travels over the links the
+  machines already have with the server, so nothing is exposed. Made on
+  the Workers page (worker, port, machine, port there), listed with
+  whether its machine listens, and removed there [forward].
+- To **another worker** (the one on your laptop), or to **a computer
+  without a worker** that runs the forwarding script: one Python file
+  without dependencies, downloaded from the server and started once with
+  a one-time code; afterwards without arguments. It listens on that
+  computer's localhost only and runs nothing [forward].
+- The page says why a forward does not work: the port is in use on that
+  machine, the machine or the script is not connected, the worker is
+  offline. A program that is not there ends the connection [forward,
+  unit tests in `worker/forward.rs`].
+- A script reaches only the ports forwarded to its computer; its token
+  opens nothing else, a page cannot use its link, and removing the
+  computer cuts it off and stops its forwards. Removing a worker removes
+  the forwards from it and to it [forward].
+- Megabytes in both directions and many connections at once arrive as
+  sent; a connection that sends more than it may is ended by the server
+  [forward, unit tests in `server/forward.rs`].
+- Shepherd forwards a port, lists what is forwarded and stops forwarding
+  when asked — never on the say-so of a session update [forward, unit
+  tests in `orchestrator.rs`].
+- The script uses the system's HTTP proxy, refuses a server that is not
+  `https` unless it is on its own machine, and takes a certificate
+  authority of your own (`--cafile`). (Tested on Linux; the proxy and
+  certificate options are not covered by automated tests.)
+
 ## Network
 
 - Proxy support through `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY`: for the
@@ -549,7 +581,8 @@ here has an end-to-end test (named in brackets; `smoke` is
   [smoke].
 - Security log of sign-ins, rejected attempts, passkeys, enrollments, join
   keys, workers removed and uninstalled, agent sign-ins and updates, settings, skills
-  and updates [settings, smoke].
+  and updates, and of ports forwarded and the computers that forward
+  [settings, smoke].
 - Desktop notifications when a session finishes, fails or needs you
   [settings].
 

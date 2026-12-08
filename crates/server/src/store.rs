@@ -358,6 +358,114 @@ fn now() -> i64 {
 }
 
 // ---------------------------------------------------------------------------
+// port forwarding
+// ---------------------------------------------------------------------------
+
+/// A port of a worker's machine that is `localhost:<local_port>` on another
+/// machine (see `forward.rs`).
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct ForwardRow {
+    pub id: String,
+    /// The worker whose port it is.
+    pub worker_id: String,
+    pub port: u16,
+    /// Where it is listened for: `worker` or `forwarder`, and which.
+    pub to_kind: String,
+    pub to_id: String,
+    pub local_port: u16,
+    pub created_at: i64,
+}
+
+pub fn forward_all(conn: &Connection) -> Sql<Vec<ForwardRow>> {
+    conn.prepare("SELECT id, worker_id, port, to_kind, to_id, local_port, created_at FROM forwards ORDER BY created_at")?
+        .query_map([], |row| {
+            Ok(ForwardRow {
+                id: row.get(0)?,
+                worker_id: row.get(1)?,
+                port: row.get(2)?,
+                to_kind: row.get(3)?,
+                to_id: row.get(4)?,
+                local_port: row.get(5)?,
+                created_at: row.get(6)?,
+            })
+        })?
+        .collect()
+}
+
+pub fn forward_insert(conn: &Connection, f: &ForwardRow) -> Sql<()> {
+    conn.execute(
+        "INSERT INTO forwards (id, worker_id, port, to_kind, to_id, local_port, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![f.id, f.worker_id, f.port, f.to_kind, f.to_id, f.local_port, f.created_at],
+    )
+    .map(drop)
+}
+
+pub fn forward_delete(conn: &Connection, id: &str) -> Sql<()> {
+    conn.execute("DELETE FROM forwards WHERE id = ?1", [id]).map(drop)
+}
+
+/// A machine that only forwards ports: the forwarding script, somewhere a
+/// worker cannot be installed. It proves who it is with a token, of which
+/// only the hash is kept; until the script traded its one-time code for
+/// one, there is none.
+#[derive(Debug, Clone)]
+pub struct ForwarderRow {
+    pub id: String,
+    pub name: String,
+    pub token_hash: Option<Vec<u8>>,
+    /// Until when the one-time code can be used; `None` once it was.
+    pub code_expires_at: Option<i64>,
+    pub created_at: i64,
+    pub last_seen_at: Option<i64>,
+}
+
+pub fn forwarder_all(conn: &Connection) -> Sql<Vec<ForwarderRow>> {
+    conn.prepare("SELECT id, name, token_hash, code_expires_at, created_at, last_seen_at FROM forwarders ORDER BY created_at")?
+        .query_map([], |row| {
+            Ok(ForwarderRow {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                token_hash: row.get(2)?,
+                code_expires_at: row.get(3)?,
+                created_at: row.get(4)?,
+                last_seen_at: row.get(5)?,
+            })
+        })?
+        .collect()
+}
+
+/// A new forwarder, which the script becomes by presenting the code.
+pub fn forwarder_insert(conn: &Connection, id: &str, name: &str, code_hash: &[u8; 32], code_expires_at: i64) -> Sql<()> {
+    conn.execute(
+        "INSERT INTO forwarders (id, name, code_hash, code_expires_at, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![id, name, code_hash, code_expires_at, now()],
+    )
+    .map(drop)
+}
+
+/// Atomically trade a one-time code for a token: the code is gone, the
+/// token's hash is kept. Returns the forwarder it was for.
+pub fn forwarder_enroll(conn: &Connection, code_hash: &[u8; 32], token_hash: &[u8; 32]) -> Sql<Option<String>> {
+    conn.query_row(
+        "UPDATE forwarders SET token_hash = ?2, code_hash = NULL, code_expires_at = NULL
+         WHERE code_hash = ?1 AND token_hash IS NULL AND code_expires_at > ?3 RETURNING id",
+        params![code_hash, token_hash, now()],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
+pub fn forwarder_seen(conn: &Connection, id: &str, at: i64) -> Sql<()> {
+    conn.execute("UPDATE forwarders SET last_seen_at = ?2 WHERE id = ?1", params![id, at]).map(drop)
+}
+
+/// Remove a forwarder and the forwards that end at it.
+pub fn forwarder_delete(conn: &Connection, id: &str) -> Sql<()> {
+    conn.execute("DELETE FROM forwards WHERE to_kind = 'forwarder' AND to_id = ?1", [id])?;
+    conn.execute("DELETE FROM forwarders WHERE id = ?1", [id]).map(drop)
+}
+
+// ---------------------------------------------------------------------------
 // skills
 // ---------------------------------------------------------------------------
 

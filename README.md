@@ -10,7 +10,7 @@ orchestrator that manages them for you.**
 [![Release](https://img.shields.io/github/v/release/basva923/coding-shepherd?sort=semver)](https://github.com/basva923/coding-shepherd/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-[Install](#install) · [Quick start](#quick-start) · [Workers](docs/guide/workers.md) · [Projects](docs/guide/projects.md) · [Routines](docs/guide/routines.md) · [Dev containers](docs/guide/dev-containers.md) · [HTTPS](#https-and-other-devices) · [Proxies](#proxies) · [Updates](#updates) · [Voice](#voice) · [Security](#security-model) · [Development](#development)
+[Install](#install) · [Quick start](#quick-start) · [Workers](docs/guide/workers.md) · [Projects](docs/guide/projects.md) · [Routines](docs/guide/routines.md) · [Dev containers](docs/guide/dev-containers.md) · [Port forwarding](docs/guide/port-forwarding.md) · [HTTPS](#https-and-other-devices) · [Proxies](#proxies) · [Updates](#updates) · [Voice](#voice) · [Security](#security-model) · [Development](#development)
 
 </div>
 
@@ -219,6 +219,9 @@ you through them too.
   its agent in, look after it and uninstall it.
 - [Dev containers](docs/guide/dev-containers.md): containers that add
   themselves at every start, with a join key.
+- [Port forwarding](docs/guide/port-forwarding.md): open what an agent
+  runs on a worker as `localhost` on your own computer, with a worker there
+  or a small Python script.
 - [Projects](docs/guide/projects.md): the folders sessions run in.
 - [Routines](docs/guide/routines.md): prompts you keep, by hand or on a
   schedule.
@@ -376,6 +379,18 @@ the browser's microphone access needs HTTPS (or localhost). Build with
   from TLS, so a worker refuses a plain `http://` server that is not on its
   own machine unless started with `--insecure`. The link turns browsers
   away and bounds what anyone can send before signing in.
+- **Port forwarding:** a port of a worker's machine becomes `localhost` on
+  another worker, or on a computer that runs the forwarding script. Only
+  you make a forward (or Shepherd, when you ask). The bytes travel over
+  the links that exist already, through the server, so no port is opened
+  to a network anywhere: the far end connects to its own machine only,
+  never to another host, and the near end listens on `127.0.0.1` only.
+  The script joins with a single-use, 15-minute code and gets a token of
+  which the server keeps the hash; that token can open connections for
+  the ports you forwarded to that computer and nothing else, and removing
+  the computer ends it. What is forwarded is readable by the server, as
+  everything is that passes it, and reachable by every program and user
+  of the machine that listens.
 - **Join keys** are stored as hashes, shown once, never part of a URL, and
   revocable. A holder can add a worker under any name, and take the place of
   an *offline* worker that joined with the same key — that is what lets a

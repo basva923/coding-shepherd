@@ -16,7 +16,7 @@ import { ApiError, api, errorMessage, setSignInGate } from './api';
 import { signIn } from './webauthn';
 import { groups, unread } from './attention';
 import { clearReview, pruneReviews } from './review';
-import type { Bootstrap, Defaults, Delivery, Project, Routine, Session, TraceEvent, VoiceStatus, Worker } from './types';
+import type { Bootstrap, Defaults, Delivery, Forwarding, Project, Routine, Session, TraceEvent, VoiceStatus, Worker } from './types';
 
 export interface Trace {
   events: TraceEvent[];
@@ -63,6 +63,8 @@ export interface State {
   workers: Record<string, Worker>;
   projects: Record<string, Project>;
   routines: Record<string, Routine>;
+  /** Forwarded ports and the computers that only forward: always the whole list. */
+  forwarding: Forwarding;
   /** The owner's time zone: the one schedules are in, and days of spending. */
   timezone: string;
   sessions: Record<string, Session>;
@@ -88,6 +90,7 @@ let state: State = {
   workers: {},
   projects: {},
   routines: {},
+  forwarding: { forwards: [], forwarders: [] },
   timezone: 'UTC',
   sessions: {},
   traces: {},
@@ -625,6 +628,9 @@ function onMessage(raw: string) {
     case 'routine_removed':
       dropRoutine(message.id);
       break;
+    case 'forwards':
+      set({ forwarding: { forwards: message.forwards ?? [], forwarders: message.forwarders ?? [] } });
+      break;
     case 'worker_removed': {
       const { [message.id as string]: _gone, ...workers } = state.workers;
       set({ workers });
@@ -701,7 +707,7 @@ setInterval(() => {
 }, 10_000);
 
 /** Stream messages that change what a snapshot lists, and how many came. */
-const LISTED = new Set(['session', 'worker', 'worker_removed', 'project', 'project_removed', 'routine', 'routine_removed']);
+const LISTED = new Set(['session', 'worker', 'worker_removed', 'project', 'project_removed', 'routine', 'routine_removed', 'forwards']);
 let news = 0;
 
 async function resync(quiet = false) {
@@ -732,6 +738,7 @@ function applyBootstrap(boot: Bootstrap) {
     workers: Object.fromEntries(boot.workers.map((w) => [w.id, w])),
     projects: Object.fromEntries((boot.projects ?? []).map((p) => [p.id, p])),
     routines: Object.fromEntries((boot.routines ?? []).map((r) => [r.id, r])),
+    forwarding: boot.forwarding ?? { forwards: [], forwarders: [] },
     timezone: boot.timezone || 'UTC',
     sessions: Object.fromEntries(boot.sessions.map((s) => [s.id, s])),
     voice: boot.voice,
@@ -903,7 +910,7 @@ function signedOut() {
   signInEnds = Infinity;
   const waited = back;
   back = null;
-  set({ auth: 'signed-out', signInEnded: false, sessions: {}, traces: {}, workers: {}, projects: {}, routines: {}, user: null });
+  set({ auth: 'signed-out', signInEnded: false, sessions: {}, traces: {}, workers: {}, projects: {}, routines: {}, forwarding: { forwards: [], forwarders: [] }, user: null });
   waited?.reject(new Error('signed out'));
 }
 

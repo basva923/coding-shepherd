@@ -152,11 +152,11 @@ pub fn start_local_worker(hub: &Arc<Hub>, state_dir: std::path::PathBuf, mock: b
     };
     let (_generation, resume) = hub.attach_worker(row, to_worker);
     worker.connected(resume);
+    app().forwards.worker_attached(LOCAL_WORKER);
 
-    let inbound = hub.clone();
     tokio::spawn(async move {
         while let Some(message) = from_worker.recv().await {
-            inbound.on_worker_message(LOCAL_WORKER, message);
+            crate::forward::from_worker(LOCAL_WORKER, message);
         }
     });
     let dispatcher = worker.clone();
@@ -327,6 +327,20 @@ fn tool_list() -> Vec<ToolDef> {
             }),
             &["name"],
         ),
+        tool("list_forwards", true, "Ports of workers that are localhost on another of the user's machines.", json!({}), &[]),
+        tool(
+            "forward_port",
+            false,
+            "Make a port of a worker's machine localhost on another of the user's machines, to open what runs there in a browser. `remove` stops it.",
+            json!({
+                "worker": worker,
+                "port": {"type": "integer"},
+                "to": {"type": "string", "description": "Where to listen: a worker, or a machine list_forwards names."},
+                "local_port": {"type": "integer", "description": "Port there, if different."},
+                "remove": {"type": "boolean"},
+            }),
+            &["worker", "port"],
+        ),
         tool("use_skill", true, "Load a skill's instructions, by its name in your list of skills.", json!({"name": {"type": "string"}}), &["name"]),
     ]
 }
@@ -413,6 +427,8 @@ fn automatic_turn_allows(tool: &str, target: Option<&str>, about: &HashSet<Strin
         "create_project" => needs_user("Adding a project"),
         // A routine goes on starting sessions long after this turn.
         "save_routine" => needs_user("Changing a routine"),
+        // A way from one machine to another, long after this turn.
+        "forward_port" => needs_user("Forwarding a port"),
         "send_to_session" | "answer_question" | "decide_permission" | "archive_sessions" if !within => needs_user("Reaching another session"),
         _ => Ok(()),
     }
@@ -1009,6 +1025,36 @@ async fn run_tool(hub: &Arc<Hub>, caller: &str, name: &str, args: &Value) -> Res
             let project = hub.project(&saved.row.project_id).map(|p| p.name).unwrap_or_default();
             Ok(format!("Saved the routine \"{}\": {} in {project}, {when}.", saved.row.name, saved.row.schedule))
         }
+        "list_forwards" => Ok(app().forwards.describe()),
+        "forward_port" => {
+            automatic_check(None)?;
+            let forwards = &app().forwards;
+            let source = hub.resolve_worker(worker_arg(args).ok_or("missing required argument \"worker\"")?)?;
+            let port_arg = |name: &str| match args.get(name) {
+                None | Some(Value::Null) => Ok(None),
+                Some(value) => {
+                    value.as_u64().and_then(|port| u16::try_from(port).ok()).filter(|port| *port > 0).map(Some).ok_or(format!("\"{name}\" is not a port"))
+                }
+            };
+            let port = port_arg("port")?.ok_or("missing required argument \"port\"")?;
+            let to = text_arg(args, "to").map(|reference| forwards.resolve_target(reference)).transpose()?;
+            if flag(args, "remove") {
+                let forward = forwards.find(&source.id, port, to.as_ref())?;
+                forwards.remove(&forward.id, "orchestrator").await?;
+                return Ok(format!("Port {port} on {} is no longer forwarded.", source.name));
+            }
+            let to = to.ok_or("say where to with `to`: a worker, or a machine with the forwarding script")?;
+            let made = forwards.create(&source.id, port, to, port_arg("local_port")?, "orchestrator").await?;
+            Ok(format!(
+                "Port {port} on {} is http://localhost:{} on that machine{}.",
+                source.name,
+                made.row.local_port,
+                match made.state {
+                    "offline" => ", once it is connected (it is not right now)",
+                    _ => "",
+                }
+            ))
+        }
         "use_skill" => {
             let name = required(args, "name")?.to_lowercase();
             match app().skills.get(&name).filter(|skill| skill.enabled) {
@@ -1055,12 +1101,13 @@ mod tests {
                 "decide_permission",
                 "archive_sessions",
                 "follow_session",
-                "save_routine"
+                "save_routine",
+                "forward_port"
             ]
         );
         // The definitions travel with every model call: keep them lean.
         let size: usize = tools.iter().map(|t| t.description.len() + t.parameters.to_string().len()).sum();
-        assert!(size < 6800, "the tool definitions grew to {size} bytes");
+        assert!(size < 7400, "the tool definitions grew to {size} bytes");
         assert!(PROMPT.len() < 4200, "the instructions grew to {} bytes", PROMPT.len());
     }
 
@@ -1173,6 +1220,8 @@ mod tests {
         assert!(automatic_turn_allows("create_project", None, &about).is_err(), "so does reaching a folder no project had");
         assert!(automatic_turn_allows("save_routine", None, &about).is_err(), "and what would go on starting sessions by itself");
         assert!(automatic_turn_allows("list_routines", None, &about).is_ok());
+        assert!(automatic_turn_allows("forward_port", None, &about).is_err(), "nor a way from one machine to another");
+        assert!(automatic_turn_allows("list_forwards", None, &about).is_ok());
         assert!(automatic_turn_allows("send_to_session", Some("ses_b"), &about).is_err());
         assert!(automatic_turn_allows("answer_question", Some("ses_a"), &about).is_ok());
         assert!(automatic_turn_allows("answer_question", Some("ses_b"), &about).is_err());

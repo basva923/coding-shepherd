@@ -309,10 +309,44 @@ export interface Skill {
   modified: boolean;
 }
 
+/** A port of a worker's machine that is `localhost:<local_port>` on another machine. */
+export interface Forward {
+  id: string;
+  /** The worker whose port it is. */
+  worker_id: string;
+  port: number;
+  /** Where it is listened for: another worker, or a computer that runs the forwarding script. */
+  to_kind: 'worker' | 'forwarder';
+  to_id: string;
+  local_port: number;
+  created_at: number;
+  /** `offline`: the machine that listens is not connected. `error`: it says why it cannot listen. */
+  state: 'listening' | 'starting' | 'offline' | 'error';
+  error?: string;
+}
+
+/** A computer that only forwards ports: it runs the forwarding script instead of a worker. */
+export interface Forwarder {
+  id: string;
+  name: string;
+  online: boolean;
+  /** Whether the script ever ran with its one-time code (valid until `code_expires_at`). */
+  enrolled: boolean;
+  code_expires_at: number | null;
+  created_at: number;
+  last_seen_at: number | null;
+}
+
+export interface Forwarding {
+  forwards: Forward[];
+  forwarders: Forwarder[];
+}
+
 export interface Bootstrap {
   user: { id: string; name: string } | null;
   workers: Worker[];
   projects: Project[];
+  forwarding?: Forwarding;
   routines?: Routine[];
   /** The time zone schedules are in. */
   timezone?: string;

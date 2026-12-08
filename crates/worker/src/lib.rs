@@ -17,6 +17,7 @@ pub mod config;
 pub mod copilot;
 pub mod diff;
 pub mod external;
+pub mod forward;
 pub mod fs;
 pub mod git;
 pub mod install;
@@ -101,6 +102,8 @@ pub struct Shared {
     /// looked for in these.
     projects: Mutex<Vec<PathBuf>>,
     out: mpsc::UnboundedSender<ToServer>,
+    /// This machine's end of forwarded ports.
+    pub(crate) forwarding: Arc<forward::Forwarding>,
     connected: AtomicBool,
     sessions: Mutex<HashMap<String, mpsc::UnboundedSender<Cmd>>>,
     /// Highest seq the server reported per session at the last handshake.
@@ -379,6 +382,7 @@ impl Worker {
             claude: claude::ClaudeHub::new(),
             allowed_roots,
             projects: Mutex::new(Vec::new()),
+            forwarding: forward::Forwarding::new(out.clone()),
             out,
             connected: AtomicBool::new(false),
             sessions: Mutex::new(HashMap::new()),
@@ -471,6 +475,7 @@ impl Worker {
     pub fn connected(self: &Arc<Self>, resume: HashMap<String, u64>) {
         *self.shared.known_seq.lock().unwrap() = resume.clone();
         self.shared.connected.store(true, Ordering::SeqCst);
+        self.shared.forwarding.connected();
         // Conversations the server did not take on the last connection are
         // offered again.
         self.shared.announced.lock().unwrap().clear();
@@ -496,6 +501,7 @@ impl Worker {
     /// Call when the link drops.
     pub fn disconnected(&self) {
         self.shared.connected.store(false, Ordering::SeqCst);
+        self.shared.forwarding.disconnected();
     }
 
     /// The mailbox of a session, loading it from disk if necessary.
@@ -705,6 +711,7 @@ impl Worker {
                     self.shared.look.notify_one();
                 }
             }
+            ToWorker::Forward { frame } => self.shared.forwarding.handle(frame).await,
             ToWorker::Ping => self.shared.send(ToServer::Pong),
             // Handshake messages and the order to uninstall are for the link:
             // it knows the server is who it says, and what to remove.

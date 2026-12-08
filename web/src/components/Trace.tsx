@@ -179,6 +179,8 @@ const FRIENDLY: Record<string, string> = {
   search_sessions: 'Searched sessions',
   follow_session: 'Followed a session',
   use_skill: 'Used a skill',
+  list_forwards: 'Looked at the forwarded ports',
+  forward_port: 'Forwarded a port',
   report_intent: 'Stated its intent',
 };
 
