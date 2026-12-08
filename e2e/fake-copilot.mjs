@@ -7,8 +7,10 @@
 // has. One model offers a long-context tier (shaped as 1.0.119 lists it);
 // a session reports the context window of the tier it runs with. `run
 // <command>` is a turn that runs a command once that is approved, and that
-// can be stopped (as 1.0.121 does it). Nothing is started and no credits are
-// spent.
+// can be stopped (as 1.0.121 does it). A command with `stuck` in it is never
+// stopped: asked to, the CLI does not answer (about that session; it answers
+// everything else). One with `frozen` in it hangs the whole CLI: from then
+// on it answers nothing. Nothing is started and no credits are spent.
 //
 // COPILOT_HOME holds its state: config.json with the trusted folders.
 
@@ -37,7 +39,14 @@ const write = (message) => {
 };
 const emit = (sessionId, type, data) => write({ method: 'session.event', params: { sessionId, event: { type, data } } });
 
+// Not answered: the caller waits until it gives up.
+const NO_ANSWER = Symbol('no answer');
+let frozen = false;
+
 function open({ sessionId, workingDirectory, enableConfigDiscovery, contextTier }) {
+  // Whatever turn it had here is over.
+  clearTimeout(turns.get(sessionId)?.timer);
+  turns.delete(sessionId);
   tiers.set(sessionId, contextTier ?? 'default');
   const servers = ['mine'];
   if (enableConfigDiscovery) servers.push('github-mcp-server');
@@ -65,6 +74,7 @@ function run(sessionId, command) {
   const permissionRequest = { kind: 'shell', toolCallId: turn.toolCallId, fullCommandText: command, intention: 'Run a command' };
   emit(sessionId, 'permission.requested', { requestId: turn.requestId, permissionRequest });
   if (command.includes('by the rules')) turn.timer = setTimeout(() => settle(sessionId, turn, 'denied-by-rules'), 300);
+  if (command.includes('frozen')) frozen = true;
 }
 
 /** The request of a turn is decided: the command runs, or it does not. */
@@ -100,6 +110,7 @@ const methods = {
     const turn = turns.get(sessionId);
     if (!turn) return { success: true };
     if (turn.command.includes('unstoppable')) return { success: false, error: 'the command does not let go' };
+    if (turn.command.includes('stuck')) return NO_ANSWER;
     clearTimeout(turn.timer);
     turns.delete(sessionId);
     const cancelled = () => turn.settled || emit(sessionId, 'permission.completed', { requestId: turn.requestId, toolCallId: turn.toolCallId, result: { kind: 'cancelled', reason: 'Session aborted' } });
@@ -189,8 +200,10 @@ process.stdin.on('data', (data) => {
     buffer = buffer.subarray(end + 4 + length);
     if (id === undefined || !method) continue;
     try {
+      if (frozen) continue;
       if (!methods[method]) throw new Error(`${method} is not scripted`);
-      write({ id, result: methods[method](params) });
+      const result = methods[method](params);
+      if (result !== NO_ANSWER) write({ id, result });
     } catch (e) {
       write({ id, error: { code: -32601, message: e.message } });
     }

@@ -19,7 +19,8 @@ server has a worker of its own, **This server**. Workers run on Linux
    work as. It downloads the worker from the server (checksum verified),
    creates the machine's key pair, registers it with the code and starts
    the service `shepherd-worker.service` (a background process where
-   systemd is not available).
+   systemd is not available). Either way, a worker that falls over is
+   started again.
 3. The worker appears on the Workers page. Add its projects (see
    [projects](projects.md)) and sign its agent in (below).
 

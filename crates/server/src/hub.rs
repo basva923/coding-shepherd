@@ -235,6 +235,8 @@ pub struct Hub {
     /// context (0 = never), and when each was compacted last.
     compact_limit: AtomicU64,
     compacted: Mutex<HashMap<String, Instant>>,
+    /// Sessions their worker said it holds nothing of (see `session_lost`).
+    lost: Mutex<HashSet<String>>,
 }
 
 impl Hub {
@@ -259,6 +261,7 @@ impl Hub {
             auto_scope: Mutex::new(HashMap::new()),
             compact_limit: AtomicU64::new(0),
             compacted: Mutex::new(HashMap::new()),
+            lost: Mutex::new(HashSet::new()),
         });
         // A database from before there was one Shepherd may hold several
         // open conversations: the latest stays.
@@ -268,6 +271,7 @@ impl Hub {
             hub.settle(moved);
         }
         tokio::spawn(notifier(Arc::downgrade(&hub), update_rx));
+        hub.watch_storage();
         Ok(hub)
     }
 
@@ -788,7 +792,7 @@ impl Hub {
             let stored = session.clone();
             self.db.write_behind(move |c| store::session_upsert(c, &stored), |_| {});
             self.publish_session(&session);
-            let start = ToWorker::Start { session_id: session.id.clone(), spec, prompt: None, source: String::new() };
+            let start = ToWorker::Start { session_id: session.id.clone(), spec, prompt: None, source: String::new(), after: 0 };
             if self.send_to_worker(worker_id, start).is_err() {
                 // Gone offline in the meantime: undo, and the worker reports
                 // the conversation again when it is back.
@@ -825,9 +829,12 @@ impl Hub {
             }
         }
         if live_kind == kind::ERROR {
-            // The worker could not route a command; tell whoever is watching.
+            // The worker could not do what was asked; tell whoever is watching.
             let message = data.get("message").and_then(Value::as_str).unwrap_or("worker error");
             self.notice(Some(session_id), "error", message);
+            if data.get("gone").and_then(Value::as_bool) == Some(true) {
+                self.session_lost(session_id, message);
+            }
             return;
         }
         self.publish(
@@ -840,6 +847,11 @@ impl Hub {
     // ---- event ingestion ------------------------------------------------------
 
     fn ingest(&self, worker_id: &str, session_id: &str, events: Vec<Event>) {
+        // What cannot be stored is not taken: the worker keeps it, and is
+        // asked for it again when there is room (see `watch_storage`).
+        if self.db.failing().is_some() {
+            return;
+        }
         let Some(highest) = events.iter().map(|e| e.seq).max() else { return };
         let mut became: Option<(String, u64)> = None;
         let mut pictures = Vec::new();
@@ -1092,7 +1104,7 @@ impl Hub {
         self.db.write_behind(move |c| store::session_upsert(c, &stored), |_| {});
         self.publish_session(&session);
 
-        let start = ToWorker::Start { session_id: session.id.clone(), spec: new.spec, prompt: new.prompt, source: new.source };
+        let start = ToWorker::Start { session_id: session.id.clone(), spec: new.spec, prompt: new.prompt, source: new.source, after: 0 };
         if let Err(e) = self.send_to_worker(&new.worker_id, start) {
             let _ = self.update_session(&session.id, |s| {
                 s.state = SessionState::Error.as_str().into();
@@ -1196,6 +1208,51 @@ impl Hub {
         self.deliver(session_id, text, mode, "voice", heard, Vec::new())
     }
 
+    /// The worker holds nothing of this session (any more): its disk was
+    /// full when the session began, or its state was removed. A session
+    /// that looked busy is not; the next message begins it again there.
+    fn session_lost(&self, session_id: &str, why: &str) {
+        self.lost.lock().unwrap().insert(session_id.to_owned());
+        let busy = self.session(session_id).is_some_and(|s| is_busy(&s));
+        if busy {
+            let reason = format!("{why} Send a message to begin it again there.");
+            let _ = self.update_session(session_id, |s| {
+                s.state = SessionState::Error.as_str().into();
+                s.state_reason = Some(reason);
+                s.updated_at = now_ms();
+            });
+            self.changed.notify_waiters();
+        }
+    }
+
+    /// Whether the database can be written; when not, said for a person.
+    pub fn storage_failure(&self) -> Option<String> {
+        self.db.failing().map(|reason| format!("The server cannot store anything ({reason}). Make room on its disk: it carries on by itself."))
+    }
+
+    /// Follow whether the database can be written. Browsers are told at
+    /// every change; when it can again, the workers are asked for what was
+    /// not taken from them meanwhile.
+    pub fn watch_storage(self: &Arc<Self>) {
+        let mut storage = self.db.storage();
+        let hub = Arc::downgrade(self);
+        tokio::spawn(async move {
+            while storage.changed().await.is_ok() {
+                let Some(hub) = hub.upgrade() else { return };
+                let failing = storage.borrow_and_update().is_some();
+                hub.announce(json!({"t": "storage", "error": hub.storage_failure()}));
+                if failing {
+                    continue;
+                }
+                let connected: Vec<String> = hub.workers.read().unwrap().iter().filter(|(_, w)| w.conn.is_some()).map(|(id, _)| id.clone()).collect();
+                for worker_id in connected {
+                    let resume = hub.sessions.read().unwrap().values().filter(|s| s.worker_id == worker_id).map(|s| (s.id.clone(), s.last_seq)).collect();
+                    let _ = hub.send_to_worker(&worker_id, ToWorker::Replay { resume });
+                }
+            }
+        });
+    }
+
     fn deliver(&self, session_id: &str, text: &str, mode: Delivery, source: &str, heard: Option<String>, images: Vec<String>) -> Result<(), String> {
         let session = self.session(session_id).ok_or("unknown session")?;
         if text.trim().is_empty() && images.is_empty() {
@@ -1212,6 +1269,17 @@ impl Hub {
                 return Err("the session is archived".into());
             }
             self.set_archived(session_id, false)?;
+        }
+        // A session its worker lost begins again there, with this message.
+        if self.lost.lock().unwrap().contains(session_id) {
+            // As it began, with the worktree it had: the worker takes the
+            // one that is still there.
+            let spec = session.spec.clone();
+            let again =
+                ToWorker::Start { session_id: session_id.to_owned(), spec, prompt: Some(text.to_owned()), source: source.to_owned(), after: session.last_seq };
+            self.send_to_worker(&session.worker_id, again)?;
+            self.lost.lock().unwrap().remove(session_id);
+            return Ok(());
         }
         let message = ToWorker::Send { session_id: session_id.to_owned(), text: text.to_owned(), mode, source: source.to_owned(), heard, images };
         self.send_to_worker(&session.worker_id, message)

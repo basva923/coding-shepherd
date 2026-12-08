@@ -365,6 +365,8 @@ export interface Bootstrap {
   voice: VoiceStatus;
   version: string;
   public_url: string;
+  /** Why the server cannot store anything right now, when it cannot. */
+  storage_error?: string | null;
   local_worker: string;
   defaults: Defaults;
 }

@@ -162,4 +162,23 @@ test.describe('copilot as in a terminal', () => {
     await expect(page.locator('.tcard').filter({ hasText: 'could not stop: the command does not let go' })).toBeVisible();
     await expect(replies(page)).toContainText('Copilot ran: unstoppable sleep 2');
   });
+
+  for (const [how, command, said] of [
+    ['of that turn', 'run sleep 300 stuck', 'Stopped: the agent did not stop the turn, so the session let go of it'],
+    ['at all', 'run sleep 300 frozen', 'Stopped: the Copilot CLI did not answer and was ended'],
+  ] as const) {
+    test(`a turn is stopped also when the agent does not answer ${how}`, async ({ page, request }) => {
+      const session = await start(request, plain, command, { permission_mode: 'auto' });
+      await openSession(page, session.id);
+      await waitForState(request, session.id, 'running');
+      await page.getByRole('button', { name: 'Stop', exact: true }).click();
+      // Nobody waits for an agent that hangs: after a moment the session lets go of it.
+      await waitForState(request, session.id, 'idle');
+      await expect(page.getByText(said)).toBeVisible();
+      // The next message attaches an agent again.
+      await send(page, 'hello again');
+      await expect(replies(page).last()).toContainText('Copilot heard: hello again');
+      await waitForState(request, session.id, 'idle');
+    });
+  }
 });

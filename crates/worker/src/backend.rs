@@ -54,6 +54,11 @@ pub trait ToolHost: Send + Sync + 'static {
     fn call(&self, session_id: String, name: String, args: Value) -> BoxFuture<ToolResult>;
 }
 
+/// How long an agent gets to answer that it stops a turn.
+pub const STOP_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long it gets to show that it answers at all, when it did not.
+pub const ANSWERS_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// What a backend reports to the session actor.
 #[derive(Debug)]
 pub enum BackendEvent {
@@ -113,6 +118,11 @@ impl BackendSession {
         }
     }
 
+    /// Stop the running turn. `Ok`: the agent is stopping it, or did not
+    /// answer and was let go of (the session is told, and attaches an agent
+    /// again with the next message). `Err`: the agent said it could not.
+    /// Either way it returns within [`STOP_WITHIN`], give or take: a stop
+    /// that waits for an agent that hangs is no stop.
     pub async fn abort(&self) -> Result<(), String> {
         match self {
             Self::Copilot(s) => s.abort().await,

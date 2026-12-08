@@ -182,9 +182,33 @@ async fn api_not_found(res: &mut Response) {
     http::finish(res, Err(http::ApiError { status: StatusCode::NOT_FOUND, message: "no such endpoint".into() }));
 }
 
+/// While the database cannot be written, what would change something is
+/// refused, with the reason: it is not answered as if it had happened. What
+/// only stops something (a turn, a command, the reading) needs no storage
+/// and goes through — it may be the very thing that is filling the disk.
+#[handler]
+async fn require_storage(req: &mut Request, res: &mut Response, ctrl: &mut FlowCtrl) {
+    use salvo::http::Method;
+    let method = req.method();
+    if matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
+        return;
+    }
+    let path = req.uri().path();
+    let stops = ["/abort", "/interrupt", "/watch"].iter().any(|end| path.ends_with(end))
+        || (*method == Method::DELETE && (path.contains("/shell/") || path.contains("/voice/live/")));
+    if stops {
+        return;
+    }
+    if let Some(reason) = app().hub.storage_failure() {
+        http::finish(res, Err(http::ApiError { status: StatusCode::INSUFFICIENT_STORAGE, message: reason }));
+        ctrl.skip_rest();
+    }
+}
+
 fn router() -> Router {
     let private = Router::new()
         .hoop(auth::require_login)
+        .hoop(require_storage)
         .push(Router::with_path("bootstrap").get(api::bootstrap_handler))
         .push(Router::with_path("live").get(live::stream_handler))
         .push(Router::with_path("live/{stream}/watch").post(live::watch_handler))
@@ -427,6 +451,7 @@ async fn join_key(options: HashMap<String, String>) -> Result<(), String> {
 #[tokio::main]
 async fn main() {
     shepherd_protocol::init_process();
+    shepherd_protocol::exit_on_panic();
     shepherd_protocol::log::init();
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let result = match parse_args(&raw) {

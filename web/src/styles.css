@@ -1113,6 +1113,13 @@ body:has(.composer-wrap) .snackbars {
   right: 8px;
 }
 
+.status-pill-error {
+  max-width: min(90%, 720px);
+  background: var(--error-container);
+  color: var(--on-error-container);
+  white-space: normal;
+}
+
 .status-pill {
   position: absolute;
   top: 8px;

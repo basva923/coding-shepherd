@@ -678,7 +678,8 @@ archived.
   and written through to SQLite. An incoming event batch is reduced into the summary,
   fanned out to browsers, queued for the database, and acknowledged to the
   worker once committed — browsers see events with no storage latency, and a
-  worker only forgets what is durable.
+  worker only forgets what is durable. (What happens when the database
+  cannot be written: see "When things fail underneath".)
 - **SQLite** (`db.rs`, `store.rs`): WAL mode; one writer thread that
   group-commits whatever is queued; a small pool of read-only connections;
   cached statements; an FTS5 index over what was said and run. All SQL lives
@@ -687,6 +688,71 @@ archived.
   browser — default models, how Shepherd behaves, the proxy — are one JSON
   document in the database, held in memory. The look of the UI stays in the
   browser.
+
+## When things fail underneath
+
+A full disk, a process that falls over, an agent that hangs: none of them
+may leave something that looks alive and answers nothing. Three rules, each
+held in one place.
+
+- **Nothing is answered as if it had happened when it did not.** Memory is
+  ahead of the database by design, so a database that cannot be written
+  (the disk is full) used to mean a server that said "ok" to everything and
+  kept none of it: a message that was never seen again, a session that was
+  gone after a restart, a turn that could not be stopped as far as anyone
+  could see. Now the writer (`db.rs`) tells the two kinds of write apart.
+  A write someone waits for fails, and every later one fails at once. A
+  write nobody waits for holds what memory already took for true, so it is
+  kept, in its order, and tried again every few seconds: the disk catches
+  up with memory, never the other way round, and nothing has to be
+  reconciled afterwards. To keep that queue to what was under way, the
+  server takes in nothing new meanwhile: a request that would change
+  something is refused with the reason (`require_storage`, HTTP 507), and
+  event batches from workers are not taken, so they are not acknowledged
+  and stay in the workers' spools. What only stops something (a turn, a
+  command, the reading) goes through — it may be what fills the disk.
+  Browsers are told when it starts and when it ends (`storage` on the
+  stream, `storage_error` at start-up); when it ends, the workers are asked
+  to send again what was not taken (`ToWorker::Replay`). Restarting the
+  server instead was considered and dropped: it would have needed a
+  service manager, and it would have lost what a restart loses.
+- **Only an error of the storage counts as one.** A statement that is wrong
+  fails alone, in its savepoint, as before. What marks the storage as
+  failing is SQLite saying so (full, I/O error, read-only, cannot open),
+  for a statement or for the commit.
+- **A worker says what it does not have.** A session is known to a worker
+  by the state it stored. One that could not be stored (the worker's disk
+  was full) does not begin: the worker says why, instead of running it from
+  memory and losing it at the next restart. A session whose state is gone
+  is said to be gone (`gone` on the error it reports) whenever something is
+  asked of it, and for every session the server names when the worker
+  connects. The server then stops waiting: a session that looked busy
+  becomes an error that says so. It does not give the session up: the next
+  message begins it again on the worker (`ToWorker::Start` with `after`,
+  the last event the server holds), in the worktree it had when that is
+  still there, with a line in the trace that the agent starts a new
+  conversation. While its state cannot be written, a session goes on from
+  memory, and the worker tells the owner so every few minutes.
+- **A process that panicked ends.** A panic used to end one task: the
+  process lived on without it, with the locks it held poisoned for the
+  rest, online as far as systemd could tell, and never started again. Both
+  programs now end on any panic (`exit_on_panic`), with the status a
+  crashed Rust program has, and are started again whole: the server and a
+  worker by systemd, and a worker where there is no systemd (a container)
+  by a keeper of its own (`shepherd-worker keep`, started by `join`), which
+  runs the worker and runs it again whenever it ends without having been
+  told to — also when it was killed for the memory it used, which no
+  process can report itself. A worker that ends on purpose (stopped,
+  removed, already running) exits with success, and the keeper goes with
+  it. One that keeps falling over is given more time each time, up to a
+  minute.
+- **Stop does not wait for an agent that hangs.** The agent gets ten
+  seconds to answer that it stops the turn (`STOP_WITHIN`). After that the
+  turn is taken from it: Claude Code's process is ended; the Copilot CLI,
+  which serves every session of the worker, is ended when it answers
+  nothing at all and otherwise only lets go of the one session. The session
+  says so, is idle, and attaches an agent again with the next message,
+  which resumes the conversation from what the CLI stored.
 
 ## Workers, projects and sessions on the server
 

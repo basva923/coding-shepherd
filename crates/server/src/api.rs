@@ -37,6 +37,8 @@ async fn bootstrap(_req: &mut Request) -> Api {
         "version": env!("CARGO_PKG_VERSION"),
         "public_url": app.config.public_url,
         "local_worker": LOCAL_WORKER,
+        // Why nothing can be stored right now, when nothing can.
+        "storage_error": app.hub.storage_failure(),
         "now": now_ms(),
     }))
 }

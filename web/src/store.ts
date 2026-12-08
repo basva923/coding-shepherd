@@ -74,6 +74,8 @@ export interface State {
   defaults: Defaults;
   /** `live`: updates are pushed. `polling`: the stream is down, the store asks. */
   connection: 'connecting' | 'live' | 'polling';
+  /** Why the server cannot store anything right now (its disk is full), when it cannot. */
+  storageError: string | null;
   notices: Notice[];
 }
 
@@ -97,6 +99,7 @@ let state: State = {
   voice: { available: false, state: 'off' },
   defaults: { shepherd_agent: '', session_agent: '', shepherd_model: '', shepherd_effort: '', shepherd_context_tier: '', session_model: '', session_effort: '', session_context_tier: '' },
   connection: 'connecting',
+  storageError: null,
   notices: [],
 };
 
@@ -640,6 +643,9 @@ function onMessage(raw: string) {
       if (message.level === 'voice') void refreshVoice();
       else notify(message.level === 'info' || message.level === 'warn' ? message.level : 'error', message.message);
       break;
+    case 'storage':
+      set({ storageError: message.error ?? null });
+      break;
     case 'resync':
       void resync();
       break;
@@ -735,6 +741,7 @@ function applyBootstrap(boot: Bootstrap) {
     version: boot.version,
     publicUrl: boot.public_url,
     localWorker: boot.local_worker,
+    storageError: boot.storage_error ?? null,
     workers: Object.fromEntries(boot.workers.map((w) => [w.id, w])),
     projects: Object.fromEntries((boot.projects ?? []).map((p) => [p.id, p])),
     routines: Object.fromEntries((boot.routines ?? []).map((r) => [r.id, r])),

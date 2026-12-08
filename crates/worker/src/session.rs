@@ -193,6 +193,9 @@ pub enum Cmd {
     Forked {
         from: String,
     },
+    /// First command of a session that begins again after this worker lost
+    /// it: say so.
+    Again,
 }
 
 /// What a session that is forked from another takes from it: where it
@@ -232,6 +235,10 @@ pub struct Meta {
     pub repo_root: Option<String>,
     #[serde(default)]
     pub initialized: bool,
+    /// The session was here before and its state was lost: it begins again
+    /// (see [`Cmd::Again`]), in the worktree it had when that is still there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub again: bool,
     /// Side questions that were asked and not answered yet.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub asides: Vec<String>,
@@ -335,15 +342,17 @@ impl Meta {
     }
 
     pub(crate) fn save(&self, dir: &Path) {
+        if let Err(e) = self.try_save(dir) {
+            shepherd_protocol::warn!("could not save session metadata in {}: {e}", dir.display());
+        }
+    }
+
+    pub(crate) fn try_save(&self, dir: &Path) -> std::io::Result<()> {
         // Write-then-rename so a crash never leaves a half-written file.
         let tmp = dir.join("meta.json.tmp");
-        let ok = serde_json::to_vec_pretty(self)
-            .ok()
-            .and_then(|bytes| std::fs::write(&tmp, bytes).ok())
-            .and_then(|_| std::fs::rename(&tmp, dir.join("meta.json")).ok());
-        if ok.is_none() {
-            shepherd_protocol::warn!("could not save session metadata in {}", dir.display());
-        }
+        let bytes = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
+        std::fs::write(&tmp, bytes)?;
+        std::fs::rename(&tmp, dir.join("meta.json"))
     }
 }
 
@@ -737,7 +746,9 @@ impl Actor {
     fn save_meta(&mut self) {
         self.meta.state = self.state;
         self.meta.next_seq = self.next_seq;
-        self.meta.save(&self.dir);
+        if let Err(e) = self.meta.try_save(&self.dir) {
+            self.shared.unsaved(&self.dir, &e);
+        }
     }
 
     fn fail(&mut self, message: String) {
@@ -956,6 +967,10 @@ impl Actor {
                 };
                 let _ = reply.send(origin);
             }
+            Cmd::Again => self.persist(
+                kind::INFO,
+                json!({"sub": "again", "text": "This worker no longer had the session, so it begins again here: the agent starts a new conversation and does not remember the one above"}),
+            ),
             Cmd::Forked { from } => {
                 // Where the copied part of the trace ends and this session's own begins.
                 self.persist(
@@ -1012,6 +1027,13 @@ impl Actor {
             self.shared.share_worktree(&target);
             self.meta.worktree = Some(target);
             self.meta.repo_root = Some(order.root.to_string_lossy().into_owned());
+            // A session that begins again goes on in the worktree it had:
+            // the folder this worker made for it, when it still is that.
+            if self.meta.again && git::repo_root(&order.target).await.as_deref() == Some(order.target.as_path()) {
+                self.save_meta();
+                self.ready(cwd, idle).await;
+                return Ok(());
+            }
             // At work: the worker does not update itself now, and after a
             // restart the session says that it was interrupted.
             self.set_state(SessionState::Starting, None);

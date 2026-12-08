@@ -8,23 +8,106 @@
 //!   sessions costs one fsync-free WAL append instead of one per event.
 //!   Each job runs in its own savepoint, so a failing job cannot poison the
 //!   batch, and callers are only answered after the commit succeeded.
+//!
+//! When the storage itself fails (the disk is full, cannot be written)
+//! - Nothing is ever reported as stored that is not. A write someone waits
+//!   for (`write`) fails, and so does every later one, at once, until the
+//!   storage works again.
+//! - A write nobody waits for (`write_behind`) is not dropped: what it holds
+//!   is already true in memory and has been shown, so the disk has to catch
+//!   up. Those writes stay queued, in their order, and are tried again every
+//!   few seconds, for as long as the process lives. Workers are acknowledged
+//!   only by such a write having committed, so they keep what was not stored.
+//! - `storage()` says whether the database can be written and, when not,
+//!   why: whoever takes in new work asks first, so that the queue holds no
+//!   more than what was under way when the storage failed.
 //! - A small pool of read-only connections serves queries off the async
 //!   runtime threads.
 //! - Prepared statements are cached per connection.
 
 use rusqlite::{Connection, OpenFlags};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
-use tokio::sync::oneshot;
+use std::time::{Duration, Instant};
+use tokio::sync::{oneshot, watch};
 
 pub type DbResult<T> = Result<T, String>;
 
-/// A queued write: runs inside the batch transaction and returns the
-/// function that reports the outcome once the batch is committed (`true`) or
-/// was lost (`false`).
-type Job = Box<dyn FnOnce(&Connection) -> Box<dyn FnOnce(bool) + Send> + Send>;
+/// A queued write.
+trait Write: Send {
+    /// Do the write inside the batch transaction, in a savepoint of its own.
+    /// `Err`: the storage itself refused it (and why), which fails the batch.
+    fn run(&mut self, conn: &Connection) -> Result<(), String>;
+    /// Nobody waits for it: it is tried again until the storage takes it.
+    fn kept(&self) -> bool;
+    /// The batch was committed (`true`), or this write is given up (`false`).
+    fn done(self: Box<Self>, committed: bool);
+}
+
+type Job = Box<dyn Write>;
+
+const NOT_COMMITTED: &str = "the transaction could not be committed";
+
+/// A write someone waits for: run once, and told how it went.
+struct Awaited<T, F> {
+    work: Option<F>,
+    outcome: Option<DbResult<T>>,
+    reply: oneshot::Sender<DbResult<T>>,
+}
+
+impl<T, F> Write for Awaited<T, F>
+where
+    T: Send + 'static,
+    F: FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
+{
+    fn run(&mut self, conn: &Connection) -> Result<(), String> {
+        let Some(work) = self.work.take() else { return Ok(()) };
+        let (outcome, refused) = run_in_savepoint(conn, work);
+        self.outcome = Some(outcome);
+        refused.map_or(Ok(()), Err)
+    }
+
+    fn kept(&self) -> bool {
+        false
+    }
+
+    fn done(self: Box<Self>, committed: bool) {
+        let outcome = if committed { self.outcome } else { None };
+        let _ = self.reply.send(outcome.unwrap_or_else(|| Err(NOT_COMMITTED.to_owned())));
+    }
+}
+
+/// A write nobody waits for: run again until the storage takes it.
+struct Behind<F, D> {
+    work: F,
+    outcome: DbResult<()>,
+    done: D,
+}
+
+impl<F, D> Write for Behind<F, D>
+where
+    F: FnMut(&Connection) -> rusqlite::Result<()> + Send + 'static,
+    D: FnOnce(DbResult<()>) + Send + 'static,
+{
+    fn run(&mut self, conn: &Connection) -> Result<(), String> {
+        let (outcome, refused) = run_in_savepoint(conn, &mut self.work);
+        self.outcome = outcome;
+        refused.map_or(Ok(()), Err)
+    }
+
+    fn kept(&self) -> bool {
+        true
+    }
+
+    fn done(self: Box<Self>, committed: bool) {
+        (self.done)(if committed { self.outcome } else { Err(NOT_COMMITTED.to_owned()) });
+    }
+}
 
 const MAX_BATCH: usize = 512;
+/// How long the writer waits before it tries a storage that failed again.
+const RETRY: Duration = Duration::from_secs(3);
 const MAX_READERS: usize = 4;
 
 const SCHEMA: &[&str] = &[
@@ -394,6 +477,8 @@ pub struct Db {
     path: PathBuf,
     writer: mpsc::Sender<Job>,
     readers: Arc<Mutex<Vec<Connection>>>,
+    /// Why the database cannot be written, while it cannot.
+    storage: watch::Receiver<Option<String>>,
 }
 
 fn configure(conn: &Connection, read_only: bool) -> rusqlite::Result<()> {
@@ -435,42 +520,52 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
 impl Db {
     pub fn open(path: &Path) -> DbResult<Db> {
         let mut conn = Connection::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
-        configure(&conn, false).map_err(|e| e.to_string())?;
+        configure(&conn, false).map_err(|e| format!("cannot write to the database {} ({e}): is the disk full?", path.display()))?;
         migrate(&mut conn).map_err(|e| format!("database migration failed: {e}"))?;
 
         let (writer, jobs) = mpsc::channel::<Job>();
-        std::thread::Builder::new().name("db-writer".into()).spawn(move || writer_loop(conn, jobs)).map_err(|e| e.to_string())?;
-        Ok(Db { path: path.to_owned(), writer, readers: Arc::new(Mutex::new(Vec::new())) })
+        let (health, storage) = watch::channel(None);
+        std::thread::Builder::new().name("db-writer".into()).spawn(move || writer_loop(conn, jobs, health)).map_err(|e| e.to_string())?;
+        Ok(Db { path: path.to_owned(), writer, readers: Arc::new(Mutex::new(Vec::new())), storage })
     }
 
-    /// Run a write. Resolves after the transaction containing it committed.
+    /// Whether the database can be written: `None`, or why it cannot. The
+    /// receiver sees every change.
+    pub fn storage(&self) -> watch::Receiver<Option<String>> {
+        self.storage.clone()
+    }
+
+    /// Why nothing can be stored right now, when nothing can.
+    pub fn failing(&self) -> Option<String> {
+        self.storage.borrow().clone()
+    }
+
+    /// Run a write. Resolves after the transaction containing it committed;
+    /// fails at once while the storage does.
     pub async fn write<T, F>(&self, work: F) -> DbResult<T>
     where
         T: Send + 'static,
         F: FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
     {
-        let (tx, rx) = oneshot::channel();
-        let job: Job = Box::new(move |conn| {
-            let outcome = run_in_savepoint(conn, work);
-            Box::new(move |committed| {
-                let outcome = if committed { outcome } else { Err("the transaction could not be committed".to_owned()) };
-                let _ = tx.send(outcome);
-            })
-        });
+        if let Some(reason) = self.failing() {
+            return Err(format!("nothing can be stored: {reason}"));
+        }
+        let (reply, answered) = oneshot::channel();
+        let job: Job = Box::new(Awaited { work: Some(work), outcome: None, reply });
         self.writer.send(job).map_err(|_| "database writer stopped".to_owned())?;
-        rx.await.map_err(|_| "database writer stopped".to_owned())?
+        answered.await.map_err(|_| "database writer stopped".to_owned())?
     }
 
     /// Queue a write without waiting for it; `done` runs after the commit.
+    /// While the storage fails the write waits, and is tried again (which
+    /// is why `work` can run more than once: all but its last run are
+    /// rolled back).
     pub fn write_behind<F, D>(&self, work: F, done: D)
     where
-        F: FnOnce(&Connection) -> rusqlite::Result<()> + Send + 'static,
+        F: FnMut(&Connection) -> rusqlite::Result<()> + Send + 'static,
         D: FnOnce(DbResult<()>) + Send + 'static,
     {
-        let job: Job = Box::new(move |conn| {
-            let outcome = run_in_savepoint(conn, work);
-            Box::new(move |committed| done(if committed { outcome } else { Err("the transaction could not be committed".to_owned()) }))
-        });
+        let job: Job = Box::new(Behind { work, outcome: Ok(()), done });
         if self.writer.send(job).is_err() {
             shepherd_protocol::error!("database writer stopped; a write was dropped");
         }
@@ -511,38 +606,115 @@ impl Db {
     }
 }
 
-fn run_in_savepoint<T>(conn: &Connection, work: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> DbResult<T> {
-    conn.execute_batch("SAVEPOINT job").map_err(|e| e.to_string())?;
+/// Whether an error says that the storage itself failed, rather than that
+/// the statement was wrong: the first is nobody's mistake and passes.
+fn storage_refused(error: &rusqlite::Error) -> bool {
+    use rusqlite::ErrorCode::{CannotOpen, DiskFull, ReadOnly, SystemIoFailure};
+    matches!(error.sqlite_error_code(), Some(DiskFull | SystemIoFailure | ReadOnly | CannotOpen))
+}
+
+/// Run one write in a savepoint of its own. Returns how it went and, when
+/// the storage itself refused it, why.
+fn run_in_savepoint<T>(conn: &Connection, work: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> (DbResult<T>, Option<String>) {
+    let refused = |e: &rusqlite::Error| storage_refused(e).then(|| e.to_string());
+    if let Err(e) = conn.execute_batch("SAVEPOINT job") {
+        return (Err(e.to_string()), refused(&e));
+    }
     match work(conn) {
-        Ok(value) => {
-            conn.execute_batch("RELEASE job").map_err(|e| e.to_string())?;
-            Ok(value)
-        }
+        Ok(value) => match conn.execute_batch("RELEASE job") {
+            Ok(()) => (Ok(value), None),
+            Err(e) => (Err(e.to_string()), refused(&e)),
+        },
         Err(e) => {
             let _ = conn.execute_batch("ROLLBACK TO job; RELEASE job");
-            Err(e.to_string())
+            (Err(e.to_string()), refused(&e))
         }
     }
 }
 
-fn writer_loop(conn: Connection, jobs: mpsc::Receiver<Job>) {
-    while let Ok(first) = jobs.recv() {
-        let mut batch = vec![first];
-        while batch.len() < MAX_BATCH {
-            match jobs.try_recv() {
-                Ok(job) => batch.push(job),
+/// Run a batch in one transaction. `Err`: the storage refused it, and
+/// nothing of the batch is stored. `probe`: also write something, so that
+/// a batch with nothing in it still tells whether the storage works.
+fn attempt(conn: &Connection, batch: &mut [Job], probe: bool) -> Result<(), String> {
+    let mut run = || -> Result<(), String> {
+        conn.execute_batch("BEGIN IMMEDIATE").map_err(|e| e.to_string())?;
+        for job in batch.iter_mut() {
+            job.run(conn)?;
+        }
+        if probe {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_millis() as u64);
+            crate::store::meta_set(conn, "storage_probe", &now.to_be_bytes()).map_err(|e| e.to_string())?;
+        }
+        conn.execute_batch("COMMIT").map_err(|e| e.to_string())
+    };
+    run().inspect_err(|_| {
+        let _ = conn.execute_batch("ROLLBACK");
+    })
+}
+
+fn writer_loop(conn: Connection, jobs: mpsc::Receiver<Job>, health: watch::Sender<Option<String>>) {
+    // What a failed storage did not take, in its order: tried again first.
+    let mut waiting: VecDeque<Job> = VecDeque::new();
+    let mut failing = false;
+    let mut open = true;
+    while open || !waiting.is_empty() {
+        // While the storage fails there is always something to try: at
+        // least whether it works again (the wait is further down).
+        if waiting.is_empty() && !failing {
+            match jobs.recv() {
+                Ok(job) => waiting.push_back(job),
                 Err(_) => break,
             }
         }
-        let began = conn.execute_batch("BEGIN IMMEDIATE");
-        let reports: Vec<_> = batch.into_iter().map(|job| job(&conn)).collect();
-        let committed = began.is_ok() && conn.execute_batch("COMMIT").is_ok();
-        if !committed {
-            let _ = conn.execute_batch("ROLLBACK");
-            shepherd_protocol::error!("database commit failed; {} writes were not stored", reports.len());
+        while waiting.len() < MAX_BATCH {
+            match jobs.try_recv() {
+                Ok(job) => waiting.push_back(job),
+                Err(_) => break,
+            }
         }
-        for report in reports {
-            report(committed);
+        let mut batch: Vec<Job> = waiting.drain(..waiting.len().min(MAX_BATCH)).collect();
+        match attempt(&conn, &mut batch, failing) {
+            Ok(()) => {
+                if std::mem::take(&mut failing) {
+                    shepherd_protocol::info!("the database can be written again");
+                    health.send_replace(None);
+                }
+                for job in batch {
+                    job.done(true);
+                }
+            }
+            Err(reason) => {
+                if !std::mem::replace(&mut failing, true) {
+                    shepherd_protocol::error!("the database cannot be written ({reason}); what is under way waits for it");
+                }
+                health.send_if_modified(|current| {
+                    let changed = current.as_deref() != Some(reason.as_str());
+                    *current = Some(reason.clone());
+                    changed
+                });
+                // Whoever waits is told. The rest stays in front, in order.
+                let mut kept: VecDeque<Job> = VecDeque::new();
+                for job in batch {
+                    if job.kept() { kept.push_back(job) } else { job.done(false) }
+                }
+                kept.append(&mut waiting);
+                waiting = kept;
+                if !open {
+                    shepherd_protocol::error!("the database could not be written to the end; {} writes were not stored", waiting.len());
+                    break;
+                }
+                // Try again in a moment. What arrives meanwhile joins the
+                // queue, or is told at once that it cannot be stored.
+                let again = Instant::now() + RETRY;
+                while open {
+                    match jobs.recv_timeout(again.saturating_duration_since(Instant::now())) {
+                        Ok(job) if job.kept() => waiting.push_back(job),
+                        Ok(job) => job.done(false),
+                        Err(mpsc::RecvTimeoutError::Timeout) => break,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => open = false,
+                    }
+                }
+            }
         }
     }
     // Leave a compact, fully checkpointed file behind on clean shutdown.
@@ -810,6 +982,76 @@ mod tests {
         let db = Db::open(&path).unwrap();
         let count: i64 = db.read(|c| c.query_row("SELECT count(*) FROM audit", [], |r| r.get(0))).await.unwrap();
         assert_eq!(count, 300);
+        cleanup(&path);
+    }
+
+    /// What SQLite says when the disk is full.
+    fn disk_full() -> rusqlite::Error {
+        rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL), Some("database or disk is full".into()))
+    }
+
+    #[tokio::test]
+    async fn a_storage_that_fails_loses_nothing_and_says_so() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let (db, path) = temp_db();
+        let mut storage = db.storage();
+        assert_eq!(db.failing(), None);
+        let full = Arc::new(AtomicBool::new(true));
+        let stored = Arc::new(AtomicUsize::new(0));
+        // Writes nobody waits for, the first of which meets a full disk.
+        for i in 0..3 {
+            let (full, stored) = (full.clone(), stored.clone());
+            db.write_behind(
+                move |c| {
+                    if full.load(Ordering::SeqCst) {
+                        return Err(disk_full());
+                    }
+                    c.execute("INSERT INTO audit (ts, actor, action) VALUES (?1, 'test', 'kept')", [i]).map(drop)
+                },
+                move |result| {
+                    assert!(result.is_ok(), "{result:?}");
+                    stored.fetch_add(1, Ordering::SeqCst);
+                },
+            );
+        }
+        // It is said, with the reason.
+        storage.changed().await.unwrap();
+        assert_eq!(storage.borrow_and_update().as_deref(), Some("database or disk is full"));
+        assert_eq!(stored.load(Ordering::SeqCst), 0, "nothing was reported as stored");
+        // Whoever waits is told at once, and nothing of theirs is kept.
+        let refused = db.write(|c| c.execute("INSERT INTO audit (ts, actor, action) VALUES (9, 'test', 'awaited')", [])).await;
+        assert!(refused.unwrap_err().contains("nothing can be stored"));
+        // A mistake is still only that write's own.
+        let count = |action: &'static str| db.read(move |c| c.query_row("SELECT count(*) FROM audit WHERE action = ?1", [action], |r| r.get::<_, i64>(0)));
+        assert_eq!(count("kept").await.unwrap(), 0);
+
+        // There is room again: what waited is stored, in its order, and it is said.
+        full.store(false, Ordering::SeqCst);
+        tokio::time::timeout(RETRY * 3, storage.changed()).await.expect("tried again").unwrap();
+        assert_eq!(*storage.borrow_and_update(), None);
+        db.flush().await;
+        assert_eq!(stored.load(Ordering::SeqCst), 3);
+        let order: Vec<i64> =
+            db.read(|c| c.prepare("SELECT ts FROM audit WHERE action = 'kept' ORDER BY rowid")?.query_map([], |r| r.get(0))?.collect()).await.unwrap();
+        assert_eq!(order, [0, 1, 2]);
+        assert_eq!(count("awaited").await.unwrap(), 0);
+        assert!(db.write(|c| c.execute("INSERT INTO audit (ts, actor, action) VALUES (9, 'test', 'awaited')", [])).await.is_ok());
+
+        // With nothing left to store, it still finds out by itself that there is room again.
+        assert!(db.write(|_| Err::<(), _>(disk_full())).await.is_err());
+        storage.changed().await.unwrap();
+        assert!(storage.borrow_and_update().is_some());
+        tokio::time::timeout(RETRY * 3, storage.changed()).await.expect("looked again").unwrap();
+        assert_eq!(*storage.borrow_and_update(), None);
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn a_wrong_statement_is_not_a_failing_storage() {
+        let (db, path) = temp_db();
+        db.write_behind(|c| c.execute("INSERT INTO no_such_table VALUES (1)", []).map(drop), |result| assert!(result.is_err()));
+        db.flush().await;
+        assert_eq!(db.failing(), None);
         cleanup(&path);
     }
 

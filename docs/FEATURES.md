@@ -90,7 +90,9 @@ here has an end-to-end test (named in brackets; `smoke` is
   it [session, commands, shortcuts, smoke]. Stopping a turn ends what it
   waited for: an approval nobody gave has expired, and is not asked again
   in a later turn; an agent that could not stop says so [copilot, claude,
-  logic].
+  logic]. An agent that does not answer at all is let go of after ten
+  seconds: the session is idle, and the next message attaches it again
+  [copilot, claude].
 - **Send a picture with a message**: paste a screenshot into the message
   box, drop a picture on it or choose a file — up to eight, each shown
   until it is sent and removable. The agent gets the picture (GitHub
@@ -497,6 +499,12 @@ here has an end-to-end test (named in brackets; `smoke` is
   [smoke, settings].
 - A worker only talks plain `http://` to a server on its own machine,
   unless told otherwise [smoke].
+- A worker that falls over is started again: by systemd, and where there is
+  none (a container) by its own keeper [resilience].
+- A session its worker no longer has (its disk was full, its state was
+  removed) says so instead of looking busy, and begins again there with
+  your next message; a session that cannot be stored on the worker does not
+  begin, and says why [resilience; unit tests in the worker].
 
 ## Live updates
 
@@ -505,6 +513,11 @@ here has an end-to-end test (named in brackets; `smoke` is
   returns to live updates by itself [live].
 - A conversation on screen that missed something that was pushed fetches
   exactly what it misses [live].
+- **When the server's disk is full** it says so, for as long as it lasts,
+  and refuses what it could not store instead of answering as if it had
+  happened; stopping a turn or a command still works. When there is room
+  again it carries on by itself, with what happened meanwhile [resilience;
+  unit tests in `db.rs`].
 
 ## Voice
 

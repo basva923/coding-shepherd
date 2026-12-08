@@ -9,7 +9,7 @@ import { applyTheme, glance, isActive, navigate, sessionPath, setPrefs, useNarro
 import { listen, type Shortcut } from './shortcuts';
 import { archiveDone, archiveSessions, attempt, dismiss, getState, keepUnread, markRead, notify, start, useStore } from './store';
 import type { Session } from './types';
-import { Button, Empty, IconButton, Spinner } from './ui';
+import { Button, Empty, Icon, IconButton, Spinner } from './ui';
 import { currentLive, endLive, interruptLive, muteLive, startLive, useLive } from './voice';
 import { Auth, SignInAgain } from './components/Auth';
 import { Board } from './components/Board';
@@ -52,9 +52,14 @@ function Snackbars() {
   );
 }
 
-/** Says so when live updates have been down for a moment (the app keeps working by polling). */
+/**
+ * Says so when the server cannot store anything (its disk is full), for as
+ * long as that lasts: what is asked of it meanwhile is refused. And when
+ * live updates have been down for a moment (the app keeps working by polling).
+ */
 function ConnectionStatus() {
   const connection = useStore((s) => s.connection);
+  const storageError = useStore((s) => s.storageError);
   const [show, setShow] = useState(false);
   useEffect(() => {
     if (connection !== 'polling') {
@@ -65,6 +70,13 @@ function ConnectionStatus() {
     const timer = setTimeout(() => setShow(true), 3000);
     return () => clearTimeout(timer);
   }, [connection]);
+  if (storageError) {
+    return (
+      <div className="status-pill status-pill-error" role="alert">
+        <Icon name="alert" size={16} /> {storageError}
+      </div>
+    );
+  }
   if (!show) return null;
   return (
     <div className="status-pill" role="status">

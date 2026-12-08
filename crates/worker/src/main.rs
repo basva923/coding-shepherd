@@ -386,6 +386,52 @@ async fn run(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
+/// Keep the worker running where no service manager does (a container):
+/// run it, and run it again whenever it ends without having been told to
+/// (it crashed, or was killed for the memory it used). A worker that ends
+/// on purpose (stopped, removed on the server, or already running) says so
+/// with its exit status, and is left alone.
+///
+/// Not for use by hand: `join` starts it when there is no systemd.
+fn keep(args: &Args) -> Result<(), String> {
+    use std::time::{Duration, Instant};
+    const SOON: Duration = Duration::from_secs(3);
+    const LATE: Duration = Duration::from_secs(60);
+    let dir = args.dir()?;
+    let paths = Paths::resolve(dir.as_deref());
+    let mut pause = SOON;
+    loop {
+        // A worker that was uninstalled meanwhile has nothing to run as.
+        if paths.load_config().is_err() {
+            return Ok(());
+        }
+        // Asked every time: an update replaces the program.
+        let exe = shepherd_worker::update::executable()?;
+        let mut worker = std::process::Command::new(&exe);
+        worker.arg("run");
+        if let Some(dir) = &dir {
+            worker.args(["--dir", dir]);
+        }
+        if args.has("--mock") {
+            worker.arg("--mock");
+        }
+        let started = Instant::now();
+        let how = match worker.status() {
+            Ok(status) if status.success() => return Ok(()),
+            Ok(status) => status.to_string(),
+            Err(e) => format!("could not start: {e}"),
+        };
+        // One that ran for a while is started again at once; one that keeps
+        // falling over is given more and more time.
+        if started.elapsed() > LATE {
+            pause = SOON;
+        }
+        shepherd_protocol::error!("the worker ended ({how}); starting it again in {} seconds", pause.as_secs());
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(LATE);
+    }
+}
+
 async fn shutdown_signal() {
     use tokio::signal::unix::{SignalKind, signal};
     let mut term = signal(SignalKind::terminate()).expect("signal handler");
@@ -458,6 +504,7 @@ async fn dispatch(command: &str, args: &Args) -> Result<(), String> {
     match command {
         "join" => join(args).await,
         "run" => run(args).await,
+        "keep" => keep(args),
         "status" => status(args),
         "update" => update_now(args).await,
         "uninstall" => uninstall(args).await,
@@ -475,6 +522,7 @@ async fn dispatch(command: &str, args: &Args) -> Result<(), String> {
 
 fn main() {
     shepherd_protocol::init_process();
+    shepherd_protocol::exit_on_panic();
     shepherd_protocol::log::init();
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let command = raw.first().map(String::as_str).unwrap_or("help");

@@ -137,7 +137,7 @@ async fn fetch(url: &str, max: usize) -> Result<Vec<u8>, String> {
 
 /// The running executable. After the file was replaced on disk the kernel
 /// reports the old path with a marker; the path itself is still the one.
-fn executable() -> Result<std::path::PathBuf, String> {
+pub fn executable() -> Result<std::path::PathBuf, String> {
     let path = std::env::current_exe().map_err(|e| e.to_string())?;
     let text = path.to_string_lossy();
     Ok(text.strip_suffix(" (deleted)").map(std::path::PathBuf::from).unwrap_or(path))

@@ -150,6 +150,14 @@ impl RpcClient {
         self.alive.load(Ordering::SeqCst)
     }
 
+    /// End the process: it no longer answers. Everyone waiting for it is
+    /// told it is gone, as when it ends by itself.
+    pub fn kill(&self) {
+        if let Some(mut child) = self._child.lock().unwrap().take() {
+            let _ = child.start_kill();
+        }
+    }
+
     fn write(&self, message: &Value) -> Result<(), RpcError> {
         let body = serde_json::to_vec(message).map_err(|e| RpcError::transport(e.to_string()))?;
         let mut frame = format!("Content-Length: {}\r\n\r\n", body.len()).into_bytes();

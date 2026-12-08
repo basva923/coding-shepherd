@@ -44,6 +44,28 @@ pub fn init_process() {
     }
 }
 
+/// The exit status of a process that ended because something in it
+/// panicked (the one Rust gives a program whose main thread did).
+pub const PANIC_EXIT: i32 = 101;
+
+/// End the whole process when anything in it panics. Call once, first
+/// thing in `main`.
+///
+/// A panic is a bug that left something half done. By default only the task
+/// it happened in ends: the process lives on without that task, and with
+/// whatever lock the task held poisoned for everybody else. It looks alive
+/// to whatever keeps it running, so nothing starts it again, and it answers
+/// some things and never others. A process that ends is started again whole
+/// (by systemd, or by the worker's own keeper), with what it stored.
+pub fn exit_on_panic() {
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        report(panic);
+        eprintln!("error: this is a bug; the process ends here so that it is started again whole");
+        std::process::exit(PANIC_EXIT);
+    }));
+}
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -261,6 +283,10 @@ pub struct WorktreeSpec {
     /// Commit-ish to branch from; `HEAD` when empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base: Option<String>,
+}
+
+fn is_zero(number: &u64) -> bool {
+    *number == 0
 }
 
 /// Everything a worker needs to create (or later re-attach) a session.
@@ -514,6 +540,15 @@ pub enum ToWorker {
         /// Who wrote the prompt, recorded on the `user` event.
         #[serde(default)]
         source: String,
+        /// The server has events of this session already, up to this one:
+        /// the worker lost the session and begins it again, numbering on.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        after: u64,
+    },
+    /// Send again what the server does not have: per session, the last
+    /// event it stored. (The server could not store for a while.)
+    Replay {
+        resume: HashMap<String, u64>,
     },
     Send {
         session_id: String,

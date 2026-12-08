@@ -563,7 +563,42 @@ impl CopilotSession {
             let _ = self.shared.sink.send(BackendEvent::State(SessionState::Idle, None));
             return Ok(());
         }
-        succeeded(self.call("session.abort", json!({})).await?, "the agent could not stop the turn")
+        let client = &self.shared.client;
+        let stopped = client.call_timeout("session.abort", json!({"sessionId": self.shared.native_id}), crate::backend::STOP_WITHIN).await;
+        match stopped {
+            Ok(answer) => succeeded(answer, "the agent could not stop the turn"),
+            // No answer. The turn is taken from the agent instead: the CLI
+            // is ended when it answers nothing at all (it serves nobody
+            // then), and otherwise only lets go of this session.
+            Err(_) => {
+                let answers = client.call_timeout("status.get", json!({}), crate::backend::ANSWERS_WITHIN).await.is_ok();
+                if answers {
+                    let (client, native_id) = (client.clone(), self.shared.native_id.clone());
+                    tokio::spawn(async move { client.call_timeout("session.detach", json!({"sessionId": native_id}), Duration::from_secs(10)).await });
+                    self.let_go("the agent did not stop the turn, so the session let go of it");
+                } else {
+                    client.kill();
+                    self.let_go("the Copilot CLI did not answer and was ended");
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// The session stops listening to an agent that does not answer, and
+    /// says so. The next message attaches an agent again, which resumes
+    /// the conversation from what the CLI stored of it.
+    fn let_go(&self, how: &str) {
+        self.shared.closed.store(true, Ordering::SeqCst);
+        self.routes.lock().unwrap().remove(&self.shared.native_id);
+        self.shared.turn_over();
+        let sink = &self.shared.sink;
+        let _ = sink.send(BackendEvent::Persist {
+            kind: kind::INFO,
+            data: json!({"sub": "abort", "text": format!("Stopped: {how}. The next message attaches it again.")}),
+        });
+        let _ = sink.send(BackendEvent::State(SessionState::Idle, None));
+        let _ = sink.send(BackendEvent::Detached(how.to_owned()));
     }
 
     /// The agent's own slash commands, as far as they work without its

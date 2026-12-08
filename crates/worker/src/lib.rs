@@ -51,6 +51,29 @@ use tokio::sync::{mpsc, oneshot};
 /// other people's code, and the key would let that code add workers.
 pub const JOIN_KEY_VAR: &str = "SHEPHERD_JOIN_KEY";
 
+/// Why a session did not begin.
+enum Refused {
+    /// What was asked for cannot be.
+    Wrong(String),
+    /// It could not be stored here, so nothing of it is.
+    Unstored(String),
+}
+
+impl From<String> for Refused {
+    fn from(message: String) -> Self {
+        Refused::Wrong(message)
+    }
+}
+
+impl From<&str> for Refused {
+    fn from(message: &str) -> Self {
+        Refused::Wrong(message.to_owned())
+    }
+}
+
+/// Said of a session this worker holds nothing of.
+const GONE: &str = "This worker no longer has the session: it was never stored there, or its state was removed.";
+
 pub struct WorkerOptions {
     /// Where session metadata, spools and worktrees are kept.
     pub state_dir: PathBuf,
@@ -108,6 +131,8 @@ pub struct Shared {
     sessions: Mutex<HashMap<String, mpsc::UnboundedSender<Cmd>>>,
     /// Highest seq the server reported per session at the last handshake.
     known_seq: Mutex<HashMap<String, u64>>,
+    /// When the owner was last told that state cannot be written (ms).
+    told_unsaved: std::sync::atomic::AtomicI64,
     /// Sessions loaded from disk for the first time in this process get an
     /// "interrupted" note if they were mid-turn.
     seen: Mutex<std::collections::HashSet<String>>,
@@ -170,6 +195,32 @@ impl Shared {
     /// done for it. It is said in the moment and not kept in the trace.
     pub(crate) fn report(&self, session_id: &str, message: impl Into<String>) {
         self.send(ToServer::Live { session_id: session_id.to_owned(), kind: kind::ERROR.into(), data: json!({"message": message.into()}) });
+    }
+
+    /// What was asked cannot be done because this worker holds nothing of
+    /// the session: it was never stored here, or its state was removed. The
+    /// server stops waiting for it, and may begin it again.
+    pub(crate) fn report_gone(&self, session_id: &str, message: impl Into<String>) {
+        self.send(ToServer::Live { session_id: session_id.to_owned(), kind: kind::ERROR.into(), data: json!({"message": message.into(), "gone": true}) });
+    }
+
+    /// A session's state could not be written. It goes on from memory, and
+    /// that is lost when the worker restarts: the owner is told, now and
+    /// then, for as long as it lasts.
+    pub(crate) fn unsaved(&self, dir: &Path, error: &std::io::Error) {
+        const EVERY_MS: i64 = 5 * 60 * 1000;
+        shepherd_protocol::warn!("could not save session metadata in {}: {error}", dir.display());
+        let now = shepherd_protocol::now_ms();
+        let told = self.told_unsaved.swap(now, Ordering::SeqCst);
+        if now - told < EVERY_MS {
+            self.told_unsaved.store(told, Ordering::SeqCst);
+            return;
+        }
+        let message = format!(
+            "this worker cannot write to {} ({error}). Is its disk full? Its sessions go on, but what they do now is lost if the worker restarts.",
+            self.state_dir.display()
+        );
+        self.send(ToServer::Notice { level: "error".into(), message });
     }
 
     /// The environment a command of the user's runs with, on top of this
@@ -387,6 +438,7 @@ impl Worker {
             connected: AtomicBool::new(false),
             sessions: Mutex::new(HashMap::new()),
             known_seq: Mutex::new(HashMap::new()),
+            told_unsaved: std::sync::atomic::AtomicI64::new(0),
             seen: Mutex::new(Default::default()),
             active: Mutex::new(Default::default()),
             mock_signed_out: AtomicBool::new(std::env::var("SHEPHERD_MOCK_SIGNED_OUT").is_ok_and(|v| v == "1")),
@@ -482,6 +534,28 @@ impl Worker {
         if !self.shared.watching.swap(true, Ordering::SeqCst) {
             tokio::spawn(watch(Arc::downgrade(self)));
         }
+        // One that has had no event yet may be on its way here.
+        self.report_missing(resume.iter().filter(|(_, seq)| **seq > 0).map(|(id, _)| id.clone()).collect());
+        self.replay(resume);
+    }
+
+    /// Say which of the server's sessions this worker holds nothing of, so
+    /// that none of them looks busy for ever.
+    fn report_missing(self: &Arc<Self>, sessions: Vec<String>) {
+        let shared = self.shared.clone();
+        tokio::task::spawn_blocking(move || {
+            for session_id in sessions {
+                let live = shared.sessions.lock().unwrap().contains_key(&session_id);
+                if !live && is_safe_id(&session_id) && !shared.session_dir(&session_id).join("meta.json").exists() {
+                    shared.report_gone(&session_id, GONE);
+                }
+            }
+        });
+    }
+
+    /// Send again what the server does not hold: per session, everything
+    /// after the last event it has.
+    pub fn replay(&self, resume: HashMap<String, u64>) {
         for (session_id, seq) in resume {
             // Only wake sessions that have something to say.
             let live = self.shared.sessions.lock().unwrap().get(&session_id).cloned();
@@ -523,7 +597,9 @@ impl Worker {
         Some(mailbox)
     }
 
-    fn create(&self, session_id: &str, spec: SessionSpec, has_prompt: bool) -> Result<mpsc::UnboundedSender<Cmd>, String> {
+    /// `after`: the server holds events of this session up to that one. The
+    /// session was here before and is gone; it begins again, numbering on.
+    fn create(&self, session_id: &str, spec: SessionSpec, has_prompt: bool, after: u64) -> Result<mpsc::UnboundedSender<Cmd>, Refused> {
         if !is_safe_id(session_id) {
             return Err("invalid session id".into());
         }
@@ -531,21 +607,33 @@ impl Worker {
         if dir.join("meta.json").exists() {
             return Err("a session with this id already exists on the worker".into());
         }
-        std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        let unstored = |e: std::io::Error| {
+            Refused::Unstored(format!("this worker cannot store the session in {} ({e}). Is its disk full?", self.shared.state_dir.display()))
+        };
+        std::fs::create_dir_all(&dir).map_err(unstored)?;
         // A conversation started elsewhere is continued, not begun.
         if let Some(native_id) = spec.resume.clone() {
             if external::Importer::new(&spec.backend).is_none() {
-                return Err(format!("conversations of the \"{}\" agent cannot be continued", spec.backend));
+                return Err(format!("conversations of the \"{}\" agent cannot be continued", spec.backend).into());
             }
             if self.shared.natives.lock().unwrap().contains_key(&native_id) {
                 return Err("this conversation already has a session on the worker".into());
             }
             self.shared.remember_native(&native_id, session_id, &spec.backend, &spec.cwd, 0);
         }
-        let meta = Meta { native_id: spec.resume.clone(), spec, ..Default::default() };
+        let meta = Meta { native_id: spec.resume.clone(), spec, next_seq: after + 1, again: after > 0, ..Default::default() };
+        // A session that cannot be stored would be gone, without a word,
+        // the next time the worker starts: it does not begin.
+        if let Err(e) = meta.try_save(&dir) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(unstored(e));
+        }
         self.shared.seen.lock().unwrap().insert(session_id.to_owned());
-        let mailbox = session::spawn(self.shared.clone(), session_id.to_owned(), dir, meta, 0, false);
+        let mailbox = session::spawn(self.shared.clone(), session_id.to_owned(), dir, meta, after, false);
         self.shared.sessions.lock().unwrap().insert(session_id.to_owned(), mailbox.clone());
+        if after > 0 {
+            let _ = mailbox.send(Cmd::Again);
+        }
         let _ = mailbox.send(Cmd::Init { idle: !has_prompt });
         Ok(mailbox)
     }
@@ -619,33 +707,33 @@ impl Worker {
     }
 
     /// Tell the server about a command that could not reach a session.
-    fn report(&self, session_id: &str, message: impl Into<String>) {
-        self.shared.report(session_id, message);
-    }
-
     fn to_session(&self, session_id: &str, command: Cmd) {
         match self.mailbox(session_id) {
             Some(mailbox) => {
                 let _ = mailbox.send(command);
             }
-            None => self.report(session_id, "this session is not known on the worker (was its state directory removed?)"),
+            None => self.shared.report_gone(session_id, GONE),
         }
     }
 
     /// Handle one message from the server.
     pub async fn handle(self: &Arc<Self>, message: ToWorker) {
         match message {
-            ToWorker::Start { session_id, spec, prompt, source } => {
+            ToWorker::Start { session_id, spec, prompt, source, after } => {
                 let prompt = prompt.filter(|p| !p.trim().is_empty());
-                match self.create(&session_id, spec, prompt.is_some()) {
+                match self.create(&session_id, spec, prompt.is_some(), after) {
                     Ok(mailbox) => {
                         if let Some(text) = prompt {
                             let _ = mailbox.send(Cmd::Send { text, mode: Default::default(), source, heard: None, images: Vec::new() });
                         }
                     }
-                    Err(message) => self.report(&session_id, message),
+                    Err(Refused::Wrong(message)) => self.shared.report(&session_id, message),
+                    // Nothing of it is here: the server does not wait for
+                    // it, and may begin it again.
+                    Err(Refused::Unstored(message)) => self.shared.report_gone(&session_id, message),
                 }
             }
+            ToWorker::Replay { resume } => self.replay(resume),
             ToWorker::Send { session_id, text, mode, source, heard, images } => self.to_session(&session_id, Cmd::Send { text, mode, source, heard, images }),
             ToWorker::Shell { session_id, id, command } => self.to_session(&session_id, Cmd::Shell { id, command }),
             ToWorker::ShellStop { session_id, id } => {
@@ -1131,6 +1219,78 @@ mod tests {
         assert!(!is_safe_id(""));
     }
 
+    /// What the worker says of a session it holds nothing of.
+    async fn gone(rx: &mut mpsc::UnboundedReceiver<ToServer>) -> (String, String) {
+        loop {
+            let message = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await.expect("the worker says so").expect("open");
+            if let ToServer::Live { session_id, kind, data } = message
+                && kind == kind::ERROR
+                && data["gone"] == true
+            {
+                return (session_id, data["message"].as_str().unwrap_or_default().to_owned());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_whose_state_is_gone_is_said_to_be_and_begins_again() {
+        let dir = std::env::temp_dir().join(format!("shepherd-worker-test-{}", shepherd_protocol::enc::random_b32(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (worker, mut rx) = test_worker(&dir);
+        worker.connected(HashMap::new());
+        worker.handle(ToWorker::Start { session_id: "ses_l".into(), spec: spec(&dir), prompt: Some("hello".into()), source: "user".into(), after: 0 }).await;
+        let before = drain(&mut rx, SessionState::Idle).await;
+        let last = before.last().unwrap().seq;
+
+        // The worker starts again and finds nothing of the session.
+        drop(worker);
+        std::fs::remove_dir_all(dir.join("sessions/ses_l")).unwrap();
+        let (worker, mut rx) = test_worker(&dir);
+        // Told at once of every session the server has and it has not; one
+        // that has had no event yet may still be on its way.
+        worker.connected(HashMap::from([("ses_l".to_owned(), last), ("ses_new".to_owned(), 0)]));
+        assert_eq!(gone(&mut rx).await.0, "ses_l");
+        // And whenever something is asked of it.
+        worker.handle(ToWorker::Abort { session_id: "ses_l".into() }).await;
+        assert_eq!(gone(&mut rx).await.0, "ses_l");
+        worker.handle(say("ses_new", "anyone?")).await;
+        assert_eq!(gone(&mut rx).await.0, "ses_new");
+
+        // The server begins it again with the next message: its trace goes on where it was.
+        worker
+            .handle(ToWorker::Start { session_id: "ses_l".into(), spec: spec(&dir), prompt: Some("and again".into()), source: "user".into(), after: last })
+            .await;
+        let events = drain(&mut rx, SessionState::Idle).await;
+        assert_eq!(events.first().map(|e| e.seq), Some(last + 1));
+        assert!(events[0].kind == kind::INFO && events[0].data["sub"] == "again", "{:?}", events[0]);
+        assert!(events.iter().any(|e| e.kind == kind::USER && e.data["text"] == "and again"));
+        assert!(events.iter().any(|e| e.kind == kind::ASSISTANT));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_session_that_cannot_be_stored_does_not_begin() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("shepherd-worker-test-{}", shepherd_protocol::enc::random_b32(8)));
+        let (worker, mut rx) = test_worker(&dir);
+        worker.connected(HashMap::new());
+        // A disk that takes nothing: the folder of the session is there and cannot be written.
+        let held = dir.join("sessions/ses_full");
+        std::fs::create_dir_all(&held).unwrap();
+        std::fs::set_permissions(&held, std::fs::Permissions::from_mode(0o555)).unwrap();
+        if std::fs::write(held.join("probe"), "x").is_ok() {
+            // Whoever runs this may write anywhere (root): nothing to see.
+            std::fs::remove_dir_all(&dir).unwrap();
+            return;
+        }
+        worker.handle(ToWorker::Start { session_id: "ses_full".into(), spec: spec(&dir), prompt: Some("hello".into()), source: "user".into(), after: 0 }).await;
+        let (session, message) = gone(&mut rx).await;
+        assert_eq!(session, "ses_full");
+        assert!(message.contains("cannot store the session") && message.contains("disk full"), "{message}");
+        assert!(worker.shared.sessions.lock().unwrap().is_empty(), "nothing runs from memory alone");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn a_turn_produces_an_ordered_trace_and_survives_reconnect() {
         let dir = std::env::temp_dir().join(format!("shepherd-worker-test-{}", shepherd_protocol::enc::random_b32(8)));
@@ -1138,7 +1298,9 @@ mod tests {
         let (worker, mut rx) = test_worker(&dir);
         worker.connected(HashMap::new());
 
-        worker.handle(ToWorker::Start { session_id: "ses_a".into(), spec: spec(&dir), prompt: Some("hello there".into()), source: "user".into() }).await;
+        worker
+            .handle(ToWorker::Start { session_id: "ses_a".into(), spec: spec(&dir), prompt: Some("hello there".into()), source: "user".into(), after: 0 })
+            .await;
         let events = drain(&mut rx, SessionState::Idle).await;
         let seqs: Vec<u64> = events.iter().map(|e| e.seq).collect();
         assert_eq!(seqs, (1..=events.len() as u64).collect::<Vec<_>>(), "gapless, ordered");
@@ -1175,7 +1337,7 @@ mod tests {
         assert!(matches!(rx.recv().await, Some(ToServer::Live { kind, .. }) if kind == "error"));
         let mut bad = spec(&dir);
         bad.backend = "nope".into();
-        worker.handle(ToWorker::Start { session_id: "ses_b".into(), spec: bad, prompt: Some("x".into()), source: "user".into() }).await;
+        worker.handle(ToWorker::Start { session_id: "ses_b".into(), spec: bad, prompt: Some("x".into()), source: "user".into(), after: 0 }).await;
         let events = drain(&mut rx, SessionState::Error).await;
         assert!(events.iter().any(|e| e.kind == kind::ERROR));
 
@@ -1188,7 +1350,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let (worker, mut rx) = test_worker(&dir);
         worker.connected(HashMap::new());
-        worker.handle(ToWorker::Start { session_id: "ses_s".into(), spec: spec(&dir), prompt: Some("hello".into()), source: "user".into() }).await;
+        worker.handle(ToWorker::Start { session_id: "ses_s".into(), spec: spec(&dir), prompt: Some("hello".into()), source: "user".into(), after: 0 }).await;
         drain(&mut rx, SessionState::Idle).await;
 
         worker.handle(ToWorker::Aside { session_id: "ses_s".into(), id: "as_1".into(), question: "why that way?".into() }).await;
@@ -1217,7 +1379,7 @@ mod tests {
 
     /// A session that is ready and has had no turn; the events so far are read.
     async fn idle_session(worker: &Arc<Worker>, rx: &mut mpsc::UnboundedReceiver<ToServer>, id: &str, dir: &Path) {
-        worker.handle(ToWorker::Start { session_id: id.into(), spec: spec(dir), prompt: None, source: String::new() }).await;
+        worker.handle(ToWorker::Start { session_id: id.into(), spec: spec(dir), prompt: None, source: String::new(), after: 0 }).await;
         drain(rx, SessionState::Idle).await;
     }
 
@@ -1359,7 +1521,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let (worker, mut rx) = test_worker(&dir);
         worker.connected(HashMap::new());
-        worker.handle(ToWorker::Start { session_id: "ses_q".into(), spec: spec(&dir), prompt: Some("ask me a question".into()), source: "user".into() }).await;
+        worker
+            .handle(ToWorker::Start { session_id: "ses_q".into(), spec: spec(&dir), prompt: Some("ask me a question".into()), source: "user".into(), after: 0 })
+            .await;
         let events = drain(&mut rx, SessionState::Waiting).await;
         let question = events.iter().find(|e| e.kind == kind::QUESTION).expect("a question").data["id"].as_str().unwrap().to_owned();
 
@@ -1413,7 +1577,13 @@ mod tests {
         worker.connected(HashMap::new());
         // The scripted agent repeats what it was sent: the mark in front and all.
         worker
-            .handle(ToWorker::Start { session_id: "ses_v".into(), spec: spec(&dir), prompt: Some("parrot the [voice] mark".into()), source: "voice".into() })
+            .handle(ToWorker::Start {
+                session_id: "ses_v".into(),
+                spec: spec(&dir),
+                prompt: Some("parrot the [voice] mark".into()),
+                source: "voice".into(),
+                after: 0,
+            })
             .await;
         let (mut stored, mut streamed) = (Vec::new(), String::new());
         while !stored.iter().any(|e: &Event| e.kind == kind::STATE && e.data["state"] == "idle") {
@@ -1437,8 +1607,13 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let (worker, mut rx) = test_worker(&dir);
         worker.connected(HashMap::new());
-        let start =
-            ToWorker::Start { session_id: "ses_f".into(), spec: spec(&dir), prompt: Some("remember alpha and invoice it".into()), source: "user".into() };
+        let start = ToWorker::Start {
+            session_id: "ses_f".into(),
+            spec: spec(&dir),
+            prompt: Some("remember alpha and invoice it".into()),
+            source: "user".into(),
+            after: 0,
+        };
         worker.handle(start).await;
         let first = drain(&mut rx, SessionState::Idle).await;
         worker.handle(say("ses_f", "remember beta, with an invoice")).await;

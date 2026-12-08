@@ -8,6 +8,29 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- **A full disk no longer leaves everything stuck without a word.** With
+  no room left on the server, it used to answer "ok" to messages, to Stop
+  and even to new sessions, and keep none of it: nothing appeared, a turn
+  could not be stopped as far as you could see, and a session made
+  meanwhile was gone after a restart. Now the server says that its disk is
+  full, for as long as it lasts, and refuses what it could not store.
+  Stopping a turn or a command still works. When there is room again it
+  carries on by itself, and what happened meanwhile is shown.
+- **A session its worker lost can be used again.** A session whose state
+  was gone on its worker (the worker's disk was full when it began, or its
+  folder was removed) looked busy for ever and took no message and no Stop.
+  It now says what happened, and your next message begins it again there,
+  in the worktree it had; the agent starts a new conversation. A session
+  that cannot be stored on a worker does not begin, and says why.
+- **A program that fell over is started again.** A fault inside the server
+  or a worker could end one part of it and leave the rest running: online,
+  never restarted, and answering some things and never others. Both now end
+  completely and are started again. A worker without systemd (in a
+  container) is kept running by a keeper of its own, also when it was
+  killed for the memory it used.
+- **Stop does not wait for an agent that hangs.** An agent that does not
+  answer within ten seconds is let go of: the session is idle and says so,
+  and your next message attaches the agent again.
 - **Stop ends what the turn waited for.** Stopping a turn while a command
   waited for your approval left the session believing the agent still
   waited, with GitHub Copilot and with Claude Code: in every later turn the

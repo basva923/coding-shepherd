@@ -11,6 +11,7 @@
 //                     withdraws the request; `quietly`: without saying so)
 //   question          asks the user a question (AskUserQuestion)
 //   slow              works for a while (to steer, queue and stop)
+//   deaf              works for ever and does not answer when told to stop
 //   show instructions repeats the instructions it was given
 //   /context          a slash command with output and no model turn
 //   show version      says which version its process is
@@ -147,6 +148,8 @@ const approvals = new Set(); // the ids of those that ask for a decision
 // A stopped turn withdraws what it asked (`quietly`: without saying so, as
 // a CLI that only ends the turn).
 let quietly = false;
+// A turn that hangs: it never ends, and a stop is not answered.
+let deaf = false;
 let requestCounter = 0;
 let messageCounter = 0;
 
@@ -203,6 +206,7 @@ async function turn(text, uuid) {
   remember({ type: 'user', message: { role: 'user', content: text } }, uuid);
   const lower = text.toLowerCase();
   quietly = lower.includes('quietly');
+  deaf = lower.includes('deaf');
   let failed = '';
   try {
     if (text.startsWith('/context')) {
@@ -245,6 +249,7 @@ async function turn(text, uuid) {
         const answers = decision ? Object.values(lastAnswers ?? {}) : [];
         await say(`Going with: ${answers[0] ?? 'nothing'}. `);
       }
+      if (deaf) await new Promise(() => {});
       if (lower.includes('slow')) {
         for (let step = 1; step <= 30 && !interrupted; step++) {
           out({ type: 'system', subtype: 'thinking_tokens', estimated_tokens: step * 10, session_id: sessionId });
@@ -319,6 +324,7 @@ lines.on('line', (line) => {
         });
         return;
       case 'interrupt':
+        if (deaf) return;
         interrupted = true;
         queue.length = 0;
         for (const asked of approvals) {

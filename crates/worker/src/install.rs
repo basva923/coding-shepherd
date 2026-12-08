@@ -145,8 +145,10 @@ pub fn start(exe: &Path, dir: Option<&str>, log_dir: &Path) -> Result<String, St
         return Ok(format!("the worker is already running in the background (logs: {})", log_path.display()));
     }
     let log = std::fs::OpenOptions::new().create(true).append(true).open(&log_path).map_err(|e| e.to_string())?;
+    // Nothing starts it again here when it falls over, so it gets a keeper
+    // of its own (see `keep` in main.rs).
     let mut command = Command::new("setsid");
-    command.arg(exe).arg("run");
+    command.arg(exe).arg("keep");
     if let Some(dir) = dir {
         command.args(["--dir", dir]);
     }

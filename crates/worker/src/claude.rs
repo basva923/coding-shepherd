@@ -634,7 +634,24 @@ impl ClaudeSession {
             return Ok(());
         }
         self.shared.interrupted.store(true, Ordering::SeqCst);
-        self.shared.proc.request(json!({"subtype": "interrupt"}), Duration::from_secs(30)).await.map(drop)
+        if self.shared.proc.request(json!({"subtype": "interrupt"}), crate::backend::STOP_WITHIN).await.is_ok() {
+            return Ok(());
+        }
+        // No answer: the process is ended. The conversation is in the CLI's
+        // transcript, so the next message resumes it in a new process.
+        let how = "Claude Code did not answer and was ended";
+        self.shared.closed.store(true, Ordering::SeqCst);
+        self.shared.proc.kill();
+        self.shared.interrupted.store(false, Ordering::SeqCst);
+        self.shared.busy.store(false, Ordering::SeqCst);
+        *self.shared.pending.lock().unwrap() = Pending::default();
+        self.shared.emit(BackendEvent::Persist {
+            kind: kind::INFO,
+            data: json!({"sub": "abort", "text": format!("Stopped: {how}. The next message starts it again.")}),
+        });
+        self.shared.emit(BackendEvent::State(SessionState::Idle, None));
+        self.shared.emit(BackendEvent::Detached(how.to_owned()));
+        Ok(())
     }
 
     pub fn commands(&self) -> Vec<CommandInfo> {

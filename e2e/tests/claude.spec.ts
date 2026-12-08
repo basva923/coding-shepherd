@@ -90,6 +90,20 @@ test.describe('Claude Code', () => {
     });
   }
 
+  test('a turn is stopped also when the agent does not answer', async ({ page, request }) => {
+    test.setTimeout(60_000);
+    const session = await startSession(request, { backend: 'claude', cwd: repo, prompt: 'be deaf to me', title: 'Claude hangs' });
+    await openSession(page, session.id);
+    await waitForState(request, session.id, 'running');
+    await page.getByRole('button', { name: 'Stop', exact: true }).click();
+    // Nobody waits for an agent that hangs: after a moment its process is ended.
+    await waitForState(request, session.id, 'idle');
+    await expect(page.getByText('Stopped: Claude Code did not answer and was ended')).toBeVisible();
+    // The next message resumes the conversation in a new process.
+    await send(page, 'still there');
+    await expect(replies(page).last()).toContainText('Claude heard: still there');
+  });
+
   test('tool requests wait for approval, and questions are answered', async ({ page, request }) => {
     const session = await startSession(request, { backend: 'claude', cwd: repo, permission_mode: 'ask', prompt: 'this needs permission', title: 'Claude asks' });
     await openSession(page, session.id);
