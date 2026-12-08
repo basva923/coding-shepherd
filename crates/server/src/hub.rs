@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use shepherd_protocol::sign::Identity;
 use shepherd_protocol::{
     CommandInfo, Delivery, DiffMode, DiffResult, DirListing, Event, FilePatch, Folder, FoundConversation, FsChunk, FsListing, FsWritten, LoginPrompt,
-    PatchRequest, PermissionMode, Request, SessionKind, SessionSpec, SessionState, ToServer, ToWorker, WorkerInfo, enc, kind, now_ms,
+    PatchRequest, PermissionMode, Request, SessionKind, SessionSpec, SessionState, ToServer, ToWorker, WorkerInfo, WorktreeInfo, enc, kind, now_ms,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -44,6 +44,9 @@ const PICTURES_SINCE: &str = "0.11.0";
 const SHELL_SINCE: &str = "0.11.0";
 /// The worker version that first forked a conversation.
 const FORK_SINCE: &str = "0.13.0";
+/// A worker older than this looks in the session's own folder whatever
+/// worktree is named.
+const WORKTREES_SINCE: &str = "0.16.0";
 
 /// A message for connected browsers.
 #[derive(Clone)]
@@ -183,6 +186,30 @@ pub struct NewSession {
 }
 
 type PendingReply = (String, oneshot::Sender<Result<Value, String>>);
+
+/// The working copy a request about files or changes is about: a session's
+/// own folder, or another worktree of its repository (see
+/// [`Hub::worktree_arg`]).
+#[derive(Clone, Copy)]
+pub struct Tree<'a> {
+    pub session_id: &'a str,
+    pub worktree: Option<&'a str>,
+}
+
+impl<'a> Tree<'a> {
+    /// The session's own folder.
+    pub fn own(session_id: &'a str) -> Self {
+        Tree { session_id, worktree: None }
+    }
+
+    fn session(&self) -> String {
+        self.session_id.to_owned()
+    }
+
+    fn worktree(&self) -> Option<String> {
+        self.worktree.map(str::to_owned)
+    }
+}
 
 pub struct Hub {
     pub db: Db,
@@ -1521,19 +1548,35 @@ impl Hub {
         Ok(())
     }
 
-    pub async fn diff(&self, session_id: &str, mode: DiffMode) -> Result<DiffResult, String> {
+    /// The worktrees of the repository a session works in, its own first.
+    pub async fn worktrees(&self, session_id: &str) -> Result<Vec<WorktreeInfo>, String> {
         let session = self.session(session_id).ok_or("unknown session")?;
-        let value = self.request(&session.worker_id, Request::Diff { session_id: session_id.to_owned(), mode }, Duration::from_secs(45)).await?;
-        let diff: DiffResult = serde_json::from_value(value).map_err(|e| e.to_string())?;
+        self.worker_can(&session.worker_id, WORKTREES_SINCE, "show the worktrees of a repository")?;
+        self.session_request(session_id, Request::Worktrees { session_id: session_id.to_owned() }, Duration::from_secs(20)).await
+    }
+
+    /// The worktree a request about a session's files names, as it goes to
+    /// the worker: which decides whether it is one of the session's
+    /// repository. `None` is the session's own folder.
+    pub fn worktree_arg(&self, session_id: &str, worktree: Option<String>) -> Result<Option<String>, String> {
+        let Some(worktree) = worktree.filter(|w| !w.is_empty()) else { return Ok(None) };
+        let session = self.session(session_id).ok_or("unknown session")?;
+        self.worker_can(&session.worker_id, WORKTREES_SINCE, "show another worktree")?;
+        Ok(Some(worktree))
+    }
+
+    pub async fn diff(&self, at: Tree<'_>, mode: DiffMode) -> Result<DiffResult, String> {
+        let diff: DiffResult =
+            self.session_request(at.session_id, Request::Diff { session_id: at.session(), mode, worktree: at.worktree() }, Duration::from_secs(45)).await?;
         if diff.is_git && diff.base_id.is_none() {
             return Err("This worker still runs an older version. It updates itself as soon as none of its sessions is working.".into());
         }
         Ok(diff)
     }
 
-    pub async fn diff_patches(&self, session_id: &str, base: &str, files: Vec<PatchRequest>) -> Result<Vec<FilePatch>, String> {
-        let request = Request::DiffPatches { session_id: session_id.to_owned(), base: base.to_owned(), files };
-        self.session_request(session_id, request, Duration::from_secs(60)).await
+    pub async fn diff_patches(&self, at: Tree<'_>, base: &str, files: Vec<PatchRequest>) -> Result<Vec<FilePatch>, String> {
+        let request = Request::DiffPatches { session_id: at.session(), base: base.to_owned(), files, worktree: at.worktree() };
+        self.session_request(at.session_id, request, Duration::from_secs(60)).await
     }
 
     pub async fn list_dir(&self, worker_id: &str, path: &str) -> Result<DirListing, String> {
@@ -1553,19 +1596,20 @@ impl Hub {
         self.session_request(session_id, Request::Commands { session_id: session_id.to_owned() }, Duration::from_secs(100)).await
     }
 
-    pub async fn fs_list(&self, session_id: &str, path: &str) -> Result<FsListing, String> {
-        self.session_request(session_id, Request::FsList { session_id: session_id.to_owned(), path: path.to_owned() }, Duration::from_secs(20)).await
+    pub async fn fs_list(&self, at: Tree<'_>, path: &str) -> Result<FsListing, String> {
+        let request = Request::FsList { session_id: at.session(), path: path.to_owned(), worktree: at.worktree() };
+        self.session_request(at.session_id, request, Duration::from_secs(20)).await
     }
 
-    pub async fn fs_read(&self, session_id: &str, path: &str, offset: u64, len: u32) -> Result<FsChunk, String> {
-        let request = Request::FsRead { session_id: session_id.to_owned(), path: path.to_owned(), offset, len };
-        self.session_request(session_id, request, Duration::from_secs(30)).await
+    pub async fn fs_read(&self, at: Tree<'_>, path: &str, offset: u64, len: u32) -> Result<FsChunk, String> {
+        let request = Request::FsRead { session_id: at.session(), path: path.to_owned(), offset, len, worktree: at.worktree() };
+        self.session_request(at.session_id, request, Duration::from_secs(30)).await
     }
 
     #[allow(clippy::too_many_arguments)]
     pub async fn fs_write(
         &self,
-        session_id: &str,
+        at: Tree<'_>,
         path: &str,
         upload_id: &str,
         offset: u64,
@@ -1574,25 +1618,27 @@ impl Hub {
         expect_mtime: Option<i64>,
     ) -> Result<FsWritten, String> {
         let request = Request::FsWrite {
-            session_id: session_id.to_owned(),
+            session_id: at.session(),
             path: path.to_owned(),
             upload_id: upload_id.to_owned(),
             offset,
             data: enc::b64(data),
             done,
             expect_mtime,
+            worktree: at.worktree(),
         };
-        self.session_request(session_id, request, Duration::from_secs(60)).await
+        self.session_request(at.session_id, request, Duration::from_secs(60)).await
     }
 
     /// Part of a file as it is on one side of a session's diff.
-    pub async fn diff_blob(&self, session_id: &str, base: &str, path: &str, old: bool, offset: u64, len: u32) -> Result<FsChunk, String> {
-        let request = Request::DiffBlob { session_id: session_id.to_owned(), base: base.to_owned(), path: path.to_owned(), old, offset, len };
-        self.session_request(session_id, request, Duration::from_secs(60)).await
+    pub async fn diff_blob(&self, at: Tree<'_>, base: &str, path: &str, old: bool, offset: u64, len: u32) -> Result<FsChunk, String> {
+        let request = Request::DiffBlob { session_id: at.session(), base: base.to_owned(), path: path.to_owned(), old, offset, len, worktree: at.worktree() };
+        self.session_request(at.session_id, request, Duration::from_secs(60)).await
     }
 
-    pub async fn fs_delete(&self, session_id: &str, path: &str) -> Result<(), String> {
-        self.session_request(session_id, Request::FsDelete { session_id: session_id.to_owned(), path: path.to_owned() }, Duration::from_secs(20)).await
+    pub async fn fs_delete(&self, at: Tree<'_>, path: &str) -> Result<(), String> {
+        let request = Request::FsDelete { session_id: at.session(), path: path.to_owned(), worktree: at.worktree() };
+        self.session_request(at.session_id, request, Duration::from_secs(20)).await
     }
 
     /// Start signing an agent in on a worker; the code is for the owner.

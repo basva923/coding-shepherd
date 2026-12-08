@@ -1,4 +1,5 @@
-// The file browser and editor for a session's working copy.
+// The file browser and editor for a session's working copy, or for another
+// worktree of its repository (see ../worktrees).
 //
 // Left: the directory tree, loaded one directory at a time. Right: the
 // selected file — text in the editor (with a rendered preview for
@@ -10,14 +11,16 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { ApiError, api, errorMessage } from '../api';
 import { languageOf } from '../highlight';
 import { formatBytes, pictureType, setPrefs, usePrefs, type FileTarget } from '../lib';
-import { FileFolder, FileLinks, Markdown } from '../markdown';
-import { removeComment, saveComment, useReview } from '../review';
+import { FileFolder, FileLinks, FileWorktree, Markdown } from '../markdown';
+import { commentsIn, removeComment, saveComment, useReview } from '../review';
 import { attempt, notify } from '../store';
 import type { FsEntry, FsListing, Session } from '../types';
 import { Banner, Button, Dialog, Empty, Field, Icon, IconButton, Spinner } from '../ui';
+import { useWorktrees, worktreeQuery } from '../worktrees';
 import { Editor } from './Editor';
 import { Picture } from './Picture';
 import { CommentBox, ReviewButton } from './Review';
+import { WorktreePicker } from './Worktrees';
 
 /** Pictures larger than this are offered for download instead of shown. */
 const MAX_IMAGE = 12 * 1024 * 1024;
@@ -32,7 +35,7 @@ type Doc =
   | { kind: 'image'; path: string; type: string; mtime: number }
   | { kind: 'closed'; path: string; reason: string };
 
-/** What the browser remembers per session while the app is open. */
+/** What the browser remembers per session and worktree while the app is open. */
 interface Memory {
   expanded: Set<string>;
   doc: Doc | null;
@@ -40,11 +43,12 @@ interface Memory {
   folder: string;
 }
 const memories = new Map<string, Memory>();
-function memoryOf(sessionId: string): Memory {
-  let memory = memories.get(sessionId);
+function memoryOf(sessionId: string, worktree: string): Memory {
+  const key = `${sessionId}\n${worktree}`;
+  let memory = memories.get(key);
   if (!memory) {
     memory = { expanded: new Set(), doc: null, folder: '' };
-    memories.set(sessionId, memory);
+    memories.set(key, memory);
   }
   return memory;
 }
@@ -79,9 +83,26 @@ function NewFile({ folder, onCreate, onClose }: { folder: string; onCreate: (pat
   );
 }
 
-export function Files({ session, online, target }: { session: Session; online: boolean; target?: FileTarget }) {
-  const memory = memoryOf(session.id);
+interface Props {
+  session: Session;
+  online: boolean;
+  target?: FileTarget;
+}
+
+export function Files(props: Props) {
+  const { session, online } = props;
+  // Listed anew when the agent finished a turn: it may have made a worktree.
+  const { list, chosen } = useWorktrees(session.id, `${online} ${session.state === 'idle'}`);
+  // Another worktree is other files: nothing of the one shown before applies.
+  return <Tree key={chosen} {...props} worktree={chosen} trees={<WorktreePicker sessionId={session.id} list={list} chosen={chosen} />} />;
+}
+
+/** The files of one working copy: `worktree` is its folder, or empty for the session's own. */
+function Tree({ session, online, target, worktree, trees }: Props & { worktree: string; trees: React.ReactNode }) {
+  const memory = memoryOf(session.id, worktree);
   const base = `/api/sessions/${session.id}/files`;
+  /** The address of a file, or of what else there is to ask about one (`/text`, `/raw`). */
+  const url = useCallback((path: string, what = '') => `${base}${what}?path=${encodeURIComponent(path)}${worktreeQuery(worktree, '&')}`, [base, worktree]);
   const [listings, setListings] = useState<Record<string, FsListing | { error: string } | undefined>>({});
   const [expanded, setExpanded] = useState(memory.expanded);
   const [folder, setFolder] = useState(memory.folder);
@@ -95,7 +116,7 @@ export function Files({ session, online, target }: { session: Session; online: b
   /** The lines a review comment is being written on. */
   const [commenting, setCommenting] = useState<{ line: number; endLine: number } | null>(null);
   const [reveal, setReveal] = useState<{ line: number; nonce: number } | undefined>();
-  const comments = useReview(session.id);
+  const comments = commentsIn(useReview(session.id), worktree);
   const { wrapLines } = usePrefs();
   const picker = useRef<HTMLInputElement>(null);
   const docRef = useRef(doc);
@@ -112,13 +133,13 @@ export function Files({ session, online, target }: { session: Session; online: b
   const loadDir = useCallback(
     async (path: string) => {
       try {
-        const listing = await api.get<FsListing>(`${base}?path=${encodeURIComponent(path)}`);
+        const listing = await api.get<FsListing>(url(path));
         setListings((current) => ({ ...current, [path]: listing }));
       } catch (error) {
         setListings((current) => ({ ...current, [path]: { error: errorMessage(error) } }));
       }
     },
-    [base],
+    [url],
   );
 
   const refresh = useCallback(() => {
@@ -141,7 +162,7 @@ export function Files({ session, online, target }: { session: Session; online: b
       }
       setDoc({ kind: 'loading', path });
       try {
-        const file = await api.get<{ text: string; mtime: number }>(`${base}/text?path=${encodeURIComponent(path)}`);
+        const file = await api.get<{ text: string; mtime: number }>(url(path, '/text'));
         if (docRef.current?.path === path) setDoc({ kind: 'text', path, text: file.text, saved: file.text, mtime: file.mtime });
       } catch (error) {
         if (docRef.current?.path !== path) return;
@@ -150,7 +171,7 @@ export function Files({ session, online, target }: { session: Session; online: b
         setDoc({ kind: 'closed', path, reason });
       }
     },
-    [base, setDoc],
+    [url, setDoc],
   );
 
   const select = (path: string, entry: FsEntry) => {
@@ -212,7 +233,7 @@ export function Files({ session, online, target }: { session: Session; online: b
     if (current?.kind !== 'text' || saving) return;
     setSaving(true);
     try {
-      const written = await api.put<{ mtime: number }>(`${base}/text?path=${encodeURIComponent(current.path)}`, { text: current.text, mtime: overwrite ? undefined : current.mtime });
+      const written = await api.put<{ mtime: number }>(url(current.path, '/text'), { text: current.text, mtime: overwrite ? undefined : current.mtime });
       setConflict(false);
       // Keep whatever was typed while the save was under way.
       const latest = docRef.current;
@@ -229,7 +250,7 @@ export function Files({ session, online, target }: { session: Session; online: b
     setUploading(true);
     let done = 0;
     for (const file of Array.from(files)) {
-      const uploaded = await attempt(() => api.upload(`${base}/raw?path=${encodeURIComponent(join(folder, file.name))}`, file));
+      const uploaded = await attempt(() => api.upload(url(join(folder, file.name), '/raw'), file));
       if (uploaded) done++;
     }
     setUploading(false);
@@ -238,7 +259,7 @@ export function Files({ session, online, target }: { session: Session; online: b
   };
 
   const create = async (path: string) => {
-    const created = await attempt(() => api.put(`${base}/text?path=${encodeURIComponent(path)}`, { text: '' }));
+    const created = await attempt(() => api.put(url(path, '/text'), { text: '' }));
     if (!created) return;
     setCreating(false);
     // Show the new file where it landed.
@@ -252,7 +273,7 @@ export function Files({ session, online, target }: { session: Session; online: b
 
   const remove = async () => {
     if (!doc || !confirm(`Delete ${doc.path}? This cannot be undone.`)) return;
-    const removed = await attempt(() => api.delete(`${base}?path=${encodeURIComponent(doc.path)}`));
+    const removed = await attempt(() => api.delete(url(doc.path)));
     if (!removed) return;
     void loadDir(parentOf(doc.path));
     setDoc(null);
@@ -291,7 +312,7 @@ export function Files({ session, online, target }: { session: Session; online: b
     );
   };
 
-  const rawUrl = doc ? `${base}/raw?path=${encodeURIComponent(doc.path)}` : '';
+  const rawUrl = doc ? url(doc.path, '/raw') : '';
   const markdown = doc?.kind === 'text' && languageOf(doc.path) === 'md';
 
   // Review comments on the open file.
@@ -311,7 +332,7 @@ export function Files({ session, online, target }: { session: Session; online: b
           initial={existing?.text}
           onSave={(text) => {
             const quote = doc.text.split('\n').slice(line - 1, endLine).join('\n');
-            saveComment(session.id, { id: existing?.id, path: doc.path, line, endLine: endLine > line ? endLine : undefined, side: 'new', quote, text });
+            saveComment(session.id, { id: existing?.id, worktree: worktree || undefined, path: doc.path, line, endLine: endLine > line ? endLine : undefined, side: 'new', quote, text });
             setCommenting(null);
           }}
           onCancel={() => setCommenting(null)}
@@ -331,7 +352,7 @@ export function Files({ session, online, target }: { session: Session; online: b
     <div className="files">
       <div className="tree">
         <div className="tree-head">
-          <b title={session.spec.cwd}>{folder ? `${folder}/` : 'Files'}</b>
+          <b title={worktree || session.spec.cwd}>{folder ? `${folder}/` : 'Files'}</b>
           <ReviewButton session={session} compact />
           <IconButton icon="plus" label={`New file in ${folder || 'the top folder'}`} onClick={() => setCreating(true)} disabled={!online} />
           <IconButton icon="upload" label={`Upload to ${folder || 'the top folder'}`} busy={uploading} onClick={() => picker.current?.click()} disabled={!online} />
@@ -348,6 +369,7 @@ export function Files({ session, online, target }: { session: Session; online: b
             }}
           />
         </div>
+        {trees}
         <div
           className={`tree-scroll ${dropping ? 'dropping' : ''}`}
           onDragOver={(event) => {
@@ -426,9 +448,11 @@ export function Files({ session, online, target }: { session: Session; online: b
                   <div className="viewer-scroll">
                     {/* The pictures and files a document names are those next to it. */}
                     <FileLinks.Provider value={session.id}>
-                      <FileFolder.Provider value={parentOf(doc.path)}>
-                        <Markdown text={doc.text} />
-                      </FileFolder.Provider>
+                      <FileWorktree.Provider value={worktree}>
+                        <FileFolder.Provider value={parentOf(doc.path)}>
+                          <Markdown text={doc.text} />
+                        </FileFolder.Provider>
+                      </FileWorktree.Provider>
                     </FileLinks.Provider>
                   </div>
                 ) : (

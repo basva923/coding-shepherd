@@ -275,6 +275,10 @@ here has an end-to-end test (named in brackets; `smoke` is
 - Large files stay fast: only the visible lines are drawn [files].
 - A `file:line` in a message is a link that opens the file at that line
   [review].
+- **The files of another worktree**: when the session's repository has more
+  than one worktree — another session's, or one the agent made itself — a
+  picker chooses whose files are shown, edited, uploaded and downloaded
+  [worktree].
 
 ## Changes and reviews
 
@@ -298,6 +302,13 @@ here has an end-to-end test (named in brackets; `smoke` is
   scrolled [changes].
 - After a refresh only files that changed are fetched again, and a comment
   being written stays [changes].
+- **The changes of another worktree**: the same picker in the Changes view
+  shows what is uncommitted in any worktree of the repository, or what its
+  branch changed. Files and Changes look at the same worktree; a comment
+  made there is sent with the review under the name of its worktree, and a
+  worktree that is removed is no longer looked at. Nothing but a worktree of
+  the session's own repository can be asked for [worktree, unit tests in
+  `git.rs`].
 - Optional per-session git worktree, so several sessions can change one
   repository at once [smoke].
 - While the worktree is set up the session shows it as a step: the progress

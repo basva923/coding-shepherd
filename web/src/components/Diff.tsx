@@ -1,6 +1,7 @@
 // What a session changed: file list plus a unified diff, against one of
 // three bases (uncommitted work, since the session started, or the branch
-// point from the default branch). Lines can be commented on; the comments
+// point from the default branch). Another worktree of the session's
+// repository can be looked at instead (see ../worktrees). Lines can be commented on; the comments
 // become a review (see Review.tsx).
 //
 // The list of files comes first; the changes in a file are fetched when it
@@ -11,13 +12,15 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useReducer, use
 import { api, errorMessage } from '../api';
 import { blockAt, blockInView, carryOver, folderPaths, folderTree, foldedAtFirst, inTreeOrder, layOut, place, PatchLoader, rowAt, rowHeight, rowTop, type Block, type Layout, type Line, type Side } from '../diff';
 import { filePath, pictureType, setPrefs, usePrefs } from '../lib';
-import { removeComment, saveComment, useReview, type ReviewComment } from '../review';
+import { commentsIn, removeComment, saveComment, useReview, type ReviewComment } from '../review';
 import type { DiffFile, DiffMode, DiffResult, Session } from '../types';
 import { Banner, Button, Empty, Icon, IconButton, Segmented } from '../ui';
+import { useWorktrees, worktreeQuery } from '../worktrees';
 import { breaks } from '../wrap';
 import { DiffIndex } from './DiffIndex';
 import { Picture } from './Picture';
 import { CommentBox, CommentNote, ReviewButton } from './Review';
+import { WorktreePicker } from './Worktrees';
 
 const MODES: { id: DiffMode; label: string; hint: string }[] = [
   { id: 'worktree', label: 'Uncommitted', hint: 'Changes in the working copy that are not committed yet' },
@@ -101,6 +104,7 @@ function placeLabel(path: string, at: { side: Side; line: number }): string {
 
 interface NotesProps {
   sessionId: string;
+  worktree: string;
   path: string;
   line: Line;
   top: number;
@@ -114,7 +118,7 @@ interface NotesProps {
 }
 
 /** The comments on a line, or the box one is written in. Reports how high it is. */
-function Notes({ sessionId, path, line, top, comments, editing, draft, onDraft, onEdit, onHeight }: NotesProps) {
+function Notes({ sessionId, worktree, path, line, top, comments, editing, draft, onDraft, onEdit, onHeight }: NotesProps) {
   const box = useRef<HTMLDivElement>(null);
   const report = useRef(onHeight);
   report.current = onHeight;
@@ -160,7 +164,7 @@ function Notes({ sessionId, path, line, top, comments, editing, draft, onDraft, 
             draft={draft}
             onDraft={onDraft}
             onSave={(text) => {
-              saveComment(sessionId, { path, line: at.line, side: at.side, quote: line.text, text });
+              saveComment(sessionId, { worktree: worktree || undefined, path, line: at.line, side: at.side, quote: line.text, text });
               done();
             }}
             onCancel={done}
@@ -174,6 +178,8 @@ function Notes({ sessionId, path, line, top, comments, editing, draft, onDraft, 
 interface FileBlockProps {
   block: Block;
   sessionId: string;
+  /** The worktree the files are in, when it is not the session's own. */
+  worktree: string;
   /** The commit the diff compares with; empty when there is none. */
   base: string;
   /** The part of the column that is drawn. */
@@ -194,7 +200,7 @@ interface FileBlockProps {
 }
 
 /** The lines of a file that are on screen: all of them in one column, or those of one side. */
-function Lines({ block, sessionId, side, first, last, columns, comments, editing, drafts, onEdit, onHeight, onRetry }: Omit<FileBlockProps, 'from' | 'to' | 'split' | 'onFold' | 'base'> & { side?: Side; first: number; last: number }) {
+function Lines({ block, sessionId, worktree, side, first, last, columns, comments, editing, drafts, onEdit, onHeight, onRetry }: Omit<FileBlockProps, 'from' | 'to' | 'split' | 'onFold' | 'base'> & { side?: Side; first: number; last: number }) {
   const { file, notes } = block;
   const { error } = block.state;
   const patch = block.state.patch!;
@@ -236,6 +242,7 @@ function Lines({ block, sessionId, side, first, last, columns, comments, editing
           <Notes
             key={note.spot}
             sessionId={sessionId}
+            worktree={worktree}
             path={file.path}
             line={line}
             top={rowTop(block, note.row) + rowHeight(block, note.row)}
@@ -276,13 +283,13 @@ function Sides({ height, old, now }: { height: number; old: ReactNode; now: Reac
  * is in the working copy. Both are fetched as the files they are, when they
  * come on screen.
  */
-function PictureChange({ sessionId, base, file, height }: { sessionId: string; base: string; file: DiffFile; height: number }) {
+function PictureChange({ sessionId, worktree, base, file, height }: { sessionId: string; worktree: string; base: string; file: DiffFile; height: number }) {
   const side = (old: boolean) => {
     const path = old ? (file.old_path ?? file.path) : file.path;
     const type = pictureType(path) ?? pictureType(file.path)!;
     // The old side never changes; the new one is another picture whenever the file is.
     const which = old ? `side=old&base=${base}` : `side=new&v=${encodeURIComponent(file.version)}`;
-    return <Picture src={`/api/sessions/${sessionId}/diff/blob?${which}&path=${encodeURIComponent(path)}`} type={type} alt={old ? `${path} before` : path} className="picture-fit" info />;
+    return <Picture src={`/api/sessions/${sessionId}/diff/blob?${which}&path=${encodeURIComponent(path)}${worktreeQuery(worktree, '&')}`} type={type} alt={old ? `${path} before` : path} className="picture-fit" info />;
   };
   // Without a commit to compare with, everything is new.
   const added = file.status === 'A' || !base;
@@ -306,7 +313,7 @@ function PictureChange({ sessionId, base, file, height }: { sessionId: string; b
 }
 
 function FileBlock({ from, to, split, onFold, base, ...shared }: FileBlockProps) {
-  const { block, sessionId, comments, onRetry } = shared;
+  const { block, sessionId, worktree, comments, onRetry } = shared;
   const { file, state, open } = block;
   const rows = state.patch?.rows(split) ?? 0;
   const bodyTop = block.top + (block.height - block.body);
@@ -356,7 +363,7 @@ function FileBlock({ from, to, split, onFold, base, ...shared }: FileBlockProps)
           <div className="diff-note">{message}</div>
         </div>
       ) : block.picture ? (
-        <PictureChange sessionId={sessionId} base={base} file={file} height={block.body} />
+        <PictureChange sessionId={sessionId} worktree={worktree} base={base} file={file} height={block.body} />
       ) : split ? (
         <Sides height={block.body} old={<Lines {...shared} side="old" first={first} last={last} />} now={<Lines {...shared} side="new" first={first} last={last} />} />
       ) : (
@@ -372,6 +379,7 @@ const NOBODY: ReviewComment[] = [];
 
 interface BodyProps {
   session: Session;
+  worktree: string;
   /** The commit the diff compares with. */
   base: string;
   files: DiffFile[];
@@ -387,10 +395,11 @@ interface BodyProps {
   onRoom: (enough: boolean) => void;
 }
 
-function DiffBody({ session, base, files, loader, loaded, tree, collapsed, onToggle, sideBySide, wrap, onRoom }: BodyProps) {
+function DiffBody({ session, worktree, base, files, loader, loaded, tree, collapsed, onToggle, sideBySide, wrap, onRoom }: BodyProps) {
   const content = useRef<HTMLDivElement>(null);
   const probe = useRef<HTMLDivElement>(null);
-  const comments = useReview(session.id);
+  const review = useReview(session.id);
+  const comments = useMemo(() => commentsIn(review, worktree), [review, worktree]);
   /** Files folded or opened by hand; the others are as they started. */
   const [folds, setFolds] = useState<ReadonlyMap<string, boolean>>(new Map());
   /** Per file, the line a comment is being written on (`side:line`), or the id of the comment being edited. */
@@ -570,6 +579,7 @@ function DiffBody({ session, base, files, loader, loaded, tree, collapsed, onTog
               key={block.file.path}
               block={block}
               sessionId={session.id}
+              worktree={worktree}
               base={base}
               from={from}
               to={to}
@@ -602,19 +612,25 @@ export function DiffView({ session }: { session: Session }) {
   /** The latest request: an answer to an earlier one is of no use any more. */
   const request = useRef(0);
   const kept = useRef<{ of: string; loader: PatchLoader } | null>(null);
+  const idle = session.state === 'idle';
+  // Listed anew when the agent finished a turn: it may have made a worktree.
+  const { list, chosen: worktree } = useWorktrees(session.id, idle);
+  // The session did not start in another worktree: there is no "since it started" there.
+  const modes = worktree ? MODES.filter((m) => m.id !== 'session') : MODES;
+  const compared = worktree && mode === 'session' ? 'branch' : mode;
 
   const load = useCallback(async () => {
     const mine = ++request.current;
     setLoading(true);
     setError('');
     try {
-      const diff = await api.get<DiffResult>(`/api/sessions/${session.id}/diff?mode=${mode}`);
+      const diff = await api.get<DiffResult>(`/api/sessions/${session.id}/diff?mode=${compared}${worktreeQuery(worktree, '&')}`);
       if (mine !== request.current) return;
       const files = inTreeOrder(diff.files);
-      const of = `${session.id} ${mode}`;
+      const of = `${session.id} ${compared} ${worktree}`;
       setError(diff.error ?? '');
       // The same comparison again keeps the patches it has.
-      const loader = kept.current?.of === of ? kept.current.loader : new PatchLoader(session.id, notice);
+      const loader = kept.current?.of === of ? kept.current.loader : new PatchLoader(session.id, notice, worktree);
       loader.update(diff.base_id ?? '', files);
       kept.current = { of, loader };
       setShown({ diff, files, loader, of });
@@ -623,12 +639,12 @@ export function DiffView({ session }: { session: Session }) {
     } finally {
       if (mine === request.current) setLoading(false);
     }
-  }, [session.id, mode]);
+  }, [session.id, compared, worktree]);
 
-  // Reload when the mode changes and whenever the agent finishes a turn.
+  // Reload when the mode or the worktree changes and whenever the agent finishes a turn.
   useEffect(() => {
     void load();
-  }, [load, session.state === 'idle']);
+  }, [load, idle]);
   const loader = shown?.loader;
   useEffect(() => {
     loader?.open();
@@ -662,7 +678,8 @@ export function DiffView({ session }: { session: Session }) {
             )}
           </span>
         )}
-        <Segmented label="Compare with" options={MODES} value={mode} onChange={setMode} />
+        <WorktreePicker sessionId={session.id} list={list} chosen={worktree} />
+        <Segmented label="Compare with" options={modes} value={compared} onChange={setMode} />
         {diff?.is_git && (
           <span className="muted small toolbar-info" title={`${diff.branch} @ ${diff.head}, compared with ${diff.base}`}>
             {diff.branch} @ {diff.head} · compared with {diff.base}
@@ -705,7 +722,7 @@ export function DiffView({ session }: { session: Session }) {
         </Empty>
       )}
       {shown && shown.files.length > 0 && (
-        <DiffBody key={shown.of} session={session} base={shown.diff.base_id ?? ''} files={shown.files} loader={shown.loader} loaded={loaded} tree={tree} collapsed={collapsed} onToggle={toggle} sideBySide={prefs.diffSplit} wrap={prefs.wrapLines} onRoom={setRoomy} />
+        <DiffBody key={shown.of} session={session} worktree={worktree} base={shown.diff.base_id ?? ''} files={shown.files} loader={shown.loader} loaded={loaded} tree={tree} collapsed={collapsed} onToggle={toggle} sideBySide={prefs.diffSplit} wrap={prefs.wrapLines} onRoom={setRoomy} />
       )}
     </div>
   );

@@ -179,6 +179,17 @@ export interface DiffFile {
   version: string;
 }
 
+/** A working copy of a repository: its main checkout or a linked worktree. */
+export interface Worktree {
+  /** Its folder on the worker. */
+  path: string;
+  /** Empty when it is on no branch. */
+  branch: string;
+  head: string;
+  /** The one the session works in. */
+  current?: boolean;
+}
+
 /** What changed: the files, without their changes (those are `FilePatch`es). */
 export interface DiffResult {
   is_git: boolean;

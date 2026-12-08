@@ -402,15 +402,17 @@ async fn delete_session(req: &mut Request) -> Api {
 }
 crate::endpoint!(delete_session_handler => delete_session);
 
+/// `GET /api/sessions/{id}/diff?mode=&worktree=` — the files that changed in
+/// the session's working copy, or in another worktree of its repository.
 async fn diff(req: &mut Request) -> Api {
-    let id = known_session(req)?;
+    let place = crate::files::Place::of(req)?;
     let mode = match req.query::<String>("mode").as_deref() {
         Some("session") => DiffMode::Session,
         Some("branch") => DiffMode::Branch,
         _ => DiffMode::Worktree,
     };
     // An offline worker is a temporary condition, not a bad request.
-    to_json(&app().hub.diff(&id, mode).await.map_err(ApiError::unavailable)?)
+    to_json(&app().hub.diff(place.tree(), mode).await.map_err(crate::files::worker_error)?)
 }
 crate::endpoint!(diff_handler => diff);
 
@@ -421,12 +423,12 @@ struct DiffPatches {
     files: Vec<PatchRequest>,
 }
 
-/// `POST /api/sessions/{id}/diff/patches` — the changes in some of the files
-/// of a diff: as many of them as fit one answer.
+/// `POST /api/sessions/{id}/diff/patches?worktree=` — the changes in some of
+/// the files of a diff: as many of them as fit one answer.
 async fn diff_patches(req: &mut Request) -> Api {
-    let id = known_session(req)?;
+    let place = crate::files::Place::of(req)?;
     let input: DiffPatches = body(req).await?;
-    Ok(json!({"files": app().hub.diff_patches(&id, &input.base, input.files).await.map_err(ApiError::unavailable)?}))
+    Ok(json!({"files": app().hub.diff_patches(place.tree(), &input.base, input.files).await.map_err(crate::files::worker_error)?}))
 }
 crate::endpoint!(diff_patches_handler => diff_patches);
 

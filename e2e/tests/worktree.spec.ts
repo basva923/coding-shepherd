@@ -1,10 +1,12 @@
 // Setting up a session's own worktree: what the repository's hook does is
 // seen while it happens, can be stopped, and its failure is explained.
+// And looking at the other worktrees of a session's repository: their
+// changes and their files.
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { expect, test } from '@playwright/test';
-import { api, makeRepo, openSession, replies, said, startSession, waitForState } from '../support';
+import { api, idleSession, makeRepo, openSession, replies, said, startSession, waitForState } from '../support';
 
 /** A repository whose `post-checkout` hook is `script`; `$0.go` is a file next to it. */
 function repoWithHook(name: string, script: string): { repo: string; go: () => void } {
@@ -101,5 +103,141 @@ test.describe('setting up a worktree', () => {
     await expect(page.locator('.tool-failed')).toContainText('Set up the worktree');
     await expect(page.getByRole('alert').filter({ hasText: 'npm ERR! no such package' })).toBeVisible();
     expect(worktrees(repo)).toBe(1);
+  });
+});
+
+/** A worktree of `repo` on a branch of its own, next to it. */
+function addWorktree(repo: string, branch: string): string {
+  const dir = `${repo}-${branch}`;
+  execFileSync('git', ['worktree', 'add', '-q', '-b', branch, dir], { cwd: repo, stdio: 'ignore' });
+  return dir;
+}
+
+const commit = (dir: string, message: string) => {
+  execFileSync('git', ['add', '-A'], { cwd: dir });
+  execFileSync('git', ['-c', 'user.email=test@example.com', '-c', 'user.name=test', 'commit', '-qm', message], { cwd: dir });
+};
+
+test.describe('another worktree of the repository', () => {
+  test('shows its changes and its files, and is reviewed and edited there', async ({ page, request }) => {
+    const session = await idleSession(request, 'trees', { 'src/app.ts': 'export const one = 1;\n' });
+    const feature = addWorktree(session.cwd, 'feature');
+    fs.writeFileSync(path.join(feature, 'feature.txt'), 'committed on the branch\n');
+    commit(feature, 'feature');
+    fs.writeFileSync(path.join(feature, 'src/app.ts'), 'export const one = 1;\nexport const two = 2;\n');
+    fs.writeFileSync(path.join(session.cwd, 'main-only.txt'), 'in the main checkout\n');
+
+    // The session's own folder at first.
+    await openSession(page, session.id, 'changes');
+    const picker = page.getByRole('combobox', { name: 'Worktree' });
+    await expect(picker.locator('option')).toHaveText(['main · this session', 'feature']);
+    await expect(picker).toHaveValue('');
+    const heads = page.locator('.diff-file-head');
+    await expect(heads).toHaveText([/main-only\.txt/]);
+    await expect(page.getByRole('tab', { name: 'This session' })).toHaveAttribute('aria-selected', 'true');
+
+    // The other worktree: what its branch changed, as the session did not start there.
+    await picker.selectOption({ label: 'feature' });
+    await expect(page.getByRole('tab', { name: 'This session' })).toHaveCount(0);
+    await expect(page.getByRole('tab', { name: 'Branch' })).toHaveAttribute('aria-selected', 'true');
+    await expect(heads).toHaveText([/src\/app\.ts/, /feature\.txt/]);
+    await expect(page.locator('.toolbar')).toContainText('feature @');
+    await expect(page.locator('.diff-line.diff-add').filter({ hasText: 'export const two = 2;' })).toBeVisible();
+    await page.getByRole('tab', { name: 'Uncommitted' }).click();
+    await expect(heads).toHaveText([/src\/app\.ts/]);
+
+    // A comment there says where it is.
+    const added = page.locator('.diff-line.diff-add').filter({ hasText: 'export const two = 2;' });
+    await added.hover();
+    await added.getByRole('button', { name: 'Comment on src/app.ts:2', exact: true }).click();
+    await page.locator('.comment-box textarea').fill('Three would be better.');
+    await page.locator('.comment-box textarea').press('Control+Enter');
+    await expect(page.locator('.comment-note')).toHaveText('Three would be better.');
+    // It is not a comment on that line of the session's own file.
+    await picker.selectOption({ label: 'main · this session' });
+    await expect(heads).toHaveText([/main-only\.txt/]);
+    await expect(page.locator('.comment-note')).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Review · 1' })).toBeVisible();
+    await picker.selectOption({ label: 'feature' });
+    await expect(page.locator('.comment-note')).toHaveCount(1);
+
+    // The files are those of the same worktree, and are changed there.
+    await page.getByRole('tab', { name: 'Files' }).click();
+    const tree = page.locator('.tree');
+    await expect(tree.getByRole('combobox', { name: 'Worktree' })).toHaveValue(feature);
+    await expect(tree.getByRole('button', { name: 'feature.txt' })).toBeVisible();
+    await expect(tree.getByRole('button', { name: 'main-only.txt' })).toHaveCount(0);
+    await tree.getByRole('button', { name: 'feature.txt' }).click();
+    const editor = page.getByRole('textbox', { name: 'File contents' });
+    await expect(editor).toHaveValue('committed on the branch\n');
+    await editor.fill('changed from the page\n');
+    await page.getByRole('button', { name: 'Save' }).click();
+    await expect.poll(() => fs.readFileSync(path.join(feature, 'feature.txt'), 'utf8')).toBe('changed from the page\n');
+    expect(fs.existsSync(path.join(session.cwd, 'feature.txt'))).toBe(false);
+
+    await tree.getByRole('combobox', { name: 'Worktree' }).selectOption({ label: 'main · this session' });
+    await expect(tree.getByRole('button', { name: 'main-only.txt' })).toBeVisible();
+    await expect(tree.getByRole('button', { name: 'feature.txt' })).toHaveCount(0);
+    await expect(editor).toHaveCount(0);
+
+    // The review names the worktree, and its link leads back there.
+    await tree.getByRole('button', { name: /^Review/ }).click();
+    const dialog = page.getByRole('dialog', { name: /^Review/ });
+    await expect(dialog.locator('.review-list li')).toContainText('feature');
+    await dialog.getByRole('button', { name: 'Send review' }).click();
+    const bubble = page.locator('.msg-review .bubble');
+    await expect(bubble).toContainText(`In the worktree ${feature}:`);
+    await bubble.getByRole('link', { name: 'src/app.ts:2' }).click();
+    await expect(page.locator('.tree').getByRole('combobox', { name: 'Worktree' })).toHaveValue(feature);
+    await expect(page.getByRole('textbox', { name: 'File contents' })).toHaveValue('export const one = 1;\nexport const two = 2;\n');
+  });
+
+  test('is offered to a session that works in a worktree of its own, and goes when it is removed', async ({ page, request }) => {
+    const repo = makeRepo('trees-own', { 'base.txt': 'base\n' });
+    const session = await startSession(request, { cwd: repo, title: 'Own tree', worktree: true });
+    await waitForState(request, session.id, 'idle');
+    const listed = (await api(request, 'get', `/api/sessions/${session.id}/worktrees`)).worktrees;
+    expect(listed.map((tree: { branch: string; current?: boolean }) => [tree.branch.replace(/\/.*/, '/…'), !!tree.current])).toEqual([['shepherd/…', true], ['main', false]]);
+    const extra = addWorktree(repo, 'extra');
+    fs.writeFileSync(path.join(extra, 'extra.txt'), 'extra\n');
+
+    await openSession(page, session.id, 'files');
+    const picker = page.getByRole('combobox', { name: 'Worktree' });
+    await expect(picker.locator('option')).toHaveText([/^shepherd\/\w+ · this session$/, 'main', 'extra']);
+    await picker.selectOption({ label: 'extra' });
+    await expect(page.locator('.tree').getByRole('button', { name: 'extra.txt' })).toBeVisible();
+
+    // Gone: the session's own files again.
+    execFileSync('git', ['worktree', 'remove', '--force', extra], { cwd: repo });
+    await page.getByRole('tab', { name: 'Changes' }).click();
+    await expect(page.getByRole('combobox', { name: 'Worktree' }).locator('option')).toHaveCount(2);
+    await expect(page.getByRole('combobox', { name: 'Worktree' })).toHaveValue('');
+  });
+
+  test('is the only other folder that can be asked for', async ({ request }) => {
+    const session = await idleSession(request, 'trees-only', { 'a.txt': 'a\n' });
+    const feature = addWorktree(session.cwd, 'feature');
+    const other = makeRepo('trees-other', { 'secret.txt': 'not yours\n' });
+    const at = (dir: string) => `worktree=${encodeURIComponent(dir)}`;
+    const files = async (dir: string) => request.get(`/api/sessions/${session.id}/files?path=&${at(dir)}`);
+
+    expect((await (await files(feature)).json()).entries.map((entry: { name: string }) => entry.name)).toEqual(['a.txt', 'README.md']);
+    // Another repository, a folder of the machine, a folder inside the worktree, another spelling of it.
+    for (const dir of [other, '/', '/etc', path.join(feature, '..'), `${feature}/`, `${session.cwd}/../${path.basename(feature)}`, '..']) {
+      const response = await files(dir);
+      expect(response.status(), dir).toBe(400);
+      expect(await response.text()).toContain('not a worktree of this session');
+      for (const url of [`diff?mode=worktree&${at(dir)}`, `files/raw?path=secret.txt&${at(dir)}`, `diff/blob?side=new&path=secret.txt&${at(dir)}`]) {
+        expect((await request.get(`/api/sessions/${session.id}/${url}`)).status(), `${url}`).toBe(400);
+      }
+    }
+    const headers = { origin: new URL((await files(feature)).url()).origin };
+    const write = await request.put(`/api/sessions/${session.id}/files/text?path=planted.txt&${at(other)}`, { headers, data: { text: 'x' } });
+    expect(write.status()).toBe(400);
+    expect(fs.existsSync(path.join(other, 'planted.txt'))).toBe(false);
+    const patches = await request.post(`/api/sessions/${session.id}/diff/patches?${at(other)}`, { headers, data: { base: '', files: [{ path: 'secret.txt', untracked: true }] } });
+    expect(patches.status()).toBe(400);
+    // And a worktree is still not a way into its repository's own data.
+    expect((await request.get(`/api/sessions/${session.id}/files?path=.git&${at(feature)}`)).status()).toBe(400);
   });
 });

@@ -644,6 +644,11 @@ pub enum Request {
     Diff {
         session_id: String,
         mode: DiffMode,
+        /// Another worktree of the session's repository to look in, as
+        /// [`WorktreeInfo::path`] names it; the session's own folder when
+        /// left out. A worker only takes one git lists for that repository.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree: Option<String>,
     },
     /// The changes in some of those files. Answer: `Vec<`[`FilePatch`]`>`, in
     /// the order asked for and only as many as fit one answer (at least one).
@@ -652,6 +657,11 @@ pub enum Request {
         /// [`DiffResult::base_id`].
         base: String,
         files: Vec<PatchRequest>,
+        /// Another worktree of the session's repository to look in, as
+        /// [`WorktreeInfo::path`] names it; the session's own folder when
+        /// left out. A worker only takes one git lists for that repository.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree: Option<String>,
     },
     /// Directory listing for the "choose a folder" picker.
     ListDir {
@@ -688,6 +698,11 @@ pub enum Request {
     FsList {
         session_id: String,
         path: String,
+        /// Another worktree of the session's repository to look in, as
+        /// [`WorktreeInfo::path`] names it; the session's own folder when
+        /// left out. A worker only takes one git lists for that repository.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree: Option<String>,
     },
     /// Part of a file. Answer: [`FsChunk`].
     FsRead {
@@ -695,6 +710,11 @@ pub enum Request {
         path: String,
         offset: u64,
         len: u32,
+        /// Another worktree of the session's repository to look in, as
+        /// [`WorktreeInfo::path`] names it; the session's own folder when
+        /// left out. A worker only takes one git lists for that repository.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree: Option<String>,
     },
     /// Part of a file being written; the last part (`done`) moves it into
     /// place. Answer: [`FsWritten`].
@@ -710,10 +730,20 @@ pub enum Request {
         /// Refuse to replace a file that changed since it was read (Unix ms).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expect_mtime: Option<i64>,
+        /// Another worktree of the session's repository to look in, as
+        /// [`WorktreeInfo::path`] names it; the session's own folder when
+        /// left out. A worker only takes one git lists for that repository.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree: Option<String>,
     },
     FsDelete {
         session_id: String,
         path: String,
+        /// Another worktree of the session's repository to look in, as
+        /// [`WorktreeInfo::path`] names it; the session's own folder when
+        /// left out. A worker only takes one git lists for that repository.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree: Option<String>,
     },
     /// Part of a picture that goes with the next message to a session (see
     /// [`ToWorker::Send`]): `size` bytes in all, these (base64url) from
@@ -744,6 +774,11 @@ pub enum Request {
         /// numbers what happens next from there.
         seq: u64,
     },
+    /// The worktrees of the repository a session works in, its own first.
+    /// Answer: `Vec<`[`WorktreeInfo`]`>`; empty outside a git repository.
+    Worktrees {
+        session_id: String,
+    },
     /// Part of a file as it is on one side of a diff, for showing a picture
     /// that changed: in the commit compared with ([`DiffResult::base_id`]),
     /// or in the working copy. `path` is as [`DiffFile`] names it, relative
@@ -756,6 +791,11 @@ pub enum Request {
         old: bool,
         offset: u64,
         len: u32,
+        /// Another worktree of the session's repository to look in, as
+        /// [`WorktreeInfo::path`] names it; the session's own folder when
+        /// left out. A worker only takes one git lists for that repository.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree: Option<String>,
     },
 }
 
@@ -822,12 +862,30 @@ pub struct FsWritten {
     pub mtime: i64,
 }
 
+/// A working copy of a repository: its main checkout or a linked worktree.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct WorktreeInfo {
+    /// Its folder on the worker, as git names it.
+    pub path: String,
+    /// The branch checked out there; empty when it is on no branch.
+    #[serde(default)]
+    pub branch: String,
+    /// The commit it is at, abbreviated.
+    #[serde(default)]
+    pub head: String,
+    /// The one the session works in.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub current: bool,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum DiffMode {
     /// Uncommitted changes in the session's working copy (incl. untracked).
     Worktree,
     /// Everything the session changed since it started (commits + uncommitted).
+    /// In another worktree than the session's own this is [`DiffMode::Branch`]:
+    /// the session did not start there.
     Session,
     /// The branch against where it forked from the repository's default branch.
     Branch,

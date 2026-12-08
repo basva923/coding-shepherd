@@ -6,6 +6,19 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-08
+
+### Added
+
+- **Look at another worktree.** When a session's repository has more than
+  one worktree — one another session works in, or one the agent made for
+  itself — **Changes** and **Files** get a picker to choose which one you
+  see: its uncommitted work or what its branch changed, and its files, which
+  you can open, edit, upload and download as usual. Both views follow the
+  same choice. A review comment made there is sent to the agent with the
+  worktree it is about. Workers need this version too; they update
+  themselves when idle.
+
 ## [0.15.0] - 2026-12-08
 
 ### Added

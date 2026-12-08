@@ -2525,7 +2525,8 @@ button.live-orb {
   white-space: nowrap;
 }
 .toolbar-info {
-  flex: 0 1 auto;
+  /* The first to give way: what it says is also in its title. */
+  flex: 0 100 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -2533,6 +2534,20 @@ button.live-orb {
 }
 .toolbar .btn {
   height: 34px;
+}
+/* The worktree looked at: as wide as its name, within reason. */
+.worktree-picker {
+  flex: 0 1 auto;
+  width: auto;
+  min-width: 96px;
+  max-width: 240px;
+  text-overflow: ellipsis;
+}
+/* In the list of files it has a row of its own. */
+.tree > .worktree-picker {
+  flex: none;
+  max-width: none;
+  margin: 6px 8px;
 }
 .diff > .banner {
   margin: 8px 16px;

@@ -463,7 +463,7 @@ res = await patches([{ path: changedFile.path, untracked: true }]);
 check(res.status === 200 && res.json.files[0].patch.includes('frobnicator') && res.json.files[0].version === changedFile.version, 'the changes in a file are fetched on demand', JSON.stringify(res.json));
 res = await patches([{ path: '../../../../../../../../etc/passwd', untracked: true }]);
 check(res.status !== 200 || (res.json.files[0].error && !res.json.files[0].patch), 'nothing outside the repository is shown as a change', JSON.stringify(res.json));
-check((await patches([{ path: changedFile.path }], '--output=/tmp/x')).status === 503, 'a diff only compares with a commit');
+check((await patches([{ path: changedFile.path }], '--output=/tmp/x')).status === 400, 'a diff only compares with a commit');
 check((await api('GET', `/api/sessions/${s1}/diff?mode=session`)).json.files.length === 1, 'session diff works');
 
 res = await api('GET', `/api/sessions/${s1}/events?before=4&limit=2`);

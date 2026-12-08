@@ -933,7 +933,7 @@ async fn run_tool(hub: &Arc<Hub>, caller: &str, name: &str, args: &Value) -> Res
                 Some("branch") => DiffMode::Branch,
                 _ => DiffMode::Session,
             };
-            let diff = hub.diff(&session.id, mode).await?;
+            let diff = hub.diff(crate::hub::Tree::own(&session.id), mode).await?;
             if !diff.is_git {
                 return Ok("That session's directory is not a git repository, so there is no diff.".into());
             }
@@ -949,7 +949,8 @@ async fn run_tool(hub: &Arc<Hub>, caller: &str, name: &str, args: &Value) -> Res
                     return Err(format!("{file} is not among the changed files"));
                 };
                 let wanted = PatchRequest { path: found.path.clone(), old_path: found.old_path.clone(), untracked: found.untracked, offset: 0 };
-                let patch = hub.diff_patches(&session.id, &diff.base_id.unwrap_or_default(), vec![wanted]).await?.pop().unwrap_or_default();
+                let patch =
+                    hub.diff_patches(crate::hub::Tree::own(&session.id), &diff.base_id.unwrap_or_default(), vec![wanted]).await?.pop().unwrap_or_default();
                 return match patch.error {
                     Some(error) => Err(error),
                     None => Ok(clip(&patch.patch, 6000)),

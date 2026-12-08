@@ -39,7 +39,7 @@ pub use backend::{BoxFuture, ToolDef, ToolHost, ToolResult};
 use copilot::CopilotHub;
 use serde_json::{Value, json};
 use session::{Cmd, Meta};
-use shepherd_protocol::{BackendInfo, Folder, FoundConversation, LoginPrompt, ModelInfo, Request, SessionSpec, ToServer, ToWorker, WorkerInfo, kind};
+use shepherd_protocol::{BackendInfo, DiffMode, Folder, FoundConversation, LoginPrompt, ModelInfo, Request, SessionSpec, ToServer, ToWorker, WorkerInfo, kind};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -727,8 +727,18 @@ impl Worker {
         result.await.map_err(|_| "the session has ended")?
     }
 
-    async fn session_root(&self, session_id: &str) -> Result<fs::Root, String> {
-        fs::Root::open(&self.session_dir(session_id).await?).await
+    /// The folder a request about a session's files is about: the session's
+    /// own, or another worktree of its repository (see [`git::worktree_dir`]).
+    async fn tree_dir(&self, session_id: &str, worktree: Option<&str>) -> Result<PathBuf, String> {
+        let dir = self.session_dir(session_id).await?;
+        match worktree {
+            Some(wanted) => git::worktree_dir(&dir, wanted).await,
+            None => Ok(dir),
+        }
+    }
+
+    async fn session_root(&self, session_id: &str, worktree: Option<&str>) -> Result<fs::Root, String> {
+        fs::Root::open(&self.tree_dir(session_id, worktree).await?).await
     }
 
     /// Start signing a backend in; a fresh description follows when done.
@@ -848,10 +858,12 @@ impl Worker {
                 self.update_agent(&backend)?;
                 Ok(Value::Null)
             }
-            Request::FsList { session_id, path } => value(self.session_root(&session_id).await?.list(&path).await?),
-            Request::FsRead { session_id, path, offset, len } => value(self.session_root(&session_id).await?.read(&path, offset, len).await?),
-            Request::FsWrite { session_id, path, upload_id, offset, data, done, expect_mtime } => {
-                let root = self.session_root(&session_id).await?;
+            Request::FsList { session_id, path, worktree } => value(self.session_root(&session_id, worktree.as_deref()).await?.list(&path).await?),
+            Request::FsRead { session_id, path, offset, len, worktree } => {
+                value(self.session_root(&session_id, worktree.as_deref()).await?.read(&path, offset, len).await?)
+            }
+            Request::FsWrite { session_id, path, upload_id, offset, data, done, expect_mtime, worktree } => {
+                let root = self.session_root(&session_id, worktree.as_deref()).await?;
                 value(root.write(&self.shared.staging_dir(), &path, &upload_id, offset, &data, done, expect_mtime).await?)
             }
             Request::Picture { session_id, id, size, offset, data } => {
@@ -861,20 +873,29 @@ impl Worker {
                 self.shared.staged.lock().unwrap().add(&session_id, &id, size, offset, &bytes)?;
                 Ok(Value::Null)
             }
-            Request::FsDelete { session_id, path } => {
-                self.session_root(&session_id).await?.delete(&path).await?;
+            Request::FsDelete { session_id, path, worktree } => {
+                self.session_root(&session_id, worktree.as_deref()).await?.delete(&path).await?;
                 Ok(Value::Null)
             }
-            Request::Diff { session_id, mode } => {
+            Request::Worktrees { session_id } => value(git::worktrees(&self.session_dir(&session_id).await?).await),
+            Request::Diff { session_id, mode, worktree: Some(wanted) } => {
+                let dir = self.tree_dir(&session_id, Some(&wanted)).await?;
+                // The session did not start there: what its branch changed is the nearest thing.
+                let mode = if mode == DiffMode::Session { DiffMode::Branch } else { mode };
+                value(diff::list(&dir, mode, None).await)
+            }
+            Request::Diff { session_id, mode, worktree: None } => {
                 let mailbox = self.mailbox(&session_id).ok_or("this session is not known on the worker")?;
                 let (reply, result) = oneshot::channel();
                 mailbox.send(Cmd::Diff { mode, reply }).map_err(|_| "the session has ended")?;
                 let diff = result.await.map_err(|_| "the session has ended")??;
                 serde_json::to_value(diff).map_err(|e| e.to_string())
             }
-            Request::DiffPatches { session_id, base, files } => value(diff::patches(&self.session_dir(&session_id).await?, &base, files).await?),
-            Request::DiffBlob { session_id, base, path, old, offset, len } => {
-                value(diff::blob(&self.session_dir(&session_id).await?, &base, &path, old, offset, len).await?)
+            Request::DiffPatches { session_id, base, files, worktree } => {
+                value(diff::patches(&self.tree_dir(&session_id, worktree.as_deref()).await?, &base, files).await?)
+            }
+            Request::DiffBlob { session_id, base, path, old, offset, len, worktree } => {
+                value(diff::blob(&self.tree_dir(&session_id, worktree.as_deref()).await?, &base, &path, old, offset, len).await?)
             }
             Request::ListDir { path } => {
                 // A worker limited to folders opens its picker in the first.

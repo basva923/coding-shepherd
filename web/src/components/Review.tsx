@@ -9,6 +9,7 @@ import { clearReview, reference, removeComment, reviewMessage, saveComment, useR
 import { notify } from '../store';
 import type { Session } from '../types';
 import { Banner, Button, Dialog, Field, Icon, IconButton } from '../ui';
+import { chooseWorktree, worktreeFolder } from '../worktrees';
 
 interface CommentBoxProps {
   label: string;
@@ -131,11 +132,19 @@ function ReviewDialog({ session, onClose }: { session: Session; onClose: () => v
                     <a
                       className="file-ref"
                       href={`#${comment.side === 'old' ? sessionPath(session.id, 'changes') : filePath(session.id, comment.path, comment.line)}`}
-                      onClick={onClose}
+                      onClick={() => {
+                        chooseWorktree(session.id, comment.worktree ?? '');
+                        onClose();
+                      }}
                       title="Go to this line"
                     >
                       {reference(comment)}
                     </a>
+                    {comment.worktree && (
+                      <span className="chip" title={`In the worktree ${comment.worktree}`}>
+                        {worktreeFolder(comment.worktree)}
+                      </span>
+                    )}
                     {comment.side === 'old' && <span className="chip">removed line</span>}
                     <span className="spacer" />
                     <IconButton icon="trash" label={`Remove the comment on ${reference(comment)}`} size={16} onClick={() => removeComment(session.id, comment.id)} />

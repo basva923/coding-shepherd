@@ -1,8 +1,9 @@
-//! Git helpers: running git and the folder picker. (Diffs are in
-//! [`crate::diff`], per-session worktrees in [`crate::worktree`].) Everything shells out to the `git` binary and never mutates the
-//! repository except for explicit worktree add/remove.
+//! Git helpers: running git, the worktrees of a repository and the folder
+//! picker. (Diffs are in [`crate::diff`], making a session's own worktree in
+//! [`crate::worktree`].) Everything shells out to the `git` binary and never
+//! mutates the repository except for explicit worktree add/remove.
 
-use shepherd_protocol::{DirEntry, DirListing};
+use shepherd_protocol::{DirEntry, DirListing, WorktreeInfo};
 use std::path::{Path, PathBuf};
 use tokio::process::Command;
 
@@ -69,6 +70,80 @@ pub async fn remove_worktree(repo: &Path, target: &Path) -> Result<(), String> {
     git(repo, &["worktree", "remove", "--force", &target_text], &[0]).await.map(drop)
 }
 
+/// Most worktrees listed for one repository.
+const MAX_WORKTREES: usize = 500;
+
+/// What `git worktree list --porcelain` says: a block of lines per worktree.
+/// A bare repository has no files to show, and neither has a worktree whose
+/// folder is gone.
+fn parse_worktrees(listed: &str) -> Vec<WorktreeInfo> {
+    let mut found = Vec::new();
+    for block in listed.split("\n\n") {
+        let mut tree = WorktreeInfo::default();
+        let mut usable = true;
+        for line in block.lines() {
+            let (key, value) = line.split_once(' ').unwrap_or((line, ""));
+            match key {
+                "worktree" => tree.path = value.to_owned(),
+                "HEAD" => tree.head = value.chars().take(7).collect(),
+                "branch" => tree.branch = value.strip_prefix("refs/heads/").unwrap_or(value).to_owned(),
+                "bare" | "prunable" => usable = false,
+                _ => {}
+            }
+        }
+        if usable && Path::new(&tree.path).is_absolute() && found.len() < MAX_WORKTREES {
+            found.push(tree);
+        }
+    }
+    found
+}
+
+async fn listed_worktrees(cwd: &Path) -> Vec<WorktreeInfo> {
+    git(cwd, &["worktree", "list", "--porcelain"], &[0]).await.map(|listed| parse_worktrees(&listed)).unwrap_or_default()
+}
+
+/// The working copies of the repository `cwd` is in — its main checkout and
+/// its linked worktrees — with the one `cwd` is in first. Empty outside a
+/// repository.
+pub async fn worktrees(cwd: &Path) -> Vec<WorktreeInfo> {
+    let mut found = listed_worktrees(cwd).await;
+    let own = match repo_root(cwd).await {
+        Some(root) => tokio::fs::canonicalize(root).await.ok(),
+        None => None,
+    };
+    for tree in &mut found {
+        tree.current = own.is_some() && tokio::fs::canonicalize(&tree.path).await.ok() == own;
+    }
+    found.sort_by_key(|tree| !tree.current);
+    found
+}
+
+/// Where the repository itself is, which all its worktrees share.
+async fn common_dir(cwd: &Path) -> Option<PathBuf> {
+    let dir = git_line(cwd, &["rev-parse", "--git-common-dir"]).await?;
+    tokio::fs::canonicalize(cwd.join(dir)).await.ok()
+}
+
+/// The folder of `wanted`, a worktree of the repository `cwd` is in.
+///
+/// `wanted` comes from a request and is trusted with nothing: it has to be,
+/// to the letter, a worktree git lists for this repository. And as that list
+/// is itself only what files under `.git` claim, the folder has to be of
+/// this repository by its own account too — a repository cannot name a home
+/// directory its worktree.
+pub async fn worktree_dir(cwd: &Path, wanted: &str) -> Result<PathBuf, String> {
+    const REFUSED: &str = "that is not a worktree of this session's repository";
+    if !listed_worktrees(cwd).await.iter().any(|tree| tree.path == wanted) {
+        return Err(REFUSED.into());
+    }
+    let dir = PathBuf::from(wanted);
+    let (ours, theirs) = tokio::join!(common_dir(cwd), common_dir(&dir));
+    if ours.is_none() || ours != theirs {
+        return Err(REFUSED.into());
+    }
+    Ok(dir)
+}
+
 /// Sub-directories of `path` for the folder picker. Hidden directories are
 /// skipped. An empty path means the home directory.
 pub async fn list_dir(path: &str, home: &str) -> Result<DirListing, String> {
@@ -115,6 +190,65 @@ mod tests {
         assert_eq!(expand_home("~/code", "/home/u"), PathBuf::from("/home/u/code"));
         assert_eq!(expand_home("~other", "/home/u"), PathBuf::from("~other"));
         assert_eq!(expand_home("/abs", "/home/u"), PathBuf::from("/abs"));
+    }
+
+    #[test]
+    fn the_list_of_worktrees_is_read() {
+        let listed = "worktree /code/shop\nHEAD 0123456789abcdef0123456789abcdef01234567\nbranch refs/heads/main\n\n\
+            worktree /state/worktrees/shop-1\nHEAD 89abcdef0123456789abcdef0123456789abcdef\ndetached\nlocked\n\n\
+            worktree /gone\nHEAD 89abcdef0123456789abcdef0123456789abcdef\nbranch refs/heads/old\nprunable gitdir file points to non-existent location\n\n\
+            worktree relative\nHEAD 89abcdef0123456789abcdef0123456789abcdef\n\n";
+        let tree = |path: &str, branch: &str, head: &str| WorktreeInfo { path: path.into(), branch: branch.into(), head: head.into(), current: false };
+        assert_eq!(parse_worktrees(listed), vec![tree("/code/shop", "main", "0123456"), tree("/state/worktrees/shop-1", "", "89abcde")]);
+        assert_eq!(parse_worktrees("worktree /srv/shop.git\nbare\n\n"), vec![]);
+    }
+
+    #[tokio::test]
+    async fn only_a_worktree_of_the_repository_can_be_looked_in() {
+        let dir = tokio::fs::canonicalize(std::env::temp_dir()).await.unwrap().join(format!("shepherd-git-trees-{}", shepherd_protocol::enc::random_b32(8)));
+        let (repo, other, tree) = (dir.join("repo"), dir.join("other"), dir.join("tree"));
+        let run = |cwd: &Path, args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .args(["-c", "user.email=t@example.com", "-c", "user.name=t"])
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        for root in [&repo, &other] {
+            std::fs::create_dir_all(root.join("src")).unwrap();
+            run(root, &["init", "-q", "-b", "main"]);
+            std::fs::write(root.join("a.txt"), "one\n").unwrap();
+            run(root, &["add", "-A"]);
+            run(root, &["commit", "-qm", "init"]);
+        }
+        run(&repo, &["worktree", "add", "-q", "-b", "feature", &tree.to_string_lossy()]);
+        let (repo_text, tree_text) = (repo.to_string_lossy().into_owned(), tree.to_string_lossy().into_owned());
+
+        // Seen from a folder inside the main checkout, and from the worktree.
+        let seen: Vec<(String, String, bool)> = worktrees(&repo.join("src")).await.into_iter().map(|t| (t.path, t.branch, t.current)).collect();
+        assert_eq!(seen, vec![(repo_text.clone(), "main".into(), true), (tree_text.clone(), "feature".into(), false)]);
+        let seen: Vec<(String, bool)> = worktrees(&tree).await.into_iter().map(|t| (t.path, t.current)).collect();
+        assert_eq!(seen, vec![(tree_text.clone(), true), (repo_text.clone(), false)]);
+        assert!(worktrees(&dir).await.is_empty(), "not a repository");
+
+        assert_eq!(worktree_dir(&repo, &tree_text).await, Ok(tree.clone()));
+        assert_eq!(worktree_dir(&tree, &repo_text).await, Ok(repo.clone()));
+        // Not listed: another repository, a folder inside a worktree, another spelling, anything else.
+        for wanted in [other.to_string_lossy().as_ref(), &format!("{tree_text}/"), &format!("{repo_text}/src"), &format!("{repo_text}/../tree"), "/", "", ".."]
+        {
+            assert!(worktree_dir(&repo, wanted).await.is_err(), "{wanted}");
+        }
+        // Listed, but only because the repository says so: the folder is of another one.
+        let claim = std::fs::read_dir(repo.join(".git/worktrees")).unwrap().next().unwrap().unwrap().path().join("gitdir");
+        std::fs::write(&claim, format!("{}\n", other.join(".git").display())).unwrap();
+        let other_text = other.to_string_lossy().into_owned();
+        assert!(listed_worktrees(&repo).await.iter().any(|t| t.path == other_text), "git lists what the file claims");
+        assert!(worktree_dir(&repo, &other_text).await.is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]

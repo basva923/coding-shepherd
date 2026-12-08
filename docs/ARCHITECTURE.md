@@ -1417,7 +1417,8 @@ can be asked while the agent is working, because it is not a turn.
 
 ## Files
 
-The file browser and editor act on a session's working copy
+The file browser and editor act on a session's working copy — or on another
+worktree of its repository, see below —
 (`worker/src/fs.rs`, `server/src/files.rs`):
 
 - Paths are relative to the session's folder. Absolute paths, `..`, and
@@ -1445,6 +1446,49 @@ browser breaks them, with the same rules in the textarea and in the copy, so
 the heights come from the browser as well. Most lines certainly fit; the others
 are measured once, together, in a hidden element (`Ruler` in `web/src/wrap.ts`),
 and remembered until the width changes. A keystroke measures one line at most.
+
+## The other worktrees of a repository
+
+A session works in one folder, but its repository may be checked out in
+more: the worktrees other sessions got, and those an agent makes for itself
+(Claude Code does, when asked to work in one). What such an agent changed is
+not in the session's folder at all. So the Files and Changes views can look
+at any worktree of the session's repository, the session's own being where
+they start.
+
+- **A view on a session, not a new thing to navigate to.** The file and diff
+  requests of a session take an optional `worktree` (its folder), from the
+  browser's `?worktree=` down to `Request::FsList`, `Diff` and the others;
+  `Request::Worktrees` lists what there is to choose from (`git worktree
+  list`, the session's own first). There is no second set of requests and no
+  page: a picker in both views, which is only there when the repository has
+  more than one worktree (`web/src/worktrees.ts`, `components/Worktrees.tsx`).
+  Both views show the same one, so a file opened from its changes is that
+  file; the choice lasts as long as the page, and ends when the worktree does.
+- **The folder comes from a request, so it is trusted with nothing**
+  (`git::worktree_dir`). It has to be, to the letter, a worktree git lists
+  for the repository of the session's own folder: no other spelling, no
+  folder inside one. That list is itself only what files under `.git` claim,
+  so the folder also has to belong to that repository by its own account
+  (the same `--git-common-dir`): a repository cannot name a home directory
+  its worktree. Git runs in the folder only after it was found in the list.
+  This is checked on every request — nothing is remembered that could go
+  stale — and inside the worktree the file browser is confined as it is in
+  a session's folder.
+- **A worker that predates this would not look where it is told**: it would
+  ignore the field and read, or write, in the session's own folder. The
+  server therefore refuses a `worktree` for a worker older than 0.16.0
+  (`Hub::worktree_arg`), and such a worker lists no worktrees to choose.
+- **"Since the session started" has no meaning elsewhere**: the session did
+  not start there. In another worktree the choice is between uncommitted
+  work and the branch against its base, and the worker answers a request
+  for the session's changes with the branch's.
+- **A review comment says where it is.** A comment on a file of another
+  worktree carries that worktree's folder; it shows on that file only, and
+  the review message puts such comments under a line that names the
+  worktree ("In the worktree …:"), so the agent knows which file is meant.
+  The trace reads that line back: the link of such a comment opens the file
+  in that worktree.
 
 ## The diff view
 

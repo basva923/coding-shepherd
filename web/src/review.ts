@@ -11,6 +11,8 @@ import { useSyncExternalStore } from 'react';
 
 export interface ReviewComment {
   id: string;
+  /** The worktree the file is in (its folder), when it is not the session's own. */
+  worktree?: string;
   path: string;
   /** 1-based; with `endLine` a range. */
   line: number;
@@ -36,7 +38,7 @@ function parse(stored: string | null): ReviewComment[] {
     if (!Array.isArray(list)) return [];
     return list.filter(
       (c): c is ReviewComment =>
-        !!c && typeof c.id === 'string' && typeof c.path === 'string' && Number.isInteger(c.line) && (c.side === 'new' || c.side === 'old') && typeof c.quote === 'string' && typeof c.text === 'string',
+        !!c && typeof c.id === 'string' && (c.worktree === undefined || typeof c.worktree === 'string') && typeof c.path === 'string' && Number.isInteger(c.line) && (c.side === 'new' || c.side === 'old') && typeof c.quote === 'string' && typeof c.text === 'string',
     );
   } catch {
     return [];
@@ -111,8 +113,8 @@ export function saveComment(sessionId: string, comment: Omit<ReviewComment, 'id'
   const without = list.filter((c) => c.id !== id);
   if (!text) return write(sessionId, without);
   const next = [...without, { ...comment, id, text }];
-  // In reading order: by file, then by line.
-  next.sort((a, b) => a.path.localeCompare(b.path) || a.line - b.line || a.id.localeCompare(b.id));
+  // In reading order: the session's own files first, then by file and by line.
+  next.sort((a, b) => (a.worktree ?? '').localeCompare(b.worktree ?? '') || a.path.localeCompare(b.path) || a.line - b.line || a.id.localeCompare(b.id));
   write(sessionId, next);
 }
 
@@ -132,18 +134,29 @@ export function reference(comment: Pick<ReviewComment, 'path' | 'line' | 'endLin
   return `${comment.path}:${comment.line}${comment.endLine && comment.endLine !== comment.line ? `-${comment.endLine}` : ''}`;
 }
 
+/** The comments on the files of one worktree: '' for the session's own. */
+export const commentsIn = (comments: ReviewComment[], worktree: string) => comments.filter((c) => (c.worktree ?? '') === worktree);
+
 const OLD_NOTE = ' (before the change)';
+const WORKTREE_NOTE = /^In the worktree (.+):$/;
 /** The first line of every review message; the trace recognises reviews by it. */
 export const REVIEW_HEADING = 'Code review';
 
 /**
  * The review as one message for the agent: every comment with the file and
  * line it is about and the line itself, so it can be found without guessing.
+ * Comments on another worktree than the session's own come after a line
+ * that names it.
  */
 export function reviewMessage(comments: ReviewComment[], summary: string): string {
   const parts = [`${REVIEW_HEADING} — ${comments.length} comment${comments.length === 1 ? '' : 's'}`];
   if (summary.trim()) parts.push(summary.trim());
-  for (const comment of comments) {
+  let worktree = '';
+  for (const comment of [...commentsIn(comments, ''), ...comments.filter((c) => c.worktree)]) {
+    if ((comment.worktree ?? '') !== worktree) {
+      worktree = comment.worktree ?? '';
+      parts.push(`In the worktree ${worktree}:`);
+    }
     // The line itself, so the place can be found even after the file moved on.
     const quote = comment.quote
       .split('\n')
@@ -153,6 +166,11 @@ export function reviewMessage(comments: ReviewComment[], summary: string): strin
     parts.push([`${reference(comment)}${comment.side === 'old' ? OLD_NOTE : ''}`, ...quote, comment.text].join('\n'));
   }
   return parts.join('\n\n');
+}
+
+/** The worktree a line of a review message says the comments after it are about, if it is such a line. */
+export function parseWorktreeNote(line: string): string | null {
+  return WORKTREE_NOTE.exec(line)?.[1] ?? null;
 }
 
 /** A line of a review message that names a file and line, if it is one. */

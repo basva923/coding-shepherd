@@ -6,7 +6,8 @@ import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { api, errorMessage } from '../api';
 import { clock, duration, filePath, isActive, modKey, navigate, sessionPath, useNow, usePrefs } from '../lib';
 import { FileLinks, Markdown } from '../markdown';
-import { parseReference, REVIEW_HEADING } from '../review';
+import { parseReference, parseWorktreeNote, REVIEW_HEADING } from '../review';
+import { chooseWorktree } from '../worktrees';
 import { attempt, forkSession, notify, previewKey, sendMessage, useStore, type Trace as TraceData } from '../store';
 import type { Session, TraceEvent } from '../types';
 import { Button, Icon, IconButton, Spinner, type IconName } from '../ui';
@@ -386,12 +387,15 @@ const SOURCE_LABEL: Record<string, string> = { voice: 'spoken', orchestrator: 'f
  * line. Everything else is shown as it was written.
  */
 function ReviewText({ text, sessionId }: { text: string; sessionId: string }) {
+  /** The worktree the comments that follow are about: the session's own at first. */
+  let worktree = '';
   return (
     <>
       {text.split('\n').map((line, index) => {
         const ref = parseReference(line);
+        const where = (worktree = parseWorktreeNote(line) ?? worktree);
         const body = ref ? (
-          <a className="file-ref" href={`#${ref.old ? sessionPath(sessionId, 'changes') : filePath(sessionId, ref.path, ref.line)}`}>
+          <a className="file-ref" href={`#${ref.old ? sessionPath(sessionId, 'changes') : filePath(sessionId, ref.path, ref.line)}`} onClick={() => chooseWorktree(sessionId, where)}>
             {line}
           </a>
         ) : line.startsWith('> ') ? (

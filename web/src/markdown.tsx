@@ -12,6 +12,7 @@ import { Diagram } from './components/Diagram';
 import { Picture } from './components/Picture';
 import { highlight, languageOf, type Token } from './highlight';
 import { copyText, filePath, pictureType } from './lib';
+import { worktreeQuery } from './worktrees';
 
 /**
  * The session whose files a text talks about. Inside it, a code span such
@@ -25,6 +26,9 @@ export const FileLinks = createContext<string | null>(null);
  * folder), `docs` for the preview of `docs/guide.md`.
  */
 export const FileFolder = createContext('');
+
+/** The worktree of that session's repository the text is in, when it is not the session's own. */
+export const FileWorktree = createContext('');
 
 /** The file of the session a picture in a text names, or null when it is not one (an address, a way out of the folder). */
 export function embeddedPath(folder: string, src: string): string | null {
@@ -50,6 +54,7 @@ export function embeddedPath(folder: string, src: string): string | null {
 function Embedded({ alt, src, whole }: { alt: string; src: string; whole: string }) {
   const session = useContext(FileLinks);
   const folder = useContext(FileFolder);
+  const worktree = useContext(FileWorktree);
   const url = safeHref(src);
   if (url)
     return (
@@ -60,7 +65,7 @@ function Embedded({ alt, src, whole }: { alt: string; src: string; whole: string
   const path = session ? embeddedPath(folder, src) : null;
   const type = path ? pictureType(path) : undefined;
   if (!session || !path || !type) return <>{whole}</>;
-  return <Picture src={`/api/sessions/${session}/files/raw?path=${encodeURIComponent(path)}`} type={type} alt={alt || path} className="picture-thumb" />;
+  return <Picture src={`/api/sessions/${session}/files/raw?path=${encodeURIComponent(path)}${worktreeQuery(worktree, '&')}`} type={type} alt={alt || path} className="picture-thumb" />;
 }
 
 /** `path/to/file.ext:12` or `file.ext:12-18`: a file with an extension, and a line. */

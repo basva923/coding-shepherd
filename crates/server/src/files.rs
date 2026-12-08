@@ -1,8 +1,10 @@
 //! The file browser and editor: listing, reading, saving, uploading,
-//! downloading and deleting files of a session's working copy.
+//! downloading and deleting files of a session's working copy — or, with
+//! `worktree=`, of another worktree of the session's repository.
 //!
 //! The files live on the worker; the worker confines every path to the
-//! session's directory (see `shepherd_worker::fs`). File content crosses the
+//! directory (see `shepherd_worker::fs`), and takes no other worktree than one
+//! of that repository (`shepherd_worker::git::worktree_dir`). File content crosses the
 //! worker link in parts, so a download streams with bounded memory and never
 //! holds up session events for long.
 //!
@@ -11,6 +13,7 @@
 
 use crate::app::app;
 use crate::http::{Api, ApiError, param, to_json};
+use crate::hub::Tree;
 use salvo::http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE};
 use salvo::prelude::*;
 use serde::Deserialize;
@@ -24,18 +27,44 @@ const MAX_UPLOAD: usize = 64 * 1024 * 1024;
 /// Size of the parts files travel in between server and worker.
 const PART: usize = 512 * 1024;
 
-fn session_and_path(req: &Request) -> Result<(String, String), ApiError> {
-    let id = param(req, "id")?;
-    if app().hub.session(&id).is_none() {
-        return Err(ApiError::not_found("unknown session"));
-    }
-    Ok((id, req.query::<String>("path").unwrap_or_default()))
+/// The working copy a request names: the session in its address, and the
+/// worktree in `worktree=` when it is not the session's own.
+pub(crate) struct Place {
+    session_id: String,
+    worktree: Option<String>,
 }
+
+impl Place {
+    pub(crate) fn of(req: &Request) -> Result<Place, ApiError> {
+        let session_id = param(req, "id")?;
+        if app().hub.session(&session_id).is_none() {
+            return Err(ApiError::not_found("unknown session"));
+        }
+        let worktree = app().hub.worktree_arg(&session_id, req.query::<String>("worktree")).map_err(ApiError::unavailable)?;
+        Ok(Place { session_id, worktree })
+    }
+
+    pub(crate) fn tree(&self) -> Tree<'_> {
+        Tree { session_id: &self.session_id, worktree: self.worktree.as_deref() }
+    }
+}
+
+fn place_and_path(req: &Request) -> Result<(Place, String), ApiError> {
+    Ok((Place::of(req)?, req.query::<String>("path").unwrap_or_default()))
+}
+
+/// `GET /api/sessions/{id}/worktrees` — the worktrees of the repository the
+/// session works in, its own first. None when it is not in a repository.
+async fn worktrees(req: &mut Request) -> Api {
+    let id = param(req, "id")?;
+    Ok(json!({"worktrees": app().hub.worktrees(&id).await.map_err(worker_error)?}))
+}
+crate::endpoint!(worktrees_handler => worktrees);
 
 /// Worker-side refusals are the caller's problem; an unreachable worker is
 /// a temporary condition.
 pub(crate) fn worker_error(message: String) -> ApiError {
-    if message.contains("offline") || message.contains("did not answer") || message.contains("disconnected") {
+    if ["offline", "did not answer", "disconnected", "not ready", "older version"].iter().any(|temporary| message.contains(temporary)) {
         ApiError::unavailable(message)
     } else if message.contains("No such file") || message.contains("is not in the commit") {
         ApiError::not_found(message)
@@ -46,16 +75,16 @@ pub(crate) fn worker_error(message: String) -> ApiError {
 
 /// `GET /api/sessions/{id}/files?path=` — one directory.
 async fn list(req: &mut Request) -> Api {
-    let (id, path) = session_and_path(req)?;
-    to_json(&app().hub.fs_list(&id, &path).await.map_err(worker_error)?)
+    let (place, path) = place_and_path(req)?;
+    to_json(&app().hub.fs_list(place.tree(), &path).await.map_err(worker_error)?)
 }
 crate::endpoint!(list_handler => list);
 
 /// `GET /api/sessions/{id}/files/text?path=` — a file for the editor. Big
 /// and binary files are refused; the UI offers to download those instead.
 async fn read_text(req: &mut Request) -> Api {
-    let (id, path) = session_and_path(req)?;
-    let chunk = app().hub.fs_read(&id, &path, 0, MAX_EDIT as u32).await.map_err(worker_error)?;
+    let (place, path) = place_and_path(req)?;
+    let chunk = app().hub.fs_read(place.tree(), &path, 0, MAX_EDIT as u32).await.map_err(worker_error)?;
     if chunk.size > MAX_EDIT {
         return Err(ApiError { status: StatusCode::PAYLOAD_TOO_LARGE, message: format!("this file is too large to open here ({} bytes)", chunk.size) });
     }
@@ -79,19 +108,19 @@ struct Save {
 
 /// `PUT /api/sessions/{id}/files/text?path=` — save from the editor.
 async fn write_text(req: &mut Request) -> Api {
-    let (id, path) = session_and_path(req)?;
+    let (place, path) = place_and_path(req)?;
     // JSON escaping can inflate text; allow for it.
     let input: Save = req.parse_json_with_max_size(MAX_EDIT as usize * 3).await.map_err(|e| ApiError::bad(format!("invalid request body: {e}")))?;
     if input.text.len() as u64 > MAX_EDIT {
         return Err(ApiError::bad("the text is too large to save from the editor"));
     }
-    let written = store(&id, &path, input.text.as_bytes(), input.mtime).await?;
+    let written = store(place.tree(), &path, input.text.as_bytes(), input.mtime).await?;
     to_json(&written)
 }
 crate::endpoint!(write_text_handler => write_text);
 
 /// Send a whole file to the worker in parts.
-async fn store(session_id: &str, path: &str, bytes: &[u8], expect_mtime: Option<i64>) -> Result<shepherd_protocol::FsWritten, ApiError> {
+async fn store(at: Tree<'_>, path: &str, bytes: &[u8], expect_mtime: Option<i64>) -> Result<shepherd_protocol::FsWritten, ApiError> {
     let hub = &app().hub;
     let upload_id = enc::random_b32(20);
     let mut offset = 0;
@@ -99,7 +128,7 @@ async fn store(session_id: &str, path: &str, bytes: &[u8], expect_mtime: Option<
         let end = (offset + PART).min(bytes.len());
         let done = end == bytes.len();
         let written = hub
-            .fs_write(session_id, path, &upload_id, offset as u64, &bytes[offset..end], done, expect_mtime)
+            .fs_write(at, path, &upload_id, offset as u64, &bytes[offset..end], done, expect_mtime)
             .await
             .map_err(|message| if message.contains("changed on disk") { ApiError { status: StatusCode::CONFLICT, message } } else { worker_error(message) })?;
         if done {
@@ -111,20 +140,20 @@ async fn store(session_id: &str, path: &str, bytes: &[u8], expect_mtime: Option<
 
 /// `POST /api/sessions/{id}/files/raw?path=` — upload; the body is the file.
 async fn upload(req: &mut Request) -> Api {
-    let (id, path) = session_and_path(req)?;
+    let (place, path) = place_and_path(req)?;
     let bytes = req
         .payload_with_max_size(MAX_UPLOAD)
         .await
         .map_err(|_| ApiError { status: StatusCode::PAYLOAD_TOO_LARGE, message: format!("uploads are limited to {} MB", MAX_UPLOAD / (1024 * 1024)) })?
         .clone();
-    to_json(&store(&id, &path, &bytes, None).await?)
+    to_json(&store(place.tree(), &path, &bytes, None).await?)
 }
 crate::endpoint!(upload_handler => upload);
 
 /// `DELETE /api/sessions/{id}/files?path=`
 async fn delete(req: &mut Request) -> Api {
-    let (id, path) = session_and_path(req)?;
-    app().hub.fs_delete(&id, &path).await.map_err(worker_error)?;
+    let (place, path) = place_and_path(req)?;
+    app().hub.fs_delete(place.tree(), &path).await.map_err(worker_error)?;
     Ok(json!({"ok": true}))
 }
 crate::endpoint!(delete_handler => delete);
@@ -179,32 +208,33 @@ async fn send(res: &mut Response, name: &str, parts: Parts) {
 /// `GET /api/sessions/{id}/files/raw?path=` — download, any size.
 #[handler]
 pub async fn download_handler(req: &mut Request, res: &mut Response) {
-    let (id, path) = match session_and_path(req) {
+    let (place, path) = match place_and_path(req) {
         Ok(found) => found,
         Err(error) => return crate::http::finish(res, Err(error)),
     };
-    let name = path.clone();
+    let (name, place) = (path.clone(), std::sync::Arc::new(place));
     send(
         res,
         &name,
         Box::new(move |offset| {
-            let (id, path) = (id.clone(), path.clone());
-            Box::pin(async move { app().hub.fs_read(&id, &path, offset, PART as u32).await })
+            let (place, path) = (place.clone(), path.clone());
+            Box::pin(async move { app().hub.fs_read(place.tree(), &path, offset, PART as u32).await })
         }),
     )
     .await;
 }
 
-/// `GET /api/sessions/{id}/diff/blob?path=&side=old|new&base=` — a file as
+/// `GET /api/sessions/{id}/diff/blob?path=&side=old|new&base=&worktree=` — a file as
 /// it is on one side of the session's diff: in the commit compared with, or
 /// in the working copy. For the pictures in a diff; an opaque download like
 /// any other file, of which the page makes the preview.
 #[handler]
 pub async fn diff_blob_handler(req: &mut Request, res: &mut Response) {
-    let (id, path) = match session_and_path(req) {
+    let (place, path) = match place_and_path(req) {
         Ok(found) => found,
         Err(error) => return crate::http::finish(res, Err(error)),
     };
+    let place = std::sync::Arc::new(place);
     let old = req.query::<String>("side").as_deref() == Some("old");
     let base = req.query::<String>("base").unwrap_or_default();
     let name = path.clone();
@@ -212,8 +242,8 @@ pub async fn diff_blob_handler(req: &mut Request, res: &mut Response) {
         res,
         &name,
         Box::new(move |offset| {
-            let (id, path, base) = (id.clone(), path.clone(), base.clone());
-            Box::pin(async move { app().hub.diff_blob(&id, &base, &path, old, offset, PART as u32).await })
+            let (place, path, base) = (place.clone(), path.clone(), base.clone());
+            Box::pin(async move { app().hub.diff_blob(place.tree(), &base, &path, old, offset, PART as u32).await })
         }),
     )
     .await;
