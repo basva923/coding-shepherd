@@ -87,7 +87,10 @@ here has an end-to-end test (named in brackets; `smoke` is
   shown when it is a file of the session; one from elsewhere is a link and
   is never fetched [pictures].
 - Reply, queue a message for after the turn, steer the running turn, stop
-  it [session, commands, shortcuts, smoke].
+  it [session, commands, shortcuts, smoke]. Stopping a turn ends what it
+  waited for: an approval nobody gave has expired, and is not asked again
+  in a later turn; an agent that could not stop says so [copilot, claude,
+  logic].
 - **Send a picture with a message**: paste a screenshot into the message
   box, drop a picture on it or choose a file — up to eight, each shown
   until it is sent and removable. The agent gets the picture (GitHub

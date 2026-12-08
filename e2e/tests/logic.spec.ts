@@ -5,7 +5,7 @@
 // own: no browser, no server. What the pages do with them is in the specs
 // of the features (prompts, shell, spending).
 import { expect, test } from '@playwright/test';
-import { boardOrder, groups, isNew, needs, nextInQueue, openQuestion, ordered, queue, tabTitle, unread } from '../../web/src/attention';
+import { boardOrder, groups, isNew, needs, nextInQueue, openPermissions, openQuestion, ordered, queue, tabTitle, unread } from '../../web/src/attention';
 import type { Session, TraceEvent } from '../../web/src/types';
 import { expandPrompt, fillPrompt, kept, summary, takesInput } from '../../web/src/prompts';
 import { matching, parseCommand, parseShell, type MenuEntry } from '../../web/src/slash';
@@ -285,5 +285,19 @@ test.describe('what needs you', () => {
     // A turn that ended took its question with it: what is typed then is a message.
     expect(openQuestion([asked('q1'), state('idle')])).toBeUndefined();
     expect(openQuestion([asked('q1'), state('error'), state('running')])).toBeUndefined();
+  });
+
+  test('a tool request can be decided until someone does, or its turn ends', () => {
+    let seq = 0;
+    const event = (kind: string, data: Record<string, unknown> = {}): TraceEvent => ({ seq: ++seq, ts: 0, kind, data });
+    const asked = (id: string) => event('permission', { id, title: 'Run a shell command' });
+    const state = (name: string) => event('state', { state: name });
+    const open = (events: TraceEvent[]) => [...openPermissions(events)];
+    expect(open([])).toEqual([]);
+    expect(open([state('running'), asked('p1'), state('waiting'), asked('p2')])).toEqual(['p1', 'p2']);
+    expect(open([asked('p1'), asked('p2'), event('permission_done', { id: 'p1', allow: true, by: 'user' }), state('running')])).toEqual(['p2']);
+    // A turn that was stopped took its request with it: the next turn's is the only one.
+    expect(open([asked('p1'), state('waiting'), state('idle'), state('running'), asked('p2'), state('waiting')])).toEqual(['p2']);
+    expect(open([asked('p1'), state('error')])).toEqual([]);
   });
 });

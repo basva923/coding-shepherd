@@ -7,7 +7,8 @@
 // CLI. What it does depends on the words of the message, like the scripted
 // mock agent:
 //
-//   permission        asks to run a shell command first
+//   permission        asks to run a shell command first (stopped meanwhile, it
+//                     withdraws the request; `quietly`: without saying so)
 //   question          asks the user a question (AskUserQuestion)
 //   slow              works for a while (to steer, queue and stop)
 //   show instructions repeats the instructions it was given
@@ -142,6 +143,10 @@ let busy = false;
 let interrupted = false;
 const queue = [];
 const waiting = new Map(); // our request id -> resolve
+const approvals = new Set(); // the ids of those that ask for a decision
+// A stopped turn withdraws what it asked (`quietly`: without saying so, as
+// a CLI that only ends the turn).
+let quietly = false;
 let requestCounter = 0;
 let messageCounter = 0;
 
@@ -150,6 +155,13 @@ function ask(request) {
   const id = `cli-${++requestCounter}`;
   out({ type: 'control_request', request_id: id, request });
   return new Promise((resolve) => waiting.set(id, resolve));
+}
+
+/** Ask for a decision, which a stopped turn no longer waits for. */
+function decide(request) {
+  const asked = ask(request);
+  approvals.add(`cli-${requestCounter}`);
+  return asked;
 }
 
 const success = (requestId, response) => out({ type: 'control_response', response: { subtype: 'success', request_id: requestId, response } });
@@ -174,7 +186,7 @@ async function say(text) {
 async function tool(name, input, output, ok = true) {
   const id = `toolu_fake_${++messageCounter}`;
   out({ type: 'assistant', parent_tool_use_id: null, session_id: sessionId, message: { id: `msg_fake_${++messageCounter}`, model, role: 'assistant', content: [{ type: 'tool_use', id, name, input }] } });
-  const decision = name.startsWith('mcp__shepherd__') ? { behavior: 'allow', updatedInput: input } : await ask({ subtype: 'can_use_tool', tool_name: name, input, tool_use_id: id, description: input.description });
+  const decision = name.startsWith('mcp__shepherd__') ? { behavior: 'allow', updatedInput: input } : await decide({ subtype: 'can_use_tool', tool_name: name, input, tool_use_id: id, description: input.description });
   const allowed = decision.behavior === 'allow';
   out({
     type: 'user',
@@ -190,6 +202,7 @@ async function turn(text, uuid) {
   turns += 1;
   remember({ type: 'user', message: { role: 'user', content: text } }, uuid);
   const lower = text.toLowerCase();
+  quietly = lower.includes('quietly');
   let failed = '';
   try {
     if (text.startsWith('/context')) {
@@ -280,6 +293,7 @@ lines.on('line', (line) => {
     const { request_id: id, response } = message.response;
     const resolve = waiting.get(id);
     waiting.delete(id);
+    approvals.delete(id);
     if (response?.updatedInput?.answers) lastAnswers = response.updatedInput.answers;
     resolve?.(response ?? {});
     return;
@@ -307,6 +321,12 @@ lines.on('line', (line) => {
       case 'interrupt':
         interrupted = true;
         queue.length = 0;
+        for (const asked of approvals) {
+          if (!quietly) out({ type: 'control_cancel_request', request_id: asked });
+          waiting.get(asked)?.({ behavior: 'deny', message: 'interrupted' });
+          waiting.delete(asked);
+        }
+        approvals.clear();
         success(id, {});
         return;
       case 'set_model':

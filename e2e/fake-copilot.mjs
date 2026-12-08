@@ -5,8 +5,10 @@
 // servers are there; with it also the built-in one, and the repository's in a
 // folder that is trusted. A message is answered with the servers the session
 // has. One model offers a long-context tier (shaped as 1.0.119 lists it);
-// a session reports the context window of the tier it runs with. Nothing is
-// started and no credits are spent.
+// a session reports the context window of the tier it runs with. `run
+// <command>` is a turn that runs a command once that is approved, and that
+// can be stopped (as 1.0.121 does it). Nothing is started and no credits are
+// spent.
 //
 // COPILOT_HOME holds its state: config.json with the trusted folders.
 
@@ -23,6 +25,8 @@ const trusted = () => (fs.existsSync(configFile) ? JSON.parse(fs.readFileSync(co
 const isTrusted = (dir) => trusted().some((root) => dir === root || dir.startsWith(`${root}/`));
 const sessions = new Map();
 const tiers = new Map();
+// The turn of a session that runs a command: `run <command>`.
+const turns = new Map();
 // The windows of `big`: its prompt budgets plus its output budget.
 const window = (tier) => (tier === 'long_context' ? 936_000 : 200_000) + 64_000;
 
@@ -47,7 +51,65 @@ function open({ sessionId, workingDirectory, enableConfigDiscovery, contextTier 
   return { sessionId };
 }
 
+let asked = 0;
+/**
+ * A turn that runs a command, as the real CLI (1.0.121) was seen to: the
+ * tool call starts, then permission is asked for it. Approved, `sleep <n>`
+ * runs n seconds and anything else a moment. A command with `by the rules`
+ * in it the CLI refuses by itself, without waiting for anybody.
+ */
+function run(sessionId, command) {
+  const turn = { requestId: `perm-${++asked}`, toolCallId: `call-${asked}`, command, settled: false, timer: undefined };
+  turns.set(sessionId, turn);
+  emit(sessionId, 'tool.execution_start', { toolCallId: turn.toolCallId, toolName: 'bash', toolTitle: 'Running command', arguments: { command } });
+  const permissionRequest = { kind: 'shell', toolCallId: turn.toolCallId, fullCommandText: command, intention: 'Run a command' };
+  emit(sessionId, 'permission.requested', { requestId: turn.requestId, permissionRequest });
+  if (command.includes('by the rules')) turn.timer = setTimeout(() => settle(sessionId, turn, 'denied-by-rules'), 300);
+}
+
+/** The request of a turn is decided: the command runs, or it does not. */
+function settle(sessionId, turn, outcome) {
+  turn.settled = true;
+  emit(sessionId, 'permission.completed', { requestId: turn.requestId, toolCallId: turn.toolCallId, result: { kind: outcome } });
+  const allowed = outcome === 'approved';
+  const seconds = Number(/sleep (\d+)/.exec(turn.command)?.[1] ?? 0.2);
+  turn.timer = setTimeout(
+    () => {
+      turns.delete(sessionId);
+      emit(sessionId, 'tool.execution_complete', { toolCallId: turn.toolCallId, success: allowed, result: { content: allowed ? 'done' : 'not allowed' } });
+      emit(sessionId, 'assistant.message', { messageId: `m${Date.now()}`, content: `Copilot ${allowed ? 'ran' : 'was not allowed to run'}: ${turn.command}` });
+      emit(sessionId, 'session.idle', {});
+    },
+    allowed ? seconds * 1000 : 1500,
+  );
+}
+
 const methods = {
+  'session.permissions.handlePendingPermissionRequest': ({ sessionId, requestId, result }) => {
+    const turn = turns.get(sessionId);
+    // Settled already, or of a turn that is over: nothing is applied.
+    if (!turn || turn.requestId !== requestId || turn.settled) return { success: false };
+    clearTimeout(turn.timer);
+    settle(sessionId, turn, result.kind === 'approve-once' ? 'approved' : 'denied-interactively-by-user');
+    return { success: true };
+  },
+  // Stopping a turn ends it at once, with the command it runs. A request
+  // nobody decided is reported as cancelled: after the session is idle, or
+  // before (both were seen; a command with `early` in it gets the latter).
+  'session.abort': ({ sessionId }) => {
+    const turn = turns.get(sessionId);
+    if (!turn) return { success: true };
+    if (turn.command.includes('unstoppable')) return { success: false, error: 'the command does not let go' };
+    clearTimeout(turn.timer);
+    turns.delete(sessionId);
+    const cancelled = () => turn.settled || emit(sessionId, 'permission.completed', { requestId: turn.requestId, toolCallId: turn.toolCallId, result: { kind: 'cancelled', reason: 'Session aborted' } });
+    const early = turn.command.includes('early');
+    if (early) cancelled();
+    emit(sessionId, 'abort', { reason: 'user_initiated' });
+    emit(sessionId, 'session.idle', { aborted: true });
+    if (!early) cancelled();
+    return { success: true };
+  },
   'status.get': () => ({ version: '1.0.117', protocolVersion: 4 }),
   'auth.getStatus': () => ({ isAuthenticated: true, login: 'tester' }),
   'models.list': () => ({
@@ -92,6 +154,8 @@ const methods = {
     };
     setTimeout(() => {
       emit(sessionId, 'assistant.turn_start', {});
+      const command = /^run (.+)/.exec(prompt.split('\n')[0]);
+      if (command) return run(sessionId, command[1]);
       if (!prompt.includes('think')) return reply();
       // Thoughts between tool calls, as the CLI sends them: streamed under
       // the thought's own id, then whole with the message that asks for the

@@ -114,5 +114,21 @@ export function openQuestion(events: TraceEvent[]): TraceEvent | undefined {
   return undefined;
 }
 
+/**
+ * The tool requests in a trace that can still be decided, by id: those
+ * nobody decided, of a turn that has not ended. Like its questions, a turn
+ * that ended (or was stopped) took its requests with it: one of them never
+ * waits again because a later turn asks for something.
+ */
+export function openPermissions(events: TraceEvent[]): Set<string> {
+  const open = new Set<string>();
+  for (const event of events) {
+    if (event.kind === 'permission') open.add(event.data.id);
+    else if (event.kind === 'permission_done') open.delete(event.data.id);
+    else if (event.kind === 'state' && event.data.state !== 'running' && event.data.state !== 'waiting' && event.data.state !== 'starting') open.clear();
+  }
+  return open;
+}
+
 /** The title of the tab: how many sessions need you, when any do. */
 export const tabTitle = (count: number) => (count > 0 ? `(${count}) Coding Shepherd` : 'Coding Shepherd');

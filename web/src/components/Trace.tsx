@@ -4,6 +4,7 @@
 
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { api, errorMessage } from '../api';
+import { openPermissions } from '../attention';
 import { clock, duration, filePath, isActive, modKey, navigate, sessionPath, useNow, usePrefs } from '../lib';
 import { FileLinks, Markdown } from '../markdown';
 import { parseReference, parseWorktreeNote, REVIEW_HEADING } from '../review';
@@ -54,7 +55,7 @@ type Item =
   | { type: 'reasoning'; key: string; text: string; streaming?: boolean }
   | { type: 'tools'; key: string; calls: ToolCall[] }
   | { type: 'shell'; key: string; call: ToolCall }
-  | { type: 'permission'; key: string; event: TraceEvent; decision?: { allow: boolean; by: string } }
+  | { type: 'permission'; key: string; event: TraceEvent; decision?: { allow: boolean; by: string }; open: boolean }
   | { type: 'question'; key: string; event: TraceEvent; answer?: string; by?: string }
   | { type: 'aside'; key: string; question: string; answer?: string; error?: string; streaming?: string }
   | { type: 'error'; key: string; event: TraceEvent }
@@ -72,8 +73,10 @@ function buildItems(trace: TraceData, full: boolean): Item[] {
   const decisions = new Map<string, { allow: boolean; by: string }>();
   const answers = new Map<string, { answer: string; by?: string }>();
   const asides = new Map<string, { text?: string; error?: string }>();
+  const undecided = openPermissions(trace.events);
   for (const event of trace.events) {
-    if (event.kind === 'permission_done') decisions.set(event.data.id, { allow: event.data.allow, by: event.data.by });
+    // A request the agent withdrew was not decided: it expired.
+    if (event.kind === 'permission_done' && !event.data.expired) decisions.set(event.data.id, { allow: event.data.allow, by: event.data.by });
     if (event.kind === 'question_done') answers.set(event.data.id, { answer: event.data.answer, by: event.data.by });
     if (event.kind === 'aside_done') asides.set(event.data.id, { text: event.data.text ?? undefined, error: event.data.error ?? undefined });
   }
@@ -124,7 +127,7 @@ function buildItems(trace: TraceData, full: boolean): Item[] {
         items.push({ type: 'reasoning', key, text: d.text });
         break;
       case 'permission':
-        items.push({ type: 'permission', key, event, decision: decisions.get(d.id) });
+        items.push({ type: 'permission', key, event, decision: decisions.get(d.id), open: undecided.has(d.id) });
         break;
       case 'question':
         items.push({ type: 'question', key, event, answer: answers.get(d.id)?.answer, by: answers.get(d.id)?.by });
@@ -590,8 +593,9 @@ function AssistantMessage({ text, ts, streaming, canSpeak }: { text: string; ts?
   );
 }
 
-function Permission({ session, event, decision, keys }: { session: Session; event: TraceEvent; decision?: { allow: boolean; by: string }; keys: boolean }) {
-  const pending = !decision && session.state === 'waiting';
+function Permission({ session, event, decision, open, keys }: { session: Session; event: TraceEvent; decision?: { allow: boolean; by: string }; open: boolean; keys: boolean }) {
+  // One of an earlier turn stays what it is when the session waits again.
+  const pending = open && session.state === 'waiting';
   const decide = (allow: boolean) => attempt(() => api.post(`/api/sessions/${session.id}/permission`, { request_id: event.data.id, allow }));
   // Shift, so that a stray key press never approves anything.
   useKeys(keys && pending, (key) => {
@@ -758,7 +762,7 @@ export const TraceView = memo(function TraceView({ session, trace, full, canSpea
           case 'shell':
             return <ShellCommand key={item.key} call={item.call} live={trace.streaming.tool[item.call.id]} sessionId={session.id} />;
           case 'permission':
-            return <Permission key={item.key} session={session} event={item.event} decision={item.decision} keys={keys} />;
+            return <Permission key={item.key} session={session} event={item.event} decision={item.decision} open={item.open} keys={keys} />;
           case 'question':
             return <Question key={item.key} session={session} event={item.event} answer={item.answer} by={item.by} keys={keys} />;
           case 'aside':

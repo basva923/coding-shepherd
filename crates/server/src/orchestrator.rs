@@ -539,6 +539,7 @@ fn transcript_line(event: &Event) -> Option<String> {
         kind::QUESTION => format!("[question, request_id {}] {}", one_line(text("id"), 100), one_line(text("question"), 400)),
         kind::QUESTION_DONE => format!("[answered{}] {}", if text("by") == "orchestrator" { " by you" } else { "" }, one_line(text("answer"), 200)),
         kind::PERMISSION => format!("[approval asked, request_id {}] {}", text("id"), one_line(text("title"), 160)),
+        kind::PERMISSION_DONE if d.get("expired").and_then(Value::as_bool) == Some(true) => "[approval no longer asked]".to_owned(),
         kind::PERMISSION_DONE => format!("[{}]", if d.get("allow").and_then(Value::as_bool) == Some(true) { "approved" } else { "denied" }),
         _ => return None,
     })

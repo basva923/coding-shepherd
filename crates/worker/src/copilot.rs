@@ -13,7 +13,7 @@ use shepherd_protocol::{
     BackendInfo, CommandInfo, ContextTier, Delivery, LoginPrompt, ModelInfo, PermissionMode, SessionKind, SessionSpec, SessionState, kind,
 };
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -343,6 +343,7 @@ impl CopilotHub {
             kind: spec.kind,
             sink: sink.clone(),
             closed: AtomicBool::new(false),
+            turn: AtomicU64::new(0),
             spec: spec.clone(),
             cwd: cwd.to_owned(),
             host: host.clone(),
@@ -414,6 +415,12 @@ impl Pending {
     fn is_empty(&self) -> bool {
         self.permissions.is_empty() && self.questions.is_empty()
     }
+
+    /// Stop waiting for a decision on `request_id`. False when nobody was.
+    fn settle(&mut self, request_id: &str) -> bool {
+        let waiting = self.permissions.iter().position(|id| id == request_id);
+        waiting.map(|index| self.permissions.swap_remove(index)).is_some()
+    }
 }
 
 struct Shared {
@@ -428,6 +435,8 @@ struct Shared {
     sink: EventSink,
     /// Released on purpose: the end of its event stream is not a failure.
     closed: AtomicBool,
+    /// How many turns have ended: tells a turn from the one after it.
+    turn: AtomicU64,
     /// What a copy of this session (for a side question) is opened with.
     spec: SessionSpec,
     cwd: String,
@@ -456,6 +465,18 @@ impl Shared {
         };
         (self.kind == SessionKind::Coding && noted.insert(key(status)))
             .then(|| BackendEvent::Persist { kind: kind::INFO, data: json!({"sub": "mcp", "text": said}) })
+    }
+
+    /// The turn is over, however it ended: finished, failed or stopped. It
+    /// took its requests with it, so nothing is waited for any more. (The
+    /// CLI tells about a request it dropped before or after it says it is
+    /// idle, and about an unanswered question not at all.)
+    ///
+    /// Called where the CLI's events are read, in their order: a request of
+    /// the next turn can then never be taken for one of this turn.
+    fn turn_over(&self) {
+        self.turn.fetch_add(1, Ordering::SeqCst);
+        *self.pending.lock().unwrap() = Pending::default();
     }
 
     fn command_allowed(&self, name: &str) -> bool {
@@ -542,7 +563,7 @@ impl CopilotSession {
             let _ = self.shared.sink.send(BackendEvent::State(SessionState::Idle, None));
             return Ok(());
         }
-        self.call("session.abort", json!({})).await.map(drop)
+        succeeded(self.call("session.abort", json!({})).await?, "the agent could not stop the turn")
     }
 
     /// The agent's own slash commands, as far as they work without its
@@ -686,14 +707,20 @@ impl CopilotSession {
         if let Some(gate) = gate {
             return self.decide_trust(gate, allow).await;
         }
-        {
-            let mut pending = self.shared.pending.lock().unwrap();
-            let Some(index) = pending.permissions.iter().position(|id| id == request_id) else {
-                return Err("that permission request is no longer pending".into());
-            };
-            pending.permissions.swap_remove(index);
+        // Taken before the CLI is told: it reports the request as settled
+        // before it answers, and that report is then not news (see
+        // `on_permission_settled`).
+        if !self.shared.pending.lock().unwrap().settle(request_id) {
+            return Err(NOT_PENDING.into());
         }
-        decide_permission(&self.shared, request_id, allow).await
+        let turn = self.shared.turn.load(Ordering::SeqCst);
+        let decided = decide_permission(&self.shared, request_id, allow).await;
+        // A decision that never reached the CLI can be made again, as long
+        // as the turn that asked for it is still the one running.
+        if matches!(&decided, Err(reason) if reason != NOT_PENDING) && self.shared.turn.load(Ordering::SeqCst) == turn {
+            self.shared.pending.lock().unwrap().permissions.push(request_id.to_owned());
+        }
+        decided
     }
 
     pub async fn answer(&self, request_id: &str, answer: &str) -> Result<(), String> {
@@ -736,14 +763,24 @@ impl Drop for CopilotSession {
     }
 }
 
+const NOT_PENDING: &str = "that permission request is no longer pending";
+
+/// The CLI answers some calls with whether it did what was asked. One that
+/// says it did not has failed: with the CLI's reason, or else `fallback`.
+fn succeeded(result: Value, fallback: &str) -> Result<(), String> {
+    if result.get("success").and_then(Value::as_bool) == Some(false) {
+        let reason = result.get("error").and_then(Value::as_str).filter(|reason| !reason.trim().is_empty());
+        return Err(reason.unwrap_or(fallback).to_owned());
+    }
+    Ok(())
+}
+
 async fn decide_permission(shared: &Shared, request_id: &str, allow: bool) -> Result<(), String> {
     let result = if allow { json!({"kind": "approve-once"}) } else { json!({"kind": "reject"}) };
-    shared
-        .client
-        .call("session.permissions.handlePendingPermissionRequest", json!({"sessionId": shared.native_id, "requestId": request_id, "result": result}))
-        .await
-        .map(drop)
-        .map_err(|e| e.to_string())
+    let params = json!({"sessionId": shared.native_id, "requestId": request_id, "result": result});
+    let applied = shared.client.call("session.permissions.handlePendingPermissionRequest", params).await.map_err(|e| e.to_string())?;
+    // Not applied: the CLI had settled the request already.
+    succeeded(applied, NOT_PENDING)
 }
 
 /// The copy of a conversation that answers a side question may read, never change.
@@ -918,6 +955,7 @@ async fn pump(shared: Arc<Shared>, mut rx: mpsc::UnboundedReceiver<Incoming>, si
                 let ephemeral = event.get("ephemeral").and_then(Value::as_bool).unwrap_or(false);
                 match name {
                     "permission.requested" => on_permission(&shared, &sink, &data),
+                    "permission.completed" => on_permission_settled(&shared, &sink, &data),
                     "external_tool.requested" => on_tool_call(&shared, &host, &data),
                     "session.mcp_server_status_changed" => {
                         if let Some(note) = shared.mcp_note(&data) {
@@ -929,6 +967,7 @@ async fn pump(shared: Arc<Shared>, mut rx: mpsc::UnboundedReceiver<Incoming>, si
                         let _ = sink.send(BackendEvent::State(SessionState::Running, None));
                     }
                     "session.idle" => {
+                        shared.turn_over();
                         // An idle that ends a failed turn keeps the error visible.
                         if !std::mem::take(&mut turn_failed) {
                             let _ = sink.send(BackendEvent::State(SessionState::Idle, None));
@@ -936,6 +975,7 @@ async fn pump(shared: Arc<Shared>, mut rx: mpsc::UnboundedReceiver<Incoming>, si
                     }
                     "session.error" => {
                         turn_failed = true;
+                        shared.turn_over();
                         let message = data.get("message").and_then(Value::as_str).unwrap_or("unknown error").to_owned();
                         let _ = sink.send(BackendEvent::Persist { kind: kind::ERROR, data: json!({"message": message, "code": data.get("errorType")}) });
                         let _ = sink.send(BackendEvent::State(SessionState::Error, Some(message)));
@@ -983,6 +1023,25 @@ async fn pump(shared: Arc<Shared>, mut rx: mpsc::UnboundedReceiver<Incoming>, si
     if !shared.closed.load(Ordering::SeqCst) {
         let _ = sink.send(BackendEvent::Detached("the Copilot CLI process exited".into()));
     }
+}
+
+/// The CLI settled a permission request. When that was our decision, the
+/// request is not waited for any more and the trace has the decision. Any
+/// other request was settled without us: decided by a rule of the CLI's or
+/// from its terminal, or withdrawn undecided (its turn was stopped, its tool
+/// call dropped). The agent no longer waits for it, so the session does not
+/// either, and the trace says how it ended.
+fn on_permission_settled(shared: &Shared, sink: &EventSink, data: &Value) {
+    let Some(request_id) = data.get("requestId").and_then(Value::as_str) else { return };
+    if !shared.pending.lock().unwrap().settle(request_id) {
+        return;
+    }
+    let outcome = data.pointer("/result/kind").and_then(Value::as_str).unwrap_or_default();
+    let mut done = json!({"id": request_id, "allow": outcome.starts_with("approved"), "by": "agent"});
+    if outcome == "cancelled" {
+        done["expired"] = json!(true);
+    }
+    let _ = sink.send(BackendEvent::Persist { kind: kind::PERMISSION_DONE, data: done });
 }
 
 fn on_permission(shared: &Arc<Shared>, sink: &EventSink, data: &Value) {
@@ -1131,7 +1190,8 @@ pub fn map_event(name: &str, data: &Value, ephemeral: bool) -> Vec<BackendEvent>
             }
             persist(kind::TOOL_END, end)
         }
-        "permission.completed" => Vec::new(), // recorded by the session actor when it decides
+        // Handled where the stream is read: it settles what the session waits for.
+        "permission.completed" => Vec::new(),
         "assistant.usage" => {
             let n = |key: &str| data.get(key).and_then(Value::as_u64).unwrap_or(0);
             persist(
@@ -1605,6 +1665,29 @@ mod tests {
             BackendEvent::Live { kind, data } => (false, kind, data),
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_call_that_says_it_failed_has_failed() {
+        assert_eq!(succeeded(json!({"success": true}), "no"), Ok(()));
+        // An older CLI answered with nothing.
+        assert_eq!(succeeded(json!({}), "no"), Ok(()));
+        assert_eq!(succeeded(Value::Null, "no"), Ok(()));
+        assert_eq!(succeeded(json!({"success": false}), "could not"), Err("could not".into()));
+        assert_eq!(succeeded(json!({"success": false, "error": " "}), "could not"), Err("could not".into()));
+        assert_eq!(succeeded(json!({"success": false, "error": "busy"}), "could not"), Err("busy".into()));
+    }
+
+    #[test]
+    fn a_request_is_waited_for_until_it_is_settled_once() {
+        let mut pending = Pending::default();
+        pending.permissions.extend(["p1".to_owned(), "p2".to_owned()]);
+        assert!(pending.settle("p1"));
+        assert!(!pending.settle("p1"), "settled already");
+        assert!(!pending.settle("p9"), "never asked");
+        assert!(!pending.is_empty());
+        assert!(pending.settle("p2"));
+        assert!(pending.is_empty());
     }
 
     #[test]

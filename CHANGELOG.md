@@ -6,6 +6,18 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **Stop ends what the turn waited for.** Stopping a turn while a command
+  waited for your approval left the session believing the agent still
+  waited, with GitHub Copilot and with Claude Code: in every later turn the
+  stopped command asked for approval again, and the session said "needs
+  your approval" while the agent was working. A request of a stopped turn
+  has now expired, in the session and on the page, and a request the agent
+  settles by its own rules is no longer waited for either.
+- GitHub Copilot reporting that it could not stop a turn now says so in the
+  conversation, instead of the Stop being lost without a word.
+
 ## [0.16.0] - 2026-12-08
 
 ### Added

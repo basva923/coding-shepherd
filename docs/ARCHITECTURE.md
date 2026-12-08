@@ -221,6 +221,28 @@ ask another server for anything.
   (`mock.rs`) is a scripted agent that exercises every event kind — and, as
   an orchestrator, really calls the orchestration tools — so the whole
   product is testable without credits.
+- **A turn that ends takes its requests with it.** What a session waits
+  for (an approval, an answer) belongs to the turn that asked. However the
+  turn ends (finished, failed, stopped), nothing of it is waited for
+  afterwards: the server (`open_requests`), the page (`openPermissions`,
+  `openQuestion`) and every backend hold to that. A backend keeps its own
+  list of what the agent is blocked on, because that list turns "running"
+  into "waiting"; it empties the list where it reads the agent's events, in
+  their order, so that a request of the next turn is never taken for one of
+  the turn before. Both agents' backends also follow the CLI's own account
+  of each request (Copilot's `permission.completed`, Claude Code's
+  `control_cancel_request`): one that is settled without us (a rule of the
+  agent's own, its terminal, a stopped turn) is recorded as decided by
+  `agent`, or as `expired` when nobody decided, and is not waited for. A
+  CLI reports a withdrawn request before or after it reports the turn's
+  end, or not at all (an unanswered question), which is why both the event
+  and the end of the turn clear it. A list that kept a request of a stopped
+  turn made every later turn of that session say it waited for an approval
+  while the agent worked, and showed the stopped command as asking again.
+- **A call that says it failed has failed.** The CLI answers `session.abort`
+  and a permission decision with `success`; `false` is an error for the
+  trace ("could not stop: ..."), not a silent no. A decision that never
+  reached the CLI can be made again.
 - **The Copilot CLI moves fast.** We build against the latest version (its
   API schema ships with it). Stable methods are used for the core; the
   experimental ones (`session.commands.*`, `account.deviceCodeLogin.*`,

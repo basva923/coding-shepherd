@@ -794,6 +794,11 @@ impl Actor {
                 }
                 let data = if kind == kind::ASSISTANT { self.said(data) } else { data };
                 self.persist(kind, data);
+                // A request that was settled on the agent's side (by a rule
+                // of its own, or from its terminal) is not waited for here.
+                if kind == kind::PERMISSION_DONE {
+                    self.unblock();
+                }
             }
             BackendEvent::Live { kind: kind::ASSISTANT_DELTA, data } => {
                 if let Some(data) = self.saying(data) {
@@ -900,12 +905,12 @@ impl Actor {
                     None => Err("the session is not attached to an agent".into()),
                 };
                 match result {
-                    Ok(()) => {
-                        self.persist(kind::PERMISSION_DONE, json!({"id": request_id, "allow": allow, "by": by}));
-                        self.unblock();
-                    }
+                    Ok(()) => self.persist(kind::PERMISSION_DONE, json!({"id": request_id, "allow": allow, "by": by})),
                     Err(e) => self.persist(kind::ERROR, json!({"message": format!("permission decision failed: {e}")})),
                 }
+                // Also after a decision that came too late: what the agent
+                // waits for is the backend's to say, not this request's.
+                self.unblock();
             }
             Cmd::Answer { request_id, answer, by } => self.answer(request_id, answer, by).await,
             Cmd::Close { delete } => {

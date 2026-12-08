@@ -117,7 +117,9 @@ pub mod kind {
     pub const TOOL_END: &str = "tool_end";
     /// `{id, kind, title, detail, tool_id?}` the agent wants approval.
     pub const PERMISSION: &str = "permission";
-    /// `{id, allow, by}`
+    /// `{id, allow, by, expired?}`: decided by `by` (`user`, `orchestrator`,
+    /// or `agent` for the agent's own rules); `expired` when the agent
+    /// withdrew the request before anyone decided.
     pub const PERMISSION_DONE: &str = "permission_done";
     /// `{id, question, choices?, freeform}` the agent asks the human.
     pub const QUESTION: &str = "question";

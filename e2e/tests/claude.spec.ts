@@ -70,6 +70,26 @@ test.describe('Claude Code', () => {
     await expect(page.locator('.msg-user').getByRole('img')).toBeVisible();
   });
 
+  for (const how of ['', ' quietly']) {
+    test(`a turn stopped while a tool waits for approval leaves nothing to approve${how && ', also when the agent does not say so'}`, async ({ page, request }) => {
+      const session = await startSession(request, { backend: 'claude', cwd: repo, permission_mode: 'ask', prompt: `this needs permission${how}`, title: 'Claude is interrupted' });
+      await openSession(page, session.id);
+      const pending = page.locator('.tcard-pending');
+      await expect(pending).toContainText('rm -rf build');
+      await page.getByRole('button', { name: 'Stop', exact: true }).click();
+      await waitForState(request, session.id, 'idle');
+      await expect(page.locator('.tcard').filter({ hasText: 'rm -rf build' })).toContainText('expired');
+      // The next turn asks for its own tool, and for nothing else; approved, it works.
+      await send(page, 'slow, and this needs permission too');
+      await expect(pending).toHaveCount(1);
+      await pending.getByRole('button', { name: 'Approve' }).click();
+      await waitForState(request, session.id, 'running');
+      await expect(pending).toHaveCount(0);
+      await expect(replies(page).last()).toContainText('Claude heard: slow, and this needs permission too');
+      await waitForState(request, session.id, 'idle');
+    });
+  }
+
   test('tool requests wait for approval, and questions are answered', async ({ page, request }) => {
     const session = await startSession(request, { backend: 'claude', cwd: repo, permission_mode: 'ask', prompt: 'this needs permission', title: 'Claude asks' });
     await openSession(page, session.id);

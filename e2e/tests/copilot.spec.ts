@@ -1,11 +1,12 @@
 // GitHub Copilot's MCP servers and folder trust, with a scripted stand-in for
 // the CLI (e2e/fake-copilot.mjs): a session has the servers the CLI has in a
 // terminal, and asks about a folder the CLI would ask about there.
+// And stopping a turn that runs a command: what it waited for goes with it.
 import { expect, test } from '@playwright/test';
 import fs from 'node:fs';
 import path from 'node:path';
 import { ROOT, TMP } from '../playwright.config';
-import { api, enrollWorker, makeRepo, openSession, png, projectFor, removeWorker, replies, send, sessionPanel, tellWithPicture, traceOrder, waitForState } from '../support';
+import { api, enrollWorker, makeRepo, openSession, png, projectFor, removeWorker, replies, send, sessionPanel, tellWithPicture, trace, traceOrder, waitForState } from '../support';
 
 test.describe('copilot as in a terminal', () => {
   test.describe.configure({ mode: 'serial' });
@@ -95,5 +96,70 @@ test.describe('copilot as in a terminal', () => {
     await expect(replies(page)).toContainText('Copilot heard: carefully (servers: mine, github-mcp-server)');
     await send(page, 'more');
     await expect(replies(page).last()).toContainText('Copilot heard: more (servers: mine, github-mcp-server)');
+  });
+
+  test('a turn stopped while its command waits for approval leaves nothing to approve', async ({ page, request }) => {
+    const session = await start(request, plain, 'run sleep 300', { permission_mode: 'ask' });
+    await openSession(page, session.id);
+    const pending = page.locator('.tcard-pending');
+    const stop = page.getByRole('button', { name: 'Stop', exact: true });
+    await expect(pending).toContainText('sleep 300');
+    await stop.click();
+    await waitForState(request, session.id, 'idle');
+    await expect(page.locator('.tcard').filter({ hasText: 'sleep 300' })).toContainText('expired');
+    // The next turn asks for its own command, and for nothing else.
+    await send(page, 'run sleep 3');
+    await expect(pending).toHaveCount(1);
+    await expect(pending).toContainText('sleep 3');
+    await expect(page.locator('.tcard').filter({ hasText: 'sleep 300' })).toContainText('expired');
+    // Approved, the command runs: the session works, it does not wait for anyone.
+    await pending.getByRole('button', { name: 'Approve' }).click();
+    await waitForState(request, session.id, 'running');
+    await expect(pending).toHaveCount(0);
+    // And that turn is stopped as any other: the command does not run to its end.
+    await stop.click();
+    await waitForState(request, session.id, 'idle');
+    await expect(stop).toHaveCount(0);
+    await expect(replies(page)).toHaveCount(0);
+    // A turn after two stopped ones is an ordinary turn.
+    await send(page, 'run date');
+    await pending.getByRole('button', { name: 'Approve' }).click();
+    await expect(replies(page)).toContainText('Copilot ran: date');
+    const states = (await trace(request, session.id)).filter((event) => event.kind === 'state').map((event) => event.data.state);
+    expect(states).toEqual(['running', 'waiting', 'idle', 'running', 'waiting', 'running', 'idle', 'running', 'waiting', 'running', 'idle']);
+  });
+
+  test('a request the agent withdraws when its turn is stopped has expired', async ({ page, request }) => {
+    const session = await start(request, plain, 'run sleep 300 early', { permission_mode: 'ask' });
+    await openSession(page, session.id);
+    await expect(page.locator('.tcard-pending')).toContainText('sleep 300 early');
+    await page.getByRole('button', { name: 'Stop', exact: true }).click();
+    await waitForState(request, session.id, 'idle');
+    // Nobody denied it.
+    const card = page.locator('.tcard').filter({ hasText: 'sleep 300 early' });
+    await expect(card).toContainText('expired');
+    await expect(card).not.toContainText('denied');
+    const done = (await trace(request, session.id)).find((event) => event.kind === 'permission_done');
+    expect(done?.data).toMatchObject({ allow: false, by: 'agent', expired: true });
+  });
+
+  test('a request the agent settles by itself is not waited for', async ({ page, request }) => {
+    const session = await start(request, plain, 'run rm -rf / by the rules', { permission_mode: 'ask' });
+    await openSession(page, session.id);
+    await expect(replies(page)).toContainText('Copilot was not allowed to run: rm -rf / by the rules');
+    await expect(page.locator('.tcard').filter({ hasText: 'rm -rf /' })).toContainText('denied');
+    // While the agent went on by itself, the session did not say it waited.
+    const events = await trace(request, session.id);
+    const settled = events.findIndex((event) => event.kind === 'permission_done');
+    expect(events[settled]!.data).toMatchObject({ allow: false, by: 'agent' });
+    expect(events.slice(settled + 1).filter((event) => event.kind === 'state').map((event) => event.data.state)).toEqual(['running', 'idle']);
+  });
+
+  test('a turn the agent cannot stop says so and goes on', async ({ page, request }) => {
+    const session = await start(request, plain, 'run unstoppable sleep 2', { permission_mode: 'auto' });
+    await openSession(page, session.id);
+    await page.getByRole('button', { name: 'Stop', exact: true }).click();
+    await expect(page.locator('.tcard').filter({ hasText: 'could not stop: the command does not let go' })).toBeVisible();
+    await expect(replies(page)).toContainText('Copilot ran: unstoppable sleep 2');
   });
 });

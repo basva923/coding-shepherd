@@ -582,8 +582,13 @@ impl Shared {
     }
 
     /// A turn ended: start the next queued message, or report the session idle.
+    /// Called where the CLI's output is read, in its order: a request of the
+    /// next turn can then never be taken for one of this turn.
     fn turn_ended(&self, failure: Option<String>) {
         self.touch();
+        // However it ended (finished, failed, stopped), the turn took its
+        // requests with it: nothing of it is waited for any more.
+        *self.pending.lock().unwrap() = Pending::default();
         if let Some(message) = failure {
             self.queue.lock().unwrap().clear();
             self.busy.store(false, Ordering::SeqCst);
@@ -749,6 +754,7 @@ async fn pump(shared: Arc<Shared>, mut rx: mpsc::UnboundedReceiver<Value>) {
     while let Some(message) = rx.recv().await {
         match message.get("type").and_then(Value::as_str).unwrap_or_default() {
             "control_request" => on_request(&shared, &message),
+            "control_cancel_request" => on_cancelled(&shared, &message),
             "result" => {
                 for event in mapper.map(&message) {
                     shared.emit(event);
@@ -842,6 +848,19 @@ async fn mcp(shared: &Shared, server: Option<&str>, message: &Value) -> Value {
         }
         "ping" => reply(json!({})),
         _ => error(-32601, "method not found"),
+    }
+}
+
+/// The CLI withdrew a request before it was answered: its turn was stopped,
+/// or its tool call dropped. The agent no longer waits for it, so the
+/// session does not either; an approval nobody gave has expired.
+fn on_cancelled(shared: &Shared, message: &Value) {
+    let Some(request_id) = message.get("request_id").and_then(Value::as_str) else { return };
+    let mut pending = shared.pending.lock().unwrap();
+    pending.questions.retain(|_, question| question.request_id != request_id);
+    if pending.permissions.remove(request_id).is_some() {
+        drop(pending);
+        shared.emit(BackendEvent::Persist { kind: kind::PERMISSION_DONE, data: json!({"id": request_id, "allow": false, "by": "agent", "expired": true}) });
     }
 }
 
