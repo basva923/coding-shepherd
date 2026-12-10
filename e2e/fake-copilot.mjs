@@ -10,7 +10,10 @@
 // can be stopped (as 1.0.121 does it). A command with `stuck` in it is never
 // stopped: asked to, the CLI does not answer (about that session; it answers
 // everything else). One with `frozen` in it hangs the whole CLI: from then
-// on it answers nothing. Nothing is started and no credits are spent.
+// on it answers nothing.
+// A message with `look up` wants a shell command, as 1.0.121 asks for one:
+// a refusal without a reason stops the turn, one with a reason makes it try
+// a read-only command instead. Nothing is started and no credits are spent.
 //
 // COPILOT_HOME holds its state: config.json with the trusted folders.
 
@@ -38,6 +41,45 @@ const write = (message) => {
   process.stdout.write(body);
 };
 const emit = (sessionId, type, data) => write({ method: 'session.event', params: { sessionId, event: { type, data } } });
+// Permission requests waiting for an answer: request id -> what follows it.
+const pending = new Map();
+let forks = 0;
+let lookups = 0;
+
+// Ask to run a command; `then` gets the decision.
+function askToRun(sessionId, command, commands, then) {
+  const [requestId, toolCallId] = [`lookup-perm${++lookups}`, `lookup${lookups}`];
+  emit(sessionId, 'assistant.message', { messageId: `lookup-ask${lookups}`, content: '', toolRequests: [{ toolCallId, name: 'bash' }] });
+  emit(sessionId, 'tool.execution_start', { toolCallId, toolName: 'bash', arguments: { command } });
+  pending.set(requestId, (result) => {
+    emit(sessionId, 'permission.completed', { requestId, toolCallId, result });
+    then(result);
+  });
+  const permissionRequest = { kind: 'shell', toolCallId, fullCommandText: command, readOnly: true, hasWriteFileRedirection: false, possibleUrls: [], commands };
+  emit(sessionId, 'permission.requested', { requestId, permissionRequest });
+}
+
+// A turn that looks something up with git: first in a way that is not
+// read-only as a whole, then, when told why that was refused, in one that is.
+function lookUp(sessionId, answer) {
+  const refused = (result) => {
+    if (result.kind !== 'reject' || result.feedback) return false;
+    // Refused without a reason: the CLI takes it as the user stopping the turn.
+    emit(sessionId, 'abort', { reason: 'user_initiated' });
+    emit(sessionId, 'session.idle', { aborted: true });
+    return true;
+  };
+  askToRun(sessionId, 'git rev-list --count HEAD && git log --format=%s', [{ identifier: 'git rev-list', readOnly: false }, { identifier: 'git log', readOnly: true }], (first) => {
+    if (refused(first)) return;
+    const retried = first.kind === 'reject';
+    const run = () => askToRun(sessionId, 'git log --format=%s', [{ identifier: 'git log', readOnly: true }], (second) => {
+      if (refused(second)) return;
+      const how = second.kind === 'approve-once' ? `looked up with git log${retried ? ' after a refusal' : ''}` : 'not looked up';
+      answer(`There are 3 commits (${how}).`);
+    });
+    retried ? run() : answer('There are 3 commits (looked up at once).');
+  });
+}
 
 // Not answered: the caller waits until it gives up.
 const NO_ANSWER = Symbol('no answer');
@@ -96,6 +138,13 @@ function settle(sessionId, turn, outcome) {
 
 const methods = {
   'session.permissions.handlePendingPermissionRequest': ({ sessionId, requestId, result }) => {
+    // A request of a turn that looks something up (`look up`).
+    const then = pending.get(requestId);
+    if (then) {
+      pending.delete(requestId);
+      setTimeout(() => then(result), 10);
+      return { success: true };
+    }
     const turn = turns.get(sessionId);
     // Settled already, or of a turn that is over: nothing is applied.
     if (!turn || turn.requestId !== requestId || turn.settled) return { success: false };
@@ -145,6 +194,10 @@ const methods = {
   'session.destroy': ({ sessionId }) => ({ success: sessions.delete(sessionId) }),
   'session.detach': () => ({}),
   'session.delete': () => ({}),
+  'sessions.fork': ({ sessionId }) => {
+    if (!sessions.has(sessionId)) throw new Error('unknown session');
+    return { sessionId: `${sessionId}-fork${++forks}` };
+  },
   'session.commands.list': () => ({ commands: [] }),
   'session.permissions.folderTrust.isTrusted': (params) => ({ trusted: isTrusted(params.path) }),
   'session.permissions.folderTrust.addTrusted': (params) => {
@@ -167,6 +220,12 @@ const methods = {
       emit(sessionId, 'assistant.turn_start', {});
       const command = /^run (.+)/.exec(prompt.split('\n')[0]);
       if (command) return run(sessionId, command[1]);
+      if (prompt.includes('look up')) {
+        return lookUp(sessionId, (content) => {
+          emit(sessionId, 'assistant.message', { messageId: `m${Date.now()}`, content });
+          emit(sessionId, 'session.idle', {});
+        });
+      }
       if (!prompt.includes('think')) return reply();
       // Thoughts between tool calls, as the CLI sends them: streamed under
       // the thought's own id, then whole with the message that asks for the

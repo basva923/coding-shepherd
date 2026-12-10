@@ -40,6 +40,13 @@ All notable changes to this project are documented here. The format follows
   settles by its own rules is no longer waited for either.
 - GitHub Copilot reporting that it could not stop a turn now says so in the
   conversation, instead of the Stop being lost without a word.
+- **Side questions to Copilot that need a lookup are answered.** When the
+  agent wanted to run a command to answer an `/ask` question, refusing it
+  stopped the agent, and you got "the agent gave no answer". Now it is told
+  why the command was refused and carries on, and read-only commands such
+  as `git log`, `ls` or `grep` are allowed, so it can actually check what
+  you asked. Workers need this version too; they update themselves when
+  idle.
 
 ## [0.16.0] - 2026-12-08
 

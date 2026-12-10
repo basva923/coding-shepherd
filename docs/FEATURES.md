@@ -141,7 +141,9 @@ here has an end-to-end test (named in brackets; `smoke` is
   [fork, smoke; unit test in `db.rs`].
 - **Side questions** (`/ask`): answered from a copy of the conversation, so
   neither question nor answer becomes part of what the agent remembers;
-  possible while the agent works [session, smoke].
+  possible while the agent works. The agent may look things up for it —
+  read files, run read-only commands such as `git log` — but change
+  nothing [session, copilot, smoke].
 - Change model, reasoning effort, context window and permission mode at any
   time; rename;
   archive and restore; delete [session, smoke].

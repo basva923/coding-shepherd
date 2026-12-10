@@ -34,6 +34,12 @@ const ASIDE_LIMIT: Duration = Duration::from_secs(300);
 const ASIDE_NOTE: &str = "The next message is a side question from the user. Answer it directly and briefly from what you already know of this \
 conversation. You may look something up to check a fact, but change nothing: do not edit files, run commands that modify anything, or continue \
 the task you were working on. The question and your answer are not part of the main conversation.";
+/// Why a side question was refused something. A refusal without a reason
+/// is taken by the CLI as the user stopping the turn (seen with 1.0.121):
+/// the copy would end without having answered. With one it goes on.
+const ASIDE_REFUSAL: &str = "Refused: a side question may look things up but not change anything. Only commands that are read-only as a whole \
+are allowed (for example git log, git status, git show, ls, cat, grep), without output redirection or network access. Try a read-only way, or \
+answer with what you know.";
 
 type Routes = Arc<Mutex<HashMap<String, mpsc::UnboundedSender<Incoming>>>>;
 
@@ -820,9 +826,24 @@ async fn decide_permission(shared: &Shared, request_id: &str, allow: bool) -> Re
 
 /// The copy of a conversation that answers a side question may read, never change.
 fn aside_allows(read_only_tools: &[ToolDef], request: &Value) -> bool {
+    let flag = |key: &str| request.get(key).and_then(Value::as_bool);
     match request.get("kind").and_then(Value::as_str).unwrap_or_default() {
         "read" => true,
         "custom-tool" => request.get("toolName").and_then(Value::as_str).is_some_and(|name| read_only_tools.iter().any(|t| t.name == name)),
+        // A command the CLI itself would run without asking, because it only
+        // reads. Its verdict for the whole request may lean on approvals the
+        // session was given earlier, so every command in it must be
+        // read-only on its own as well; and nothing goes to a file, the
+        // network or outside the sandbox.
+        "shell" => {
+            let commands = request.get("commands").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+            flag("readOnly") == Some(true)
+                && !commands.is_empty()
+                && commands.iter().all(|c| c.get("readOnly").and_then(Value::as_bool) == Some(true))
+                && flag("hasWriteFileRedirection") != Some(true)
+                && flag("requestSandboxBypass") != Some(true)
+                && request.get("possibleUrls").and_then(Value::as_array).is_none_or(Vec::is_empty)
+        }
         _ => false,
     }
 }
@@ -855,6 +876,7 @@ async fn run_aside(shared: &Arc<Shared>, routes: &Routes, id: &str, question: &s
         client.call("session.send", json!({"sessionId": fork, "prompt": question, "mode": "enqueue"})).await.map_err(|e| e.message)?;
         let mut parts: Vec<String> = Vec::new();
         let mut streaming = String::new();
+        let mut stopped = false;
         while let Some(item) = rx.recv().await {
             let Incoming::Notification { params, .. } = item else {
                 if let Incoming::Request { id, method, .. } = item {
@@ -886,7 +908,8 @@ async fn run_aside(shared: &Arc<Shared>, routes: &Routes, id: &str, question: &s
                 "permission.requested" => {
                     let request = data.get("permissionRequest").cloned().unwrap_or(Value::Null);
                     if let Some(request_id) = data.get("requestId").and_then(Value::as_str) {
-                        let result = if aside_allows(&tools, &request) { json!({"kind": "approve-once"}) } else { json!({"kind": "reject"}) };
+                        let result =
+                            if aside_allows(&tools, &request) { json!({"kind": "approve-once"}) } else { json!({"kind": "reject", "feedback": ASIDE_REFUSAL}) };
                         let decision = json!({"sessionId": fork, "requestId": request_id, "result": result});
                         let _ = client.call("session.permissions.handlePendingPermissionRequest", decision).await;
                     }
@@ -906,11 +929,18 @@ async fn run_aside(shared: &Arc<Shared>, routes: &Routes, id: &str, question: &s
                     let _ = client.call("session.tools.handlePendingToolCall", reply).await;
                 }
                 "session.error" => return Err(non_empty(text("message").to_owned(), "the agent could not answer")),
-                "session.idle" => break,
+                "session.idle" => {
+                    stopped = data.get("aborted").and_then(Value::as_bool) == Some(true);
+                    break;
+                }
                 _ => {}
             }
         }
-        if parts.is_empty() { Err("the agent gave no answer".to_owned()) } else { Ok(parts.join("\n\n")) }
+        match parts.is_empty() {
+            false => Ok(parts.join("\n\n")),
+            true if stopped => Err("the agent stopped before it answered".to_owned()),
+            true => Err("the agent gave no answer".to_owned()),
+        }
     };
     let outcome = match tokio::time::timeout(ASIDE_LIMIT, answer).await {
         Ok(outcome) => outcome,
@@ -1836,8 +1866,25 @@ mod tests {
         let tools = vec![ToolDef { name: "get_session".into(), description: String::new(), parameters: json!({}), read_only: true }];
         assert!(aside_allows(&tools, &json!({"kind": "read", "path": "src/main.rs"})));
         assert!(aside_allows(&tools, &json!({"kind": "custom-tool", "toolName": "get_session"})));
+        // Shaped as the CLI 1.0.121 asks for `git log | head`.
+        let lookup = json!({"kind": "shell", "readOnly": true, "hasWriteFileRedirection": false, "possibleUrls": [],
+            "commands": [{"identifier": "git log", "readOnly": true}, {"identifier": "head", "readOnly": true}]});
+        assert!(aside_allows(&tools, &lookup));
+        let with = |key: &str, value: Value| {
+            let mut request = lookup.clone();
+            request[key] = value;
+            request
+        };
         for refused in [
             json!({"kind": "shell", "fullCommandText": "rm -rf /"}),
+            // The CLI's verdict alone is not enough: one command of it may
+            // only be allowed by an approval given to the session earlier.
+            with("commands", json!([{"identifier": "git log", "readOnly": true}, {"identifier": "npm test", "readOnly": false}])),
+            with("commands", json!([])),
+            with("readOnly", json!(false)),
+            with("hasWriteFileRedirection", json!(true)),
+            with("possibleUrls", json!([{"url": "https://example.com"}])),
+            with("requestSandboxBypass", json!(true)),
             json!({"kind": "write", "fileName": "a"}),
             json!({"kind": "url", "url": "https://example.com"}),
             json!({"kind": "mcp", "toolName": "x"}),

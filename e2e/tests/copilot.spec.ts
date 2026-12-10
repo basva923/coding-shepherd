@@ -75,6 +75,21 @@ test.describe('copilot as in a terminal', () => {
     expect(await turn()).toEqual(['reasoning', 'tools', 'reasoning', 'tools', 'assistant']);
   });
 
+  test('a side question that needs a command is answered, with a read-only one', async ({ page, request }) => {
+    const session = await start(request, plain, 'hello');
+    await waitForState(request, session.id, 'idle');
+    await openSession(page, session.id);
+    await send(page, '/ask look up how many commits there are');
+    // The first command is refused with a reason, so the agent goes on (a
+    // refusal without one stopped it: "the agent gave no answer"); the
+    // read-only one it tries next is allowed.
+    const card = page.locator('.tcard-aside');
+    await expect(card).toContainText('There are 3 commits (looked up with git log after a refusal).');
+    // Nothing of it reached the session.
+    await expect(page.locator('.tcard-pending')).toHaveCount(0);
+    await expect(replies(page)).toHaveCount(1);
+  });
+
   test('a model with a long-context tier runs with the window chosen for it', async ({ page, request }) => {
     const session = await start(request, plain, 'hello', { model: 'big', context_tier: 'long_context' });
     await openSession(page, session.id);

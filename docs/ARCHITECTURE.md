@@ -1497,9 +1497,15 @@ the agent's session, asks the fork, reports its answer and deletes the
 fork (`copilot.rs`, `sessions.fork`). (A copy that is kept, as a session
 of its own, is a fork: see *Forks*.) The session itself never sees the
 question or the answer, so follow-up questions cost it no context. The
-copy may read but not change: every permission request other than a read
-is refused, and of the orchestrator's tools only the ones that look things
-up are offered. Question and answer are events (`aside`, `aside_done`) —
+copy may read but not change: it may read files, run a shell command the
+CLI marks read-only (the request as a whole *and* every command in it —
+the CLI's verdict for the whole request may rest on approvals the session
+was given earlier — with no redirection to a file, no URLs and no sandbox
+bypass), and of the orchestrator's tools use only the ones that look
+things up; everything else is refused. A refusal always carries a reason:
+the CLI takes a bare `reject` as the user stopping the turn, so the copy
+would end without answering ("the agent gave no answer"); with a reason
+the agent tries a read-only way or answers with what it knows. Question and answer are events (`aside`, `aside_done`) —
 visible in the trace, absent from the agent's memory — and a side question
 can be asked while the agent is working, because it is not a turn.
 
