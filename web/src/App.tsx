@@ -281,16 +281,16 @@ export function App() {
       { keys: 'e', label: 'Archive this session and go to the next', group: 'In a session', run: () => sessionId && void archiveOpen() },
       { keys: 'shift+u', label: 'Mark this session unread, or read', group: 'In a session', run: () => sessionId && toggleRead() },
       {
-        keys: 'v',
-        label: 'Start a voice conversation with this session, or end it',
+        keys: 'alt+v',
+        label: 'Start a voice conversation with this session, or end it (also while typing)',
         group: 'Voice',
         run: () => {
           if (currentLive()?.sessionId === sessionId) endLive();
           else if (sessionId && getState().voice.state === 'ready') startLive(sessionId);
         },
       },
-      { keys: 's', label: 'Stop reading the reply', group: 'Voice', run: () => interruptLive() },
-      { keys: 'm', label: 'Turn the microphone off or on', group: 'Voice', run: () => muteLive(!currentLive()?.snapshot.muted) },
+      { keys: 'alt+s', label: 'Stop reading the reply (also while typing)', group: 'Voice', run: () => interruptLive() },
+      { keys: 'alt+m', label: 'Turn the microphone off or on (also while typing)', group: 'Voice', run: () => muteLive(!currentLive()?.snapshot.muted) },
       { keys: '1 … 9', label: 'Pick an answer to the agent’s question', group: 'In a session', passive: true },
       { keys: 'shift+a', label: 'Approve the pending request', group: 'In a session', passive: true },
       { keys: 'shift+d', label: 'Deny the pending request', group: 'In a session', passive: true },

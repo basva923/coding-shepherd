@@ -8,6 +8,7 @@ import { openQuestion } from '../attention';
 import { appCommands, commandsFor, loadAgentCommands, matching, parseCommand, parseShell, runShell, type CommandContext, type MenuEntry } from '../commands';
 import { isActive, modKey, usePrefs, wasGlanced } from '../lib';
 import { fillPrompt, kept } from '../prompts';
+import { display } from '../shortcuts';
 import { attempt, notify, sendMessage, useStore } from '../store';
 import type { AgentCommand, Delivery, Session, Worker } from '../types';
 import { Button, Dialog, Icon, IconButton } from '../ui';
@@ -21,7 +22,7 @@ function LiveBar({ snapshot }: { snapshot: LiveSnapshot }) {
   return (
     <div className={`live live-${snapshot.phase}`} role="status" aria-label="Voice conversation">
       {/* The orb is also the way to make it stop talking, for when talking over it does not. */}
-      <button type="button" className="live-orb" style={{ transform: `scale(${1 + snapshot.level * 0.55})` }} onClick={interruptLive} title={speaking ? 'Stop reading (S)' : undefined} aria-label={speaking ? 'Stop reading' : 'Voice'}>
+      <button type="button" className="live-orb" style={{ transform: `scale(${1 + snapshot.level * 0.55})` }} onClick={interruptLive} title={speaking ? `Stop reading (${display('alt+s')})` : undefined} aria-label={speaking ? 'Stop reading' : 'Voice'}>
         <Icon name={speaking ? 'speaker' : snapshot.muted ? 'mic-off' : 'mic'} size={20} />
       </button>
       <div className="live-text">
@@ -29,7 +30,7 @@ function LiveBar({ snapshot }: { snapshot: LiveSnapshot }) {
         <span>{snapshot.phase !== 'error' && snapshot.error ? snapshot.error : snapshot.caption}</span>
       </div>
       {snapshot.phase !== 'error' && (
-        <IconButton icon={snapshot.muted ? 'mic-off' : 'mic'} label={snapshot.muted ? 'Turn the microphone on (M)' : 'Turn the microphone off (M)'} active={snapshot.muted} onClick={() => muteLive(!snapshot.muted)} />
+        <IconButton icon={snapshot.muted ? 'mic-off' : 'mic'} label={`Turn the microphone ${snapshot.muted ? 'on' : 'off'} (${display('alt+m')})`} active={snapshot.muted} onClick={() => muteLive(!snapshot.muted)} />
       )}
       <Button variant="text" onClick={endLive}>
         End voice
@@ -481,7 +482,7 @@ export function Composer({ session, worker, onNewSession, onToggleTrace, onShort
               <IconButton icon="mic" label={dictation ? 'Stop and transcribe' : 'Dictate a message'} className={dictation ? 'recording' : ''} busy={transcribing} onClick={toggleDictation} disabled={!online || !!conversation} />
               <IconButton
                 icon="wave"
-                label={conversation && !live ? 'Move the voice conversation here' : 'Live voice conversation'}
+                label={conversation && !live ? `Move the voice conversation here (${display('alt+v')})` : `Live voice conversation (${display('alt+v')})`}
                 active={live}
                 onClick={() => (live ? endLive() : startLive(session.id))}
                 disabled={!online || !!dictation}

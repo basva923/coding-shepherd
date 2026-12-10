@@ -8,9 +8,10 @@ import { api } from '../api';
 import { groups, isNew, needLabel, needs, unread } from '../attention';
 import { costLabel, isActive, navigate, sessionPath, setPrefs, stateLabel, timeAgo, useNow, usePrefs, type Route } from '../lib';
 import { archiveDone, archiveSessions, attempt, createSession, getState, markRead, useStore } from '../store';
+import { display } from '../shortcuts';
 import type { SearchHit, Session } from '../types';
 import { Icon, IconButton, Spinner, StateDot, type IconName } from '../ui';
-import { endLive, LIVE_LABEL, useLive } from '../voice';
+import { endLive, LIVE_LABEL, muteLive, useLive } from '../voice';
 
 /** `place`: where the session runs (its project), said when the list mixes projects. */
 function SessionItem({ session, active, now, place, mixed, offline }: { session: Session; active: boolean; now: number; place?: string; mixed?: boolean; offline: boolean }) {
@@ -100,7 +101,8 @@ export async function openShepherd(fresh = false) {
 }
 
 /** The live voice conversation, shown while another page is open: it goes
- *  on wherever you look. A click leads back to the session it is with. */
+ *  on wherever you look. A click leads back to the session it is with; the
+ *  microphone can be turned off and on from here. */
 export function VoiceDock({ activeId, compact, onNavigate }: { activeId: string; compact?: boolean; onNavigate?: () => void }) {
   const live = useLive();
   const session = useStore((s) => (live ? s.sessions[live.sessionId] : undefined));
@@ -133,6 +135,7 @@ export function VoiceDock({ activeId, compact, onNavigate }: { activeId: string;
           <span>{caption && phase !== 'error' ? caption : label}</span>
         </span>
       </button>
+      <IconButton icon={muted ? 'mic-off' : 'mic'} label={`Turn the microphone ${muted ? 'on' : 'off'} (${display('alt+m')})`} active={muted} onClick={() => muteLive(!muted)} />
       <IconButton icon="x" label="End voice" onClick={endLive} />
     </div>
   );

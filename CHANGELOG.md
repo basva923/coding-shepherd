@@ -6,6 +6,19 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Mute the voice conversation from anywhere.** While you look at another
+  session or page, the voice conversation in the navigation has a
+  microphone button: turn it off and on without going back.
+
+### Changed
+
+- **The voice keys work while you type.** They are now Alt+V (start or end
+  the conversation), Alt+S (stop the reading) and Alt+M (the microphone),
+  and work with the cursor in the message box too. The plain V, S and M
+  did nothing there, which is where the cursor usually is.
+
 ### Fixed
 
 - **A full disk no longer leaves everything stuck without a word.** With

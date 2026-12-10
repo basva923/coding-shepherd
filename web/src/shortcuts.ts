@@ -2,8 +2,9 @@
 // "Keyboard shortcuts" dialog, so the two cannot drift apart.
 //
 // Keys without a modifier only work while nothing is being typed; keys with
-// a modifier work everywhere. A "g" starts a two-key sequence ("g b" = go
-// to the board).
+// a modifier work everywhere, also in the message box. What is wanted while
+// typing (or talking) therefore has Alt: the voice keys are Alt+V, S and M.
+// A "g" starts a two-key sequence ("g b" = go to the board).
 
 import { isMac } from './lib';
 
@@ -40,9 +41,10 @@ function combo(event: KeyboardEvent): string {
   const mods = [(event.ctrlKey || event.metaKey) && 'mod', event.altKey && 'alt'].filter(Boolean) as string[];
   // Shift is part of the character for printable keys ("?" already is shift+/).
   const named = event.key.length > 1;
-  const letter = /^[a-z]$/i.test(event.key);
-  if (event.shiftKey && (named || letter)) mods.push('shift');
-  return [...mods, named ? event.key : event.key.toLowerCase()].join('+');
+  // With Alt a Mac types another character (⌥M is "µ"): go by the key itself.
+  const key = event.altKey && /^Key[A-Z]$/.test(event.code) ? event.code.slice(3).toLowerCase() : named ? event.key : event.key.toLowerCase();
+  if (event.shiftKey && (named || /^[a-z]$/.test(key))) mods.push('shift');
+  return [...mods, key].join('+');
 }
 
 /**

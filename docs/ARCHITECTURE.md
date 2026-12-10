@@ -1223,7 +1223,8 @@ own on that floor. That one idea carries interruption end to end:
 In the browser a live conversation belongs to the app, not to the page it
 was started on (`voice/live.ts` holds the one there is: one microphone, one
 conversation). Looking at another session, the board or the settings leaves
-it running; the navigation shows it then and leads back. It ends when the
+it running; the navigation shows it then, with its microphone button, and
+leads back. It ends when the
 user ends it, when it is moved to another session, and with its session or
 the sign-in.
 
@@ -1688,6 +1689,11 @@ Keyboard shortcuts come from one table (`web/src/shortcuts.ts`, filled in
 `App.tsx`) that both drives the keys and fills the overview, so the two
 cannot drift apart. Keys without a modifier only work while nothing is
 being typed and no dialog is open; anything that approves needs Shift.
+Keys with a modifier work while typing too, so what is wanted with the
+cursor in the message box has one: the voice keys are Alt+V, Alt+S and
+Alt+M (in a conversation the message box usually has the cursor). With Alt
+a letter is read from the key, not the character, since on a Mac Option
+types another one (⌥M is "µ").
 
 Two rules keep the keyboard from doing what was not meant:
 

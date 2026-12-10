@@ -7,7 +7,7 @@ import { chromium, expect, test, type Browser, type Page } from '@playwright/tes
 import fs from 'node:fs';
 import path from 'node:path';
 import { BASE_URL, STATE_FILE, TMP } from '../playwright.config';
-import { makeRepo, navigation, replies, startSession, waitForState } from '../support';
+import { composer, makeRepo, navigation, replies, startSession, waitForState } from '../support';
 
 const models = process.env.SHEPHERD_VOICE_MODELS;
 
@@ -250,6 +250,10 @@ test.describe('voice', () => {
       await expect(page.getByRole('heading', { name: 'Workers' }).first()).toBeVisible();
       const dock = navigation(page).getByRole('status', { name: 'Voice conversation' });
       await expect(dock).toContainText('Talking with Live voice');
+      // The microphone can be turned off and on from there.
+      await dock.getByRole('button', { name: 'Turn the microphone off (Alt+M)' }).click();
+      await dock.getByRole('button', { name: 'Turn the microphone on (Alt+M)' }).click();
+      await expect(dock.getByRole('button', { name: 'Turn the microphone off (Alt+M)' })).toBeVisible();
       // Another session shows its own page, and offers to take the conversation over.
       const other = await startSession(request, { cwd: makeRepo('live-voice-other'), title: 'Elsewhere' });
       await page.evaluate((id) => (location.hash = `#/s/${id}`), other.id);
@@ -354,15 +358,18 @@ test.describe('voice', () => {
 
       // With the microphone off nothing is heard; the keyboard does it too.
       const before = utterances.length;
-      await bar.getByRole('button', { name: 'Turn the microphone off (M)' }).click();
+      await bar.getByRole('button', { name: 'Turn the microphone off (Alt+M)' }).click();
       await expect(bar).toContainText('Microphone off');
       await page.evaluate(() => window.mic.say('cart'));
       await page.waitForTimeout(3500);
       expect(utterances).toHaveLength(before);
-      await page.locator('body').click({ position: { x: 700, y: 300 } });
-      await page.keyboard.press('m');
+      // Also while typing in the message box, where the cursor usually is.
+      await composer(page).fill('half a thought');
+      await composer(page).press('Alt+M');
       await expect(bar).toContainText('Listening');
-      await page.keyboard.press('v');
+      await expect(composer(page)).toHaveValue('half a thought');
+      // On a Mac, Option changes the character (⌥V types "√"): the key counts.
+      await composer(page).evaluate((box) => box.dispatchEvent(new KeyboardEvent('keydown', { key: '√', code: 'KeyV', altKey: true, bubbles: true, cancelable: true })));
       await expect(bar).toHaveCount(0);
       await page.context().close();
     });

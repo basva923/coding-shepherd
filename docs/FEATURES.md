@@ -248,6 +248,8 @@ here has an end-to-end test (named in brackets; `smoke` is
   turn, queueing a message, approving and denying, picking an answer, and a
   voice conversation (start or end it, stop the reading, the microphone)
   [shortcuts, spending, session, voice, attention].
+- The voice keys are Alt+V, Alt+S and Alt+M, so they work while the cursor
+  is in the message box, on a Mac too [voice].
 - Keys that decide something (approve, deny, pick an answer) only act on
   the session that is open, on one request at a time, and never on the
   board [shortcuts, session].
@@ -552,7 +554,8 @@ here has an end-to-end test (named in brackets; `smoke` is
 - The conversation survives a broken connection: it reconnects and goes on
   where it was, without saying anything twice [voice].
 - The conversation goes on while you look at something else: another
-  session, the board, the settings. The navigation shows it and leads back;
+  session, the board, the settings. The navigation shows it and leads back,
+  and its microphone can be turned off and on there;
   another session's waveform button moves it there [voice].
 - What was heard is not always what was said: every agent is told to go by
   what you evidently meant, and Shepherd passes a request on with misheard
