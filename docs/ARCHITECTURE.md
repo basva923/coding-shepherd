@@ -212,7 +212,9 @@ ask another server for anything.
   in order, and file and diff requests are told that it is not ready. The
   worktree is recorded before it is made, so deleting the session removes it
   whatever happened, and the state is stored as `starting`, so an update of
-  the worker waits and a restart is noticed.
+  the worker waits and a restart is noticed. (The same step makes a worktree
+  again that was cleared away while its session was archived: see
+  *Archiving*.)
 - **Backends behind one seam** (`backend.rs`): `send`, `abort`, `set_model`,
   approvals, answers, `commands`, `aside`. The Copilot backend
   (`copilot.rs`) speaks the Copilot SDK's JSON-RPC protocol to one shared
@@ -553,8 +555,9 @@ have been. There is one mechanism, and it never changes what happened.
   `cost-state` in the original.
 - **Files are not part of it.** A fork works in the folder of the session
   it came from, as that folder is now, and says so. Its worktree is the
-  same worktree: a worker counts the sessions that work in one, and removes
-  it with the last of them. (See *Decisions that said no*.)
+  same worktree: a worker counts the sessions that work in one, removes
+  it with the last of them, and clears it away only while all of them are
+  archived. (See *Archiving* and *Decisions that said no*.)
 - **Not Shepherd's conversation.** There is one Shepherd; a fork of it
   would be a second.
 
@@ -1811,6 +1814,73 @@ endpoint (`POST /api/sessions/archive`) archives or restores a list and
 answers with what changed, which is exactly what the notice's **Undo**
 restores.
 
+### The worktree of an archived session
+
+A worktree with a build and its installed packages in it is most of what a
+finished session keeps of a disk, and a worker with a hundred archived
+sessions used to keep a hundred of them. Archiving therefore puts the
+session away on its worker (`Actor::put_away` in `session.rs`), and a
+worktree whose sessions are all put away is **cleared away**
+(`worktree::clear`) when nothing is lost by that.
+
+- **Nothing that git does not have is ever removed.** The worktree goes
+  only when it is on a branch (commits no branch names would be lost with
+  the folder) and holds no change and no file that is not committed. The
+  worker looks first, to be able to say why a worktree stays, and then
+  removes it with `git worktree remove` *without* `--force`, so that git
+  itself refuses whatever changed in between. What git ignores — build
+  output, installed packages, the bulk of it — goes: that is the point, and
+  it is what the repository's hook makes again. The branch stays, and the
+  session says what happened (`info`, `sub: "worktree"`): removed, or kept
+  and why. Deleting a session still removes its worktree whatever is in it.
+- **Restoring brings it back, and so does writing to the session.** The
+  server says `ToWorker::Restore` when a session leaves the archive; a
+  message, a command or a side question for a session that is put away
+  takes it up as well (`Actor::take_up`), so it does not depend on the
+  worker having heard of the restore. The worktree is made again from its
+  branch with the machinery that made it first (`worktree::again`, the
+  same `Setup` in the actor): a step in the trace that streams what the
+  hook prints, can be stopped, and holds back what needs the folder until
+  it is there. A worktree that was not cleared is simply used: nothing is
+  made and nothing is said. Until it is back, the session's files and
+  changes answer that the worktree was removed and how to get it back, and
+  the session gets no agent — one attached to a folder that is then
+  removed under it would be worse than none.
+- **The branch it was on is noted, not guessed.** An agent may have switched
+  branches in its worktree, and a fork has another id than the session
+  whose worktree it shares, so the branch cannot be worked out again. The
+  worker writes it, with the commit it was at, next to its state
+  (`worktrees-cleared/<name>`) before it removes the folder. When the
+  worktree is made again and the branch was deleted meanwhile (merged,
+  usually), the branch is made again at that commit, and from where the
+  repository is now when the commit is gone too: a session is never left
+  without a folder. (Nor when other hands removed its worktree, which
+  leaves no note: it is made on the branch a session gets by default, whose
+  name is in the folder's.) What the note says becomes arguments of git, so
+  it is checked like any input.
+- **Forks share it.** A worker counts, per worktree, the sessions that work
+  in it and those of them that are not put away (`worktree::Sharing`). It
+  is cleared when none is open, and removed for good with the last session.
+  Clearing, making again and removing one worktree exclude each other (a
+  lock per worktree), and the count is raised before a session waits for
+  that lock: a worktree that is taken up while its clearing waits in line
+  is not cleared at all. Clearing is disk work, and after an update there
+  may be hundreds to do: one at a time, in tasks of their own. The actor of
+  a put-away session stays only until its clearing is over, takes commands
+  meanwhile, and ends as it always did.
+- **The server says again who is archived.** A session can be archived
+  while its worker is offline, and the sessions archived before workers did
+  any of this still have their worktrees. So when a worker connects, the
+  server names its archived sessions that got a worktree
+  (`ToWorker::Archived`, in parts of 500), and the worker puts away those
+  that still have a folder to clear — which also looks again at one that
+  had to stay because of uncommitted work. The others are not woken: the
+  check is one small file per session. Those that are, are woken one after
+  another, each when the one before it has ended: an actor holds its spool
+  open, and hundreds at once would be hundreds of open files. A worker from before the feature
+  does not know the two new messages and ignores them; its worktrees stay
+  until it has updated itself.
+
 ## Decisions that said no
 
 - **A message that answers the open question.** It was so for a long time:
@@ -2045,6 +2115,25 @@ restores.
 - **Archiving sessions automatically.** A rule such as "archive after a
   day idle" hides work the owner has not looked at yet. Archiving is one
   click, a key, or a word to Shepherd, and it can be undone.
+- **Removing the worktree of an archived session whatever is in it.** It
+  frees the most room, and archiving is one key, done in bulk, by Shepherd
+  too, and meant to be undone: it must not be the moment uncommitted work
+  disappears. A worktree that holds some stays and says so; deleting the
+  session is the step that removes everything.
+- **Keeping uncommitted work in a hidden commit, to remove every worktree.**
+  It would free the rest, at the price of refs nobody knows about in the
+  owner's repository, of adding files to git that were never meant to be in
+  it, and of a restore that has to put a working tree and an index back as
+  they were. Committing is the owner's (or the agent's) to do.
+- **Emptying the worktree but leaving it registered.** The branch would stay
+  "checked out" in a folder that holds nothing: it could not be checked out
+  elsewhere or deleted after a merge, and `git worktree list` would keep
+  growing. A cleared worktree is gone as far as git is concerned.
+- **Making the worktree again only when it is needed.** Restoring a session
+  to look at what it changed would show nothing until the agent was sent a
+  message. A restored session is a whole one; that an **Undo** may check a
+  worktree out again is the price, and one that was not cleared yet costs
+  nothing.
 - **Live mirroring of a conversation open in a terminal.** Showing every
   keystroke of a CLI running elsewhere, and letting both sides type into
   one conversation, would need a multi-client protocol neither CLI has;

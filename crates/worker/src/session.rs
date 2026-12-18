@@ -196,6 +196,16 @@ pub enum Cmd {
     /// First command of a session that begins again after this worker lost
     /// it: say so.
     Again,
+    /// The session was restored from the archive (see [`Actor::take_up`]).
+    Restore,
+}
+
+impl Cmd {
+    /// Whether it gives the session something to do in its folder: a
+    /// session that was put away is taken up for it.
+    fn is_work(&self) -> bool {
+        matches!(self, Cmd::Send { .. } | Cmd::Deliver { .. } | Cmd::Shell { .. } | Cmd::Command { .. } | Cmd::Aside { .. })
+    }
 }
 
 /// What a session that is forked from another takes from it: where it
@@ -209,6 +219,7 @@ pub struct Origin {
     pub start_head: Option<String>,
     pub worktree: Option<String>,
     pub repo_root: Option<String>,
+    pub put_away: bool,
 }
 
 /// What survives a worker restart.
@@ -235,6 +246,11 @@ pub struct Meta {
     pub repo_root: Option<String>,
     #[serde(default)]
     pub initialized: bool,
+    /// The session was archived and has not been taken up since. Its
+    /// worktree may have been cleared away meanwhile (see
+    /// [`worktree::clear`]): it gets no agent until that is there again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub put_away: bool,
     /// The session was here before and its state was lost: it begins again
     /// (see [`Cmd::Again`]), in the worktree it had when that is still there.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -417,15 +433,31 @@ struct Setup {
     steps: mpsc::Receiver<worktree::Step>,
     /// Taken to stop it.
     stop: Option<oneshot::Sender<()>>,
-    order: worktree::Order,
-    /// The directory to work in, inside the worktree.
-    cwd: PathBuf,
-    /// No first message follows (see [`Cmd::Init`]).
-    idle: bool,
+    /// The id of its step in the trace.
+    id: String,
+    /// The worktree's folder, and its branch once that is known.
+    path: String,
+    branch: String,
+    made: Made,
     /// What was printed so far.
     output: proc::Printed,
     /// The line that rewrites itself.
     status: String,
+}
+
+/// Why a worktree is being made.
+enum Made {
+    /// For a session that begins.
+    First {
+        /// The directory to work in, inside the worktree.
+        cwd: PathBuf,
+        /// No first message follows (see [`Cmd::Init`]).
+        idle: bool,
+    },
+    /// For a session that is taken up after it was put away. `begun`: it
+    /// was cleared away and is really being made; until that is known,
+    /// nothing is said.
+    Again { begun: bool },
 }
 
 impl Setup {
@@ -445,8 +477,12 @@ struct Running {
     output: proc::Printed,
 }
 
-/// The id of the trace's step that makes the worktree: there is one.
+/// The id of the trace's step that makes the worktree. (Making it again,
+/// after it was cleared away, is a step of its own.)
 const WORKTREE_STEP: &str = "worktree";
+/// Said of the folder of a session whose worktree was cleared away.
+const CLEARED: &str = "this session's worktree was removed when the session was archived, to free the room it took; its branch has what was committed. \
+                       It is made again when the session is restored or written to";
 /// Streamed output is not stored: whoever opens the session while the
 /// worktree is made, or a command of the user's runs, is told this often
 /// what was printed. (An install can print one line and then nothing for
@@ -494,6 +530,12 @@ pub struct Actor {
     /// While the worktree is made; commands that need it wait in `deferred`.
     setup: Option<Setup>,
     deferred: VecDeque<Cmd>,
+    /// While the worktree is cleared away, or is looked at for that (see
+    /// [`Actor::put_away`]); and whether to say so when it has to stay.
+    clearing: Option<(oneshot::Receiver<worktree::Cleared>, bool)>,
+    /// Closed, and nothing asked since: the actor only waits to say how
+    /// the clearing went.
+    resting: bool,
     /// The pictures of this session that were sent since the actor started:
     /// one that is shown again is only named again.
     pictures: HashSet<String>,
@@ -533,6 +575,8 @@ pub fn spawn(shared: Arc<Shared>, id: String, dir: PathBuf, meta: Meta, known_se
         imported_ts: 0,
         settle: None,
         setup: None,
+        clearing: None,
+        resting: false,
         questions: Vec::new(),
         behind_question: VecDeque::new(),
         deferred: VecDeque::new(),
@@ -589,6 +633,13 @@ impl Actor {
                     }
                 }
                 step = async { self.setup.as_mut().unwrap().steps.recv().await }, if self.setup.is_some() => self.on_setup(step).await,
+                cleared = async { (&mut self.clearing.as_mut().unwrap().0).await }, if self.clearing.is_some() => {
+                    let say = self.clearing.take().is_some_and(|(_, say)| say);
+                    self.on_cleared(cleared.unwrap_or(worktree::Cleared::Nothing), say);
+                    if self.resting {
+                        break;
+                    }
+                }
                 Some((id, step)) = shell_output.recv() => self.on_shell(id, step),
                 _ = async { tokio::time::sleep_until(recap.unwrap()).await }, if recap.is_some() => self.recap(),
                 Some(event) = events.recv() => {
@@ -848,11 +899,14 @@ impl Actor {
 
     /// Returns false when the actor should stop.
     async fn on_command(&mut self, command: Cmd) -> bool {
+        if self.meta.put_away && (command.is_work() || matches!(command, Cmd::Restore)) {
+            self.take_up();
+        }
         let command = match self.setup.as_mut() {
             None => command,
             Some(setup) => match command {
                 // What does not need the working directory goes on.
-                Cmd::Ack(_) | Cmd::Resync(_) | Cmd::Cwd { .. } | Cmd::Diff { .. } | Cmd::Sync | Cmd::Refresh | Cmd::Origin { .. } => command,
+                Cmd::Ack(_) | Cmd::Resync(_) | Cmd::Cwd { .. } | Cmd::Diff { .. } | Cmd::Sync | Cmd::Refresh | Cmd::Origin { .. } | Cmd::Restore => command,
                 Cmd::Abort => {
                     setup.stop();
                     return true;
@@ -931,9 +985,12 @@ impl Actor {
                 self.set_state(SessionState::Closed, None);
                 if delete {
                     self.delete_files().await;
+                    return false;
                 }
-                return false;
+                return self.put_away();
             }
+            // Taken up above, when it was put away.
+            Cmd::Restore => {}
             Cmd::Ack(seq) => self.spool.ack(seq),
             Cmd::Resync(seq) => {
                 self.spool.ack(seq);
@@ -961,6 +1018,7 @@ impl Actor {
                         start_head: meta.start_head.clone(),
                         worktree: meta.worktree.clone(),
                         repo_root: meta.repo_root.clone(),
+                        put_away: meta.put_away,
                     })
                 } else {
                     Err("the session's working directory is not ready".to_owned())
@@ -980,17 +1038,18 @@ impl Actor {
                 self.set_state(SessionState::Idle, None);
             }
             Cmd::Cwd { reply } => {
-                let cwd =
-                    if self.meta.initialized { Ok(PathBuf::from(&self.meta.cwd)) } else { Err("the session's working directory is not ready".to_owned()) };
-                let _ = reply.send(cwd);
+                let _ = reply.send(self.folder());
             }
             Cmd::Diff { mode, reply } => {
-                if !self.meta.initialized {
-                    let _ = reply.send(Err("the session's working directory is not ready".into()));
-                    return true;
-                }
+                let cwd = match self.folder() {
+                    Ok(cwd) => cwd,
+                    Err(message) => {
+                        let _ = reply.send(Err(message));
+                        return true;
+                    }
+                };
                 // Diffs can be slow on big repositories; never block the actor.
-                let (cwd, start) = (PathBuf::from(&self.meta.cwd), self.meta.start_head.clone());
+                let start = self.meta.start_head.clone();
                 tokio::spawn(async move {
                     let _ = reply.send(Ok(crate::diff::list(&cwd, mode, start.as_deref()).await));
                 });
@@ -1024,8 +1083,8 @@ impl Actor {
             // Recorded first, so that deleting the session removes it also
             // when the worker does not live to see it finished.
             let target = order.target.to_string_lossy().into_owned();
-            self.shared.share_worktree(&target);
-            self.meta.worktree = Some(target);
+            self.shared.worktrees.join(&target, true);
+            self.meta.worktree = Some(target.clone());
             self.meta.repo_root = Some(order.root.to_string_lossy().into_owned());
             // A session that begins again goes on in the worktree it had:
             // the folder this worker made for it, when it still is that.
@@ -1043,7 +1102,16 @@ impl Actor {
                 json!({"id": WORKTREE_STEP, "name": "worktree", "title": format!("Set up the worktree on branch {}", order.branch), "args": {"branch": order.branch}}),
             );
             let (steps, stop) = worktree::start(order.clone());
-            self.setup = Some(Setup { steps, stop: Some(stop), order, cwd, idle, output: proc::Printed::new(worktree::MAX_OUTPUT), status: String::new() });
+            self.setup = Some(Setup {
+                steps,
+                stop: Some(stop),
+                id: WORKTREE_STEP.to_owned(),
+                path: target,
+                branch: order.branch,
+                made: Made::First { cwd, idle },
+                output: proc::Printed::new(worktree::MAX_OUTPUT),
+                status: String::new(),
+            });
             self.recap_at = Instant::now() + RECAP_EVERY;
             return Ok(());
         }
@@ -1051,14 +1119,101 @@ impl Actor {
         Ok(())
     }
 
+    /// The folder the session works in, for whoever wants to look at it.
+    fn folder(&self) -> Result<PathBuf, String> {
+        if !self.meta.initialized || self.setup.is_some() {
+            return Err("the session's working directory is not ready".into());
+        }
+        if self.meta.put_away && self.meta.worktree.as_deref().is_some_and(|worktree| !Path::new(worktree).exists()) {
+            return Err(CLEARED.into());
+        }
+        Ok(PathBuf::from(&self.meta.cwd))
+    }
+
+    /// The session was archived. It is put away: it stays as it is and gets
+    /// no agent, and the worktree that was made for it is cleared away when
+    /// nothing is lost by that — its branch keeps what was committed, and
+    /// [`Actor::take_up`] makes it again. A worktree with a build and its
+    /// packages in it is most of what a finished session keeps of the disk.
+    /// Returns whether the actor stays, to say how that went.
+    fn put_away(&mut self) -> bool {
+        self.resting = true;
+        let first = !self.meta.put_away;
+        if first {
+            self.meta.put_away = true;
+            self.save_meta();
+        }
+        let (Some(worktree), Some(root)) = (self.meta.worktree.clone(), self.meta.repo_root.clone()) else { return false };
+        if first {
+            self.shared.worktrees.rest(&worktree);
+        }
+        if self.clearing.is_none() {
+            // Looked at again each time: what had to stay may be committed by now.
+            self.clearing = Some((worktree::clear(self.shared.worktrees.clone(), PathBuf::from(root), PathBuf::from(worktree)), first));
+        }
+        true
+    }
+
+    /// The worktree was cleared away, or was not; `say` also when it stays.
+    fn on_cleared(&mut self, cleared: worktree::Cleared, say: bool) {
+        let text = match cleared {
+            worktree::Cleared::Removed { branch } => format!(
+                "Its worktree was removed to free the room it took. Branch {branch} keeps what was committed, and the worktree is made again when the session is restored."
+            ),
+            worktree::Cleared::Kept(why) if say => format!("Its worktree stays where it is: {why}. Deleting the session removes it."),
+            _ => return,
+        };
+        self.persist(kind::INFO, json!({"sub": "worktree", "text": text}));
+    }
+
+    /// A session that was put away is given something to do, or was
+    /// restored: it works again. Its worktree is counted as in use from
+    /// here on, and made again when it was cleared away: what needs the
+    /// folder waits for that, as it does when a session begins
+    /// ([`Actor::on_setup`] goes on).
+    fn take_up(&mut self) {
+        self.resting = false;
+        if self.setup.is_some() {
+            return;
+        }
+        let (Some(worktree), Some(root)) = (self.meta.worktree.clone(), self.meta.repo_root.clone()) else {
+            self.meta.put_away = false;
+            self.save_meta();
+            return;
+        };
+        self.shared.worktrees.wake(&worktree);
+        let (steps, stop) = worktree::again(self.shared.worktrees.clone(), PathBuf::from(root), PathBuf::from(&worktree));
+        self.setup = Some(Setup {
+            steps,
+            stop: Some(stop),
+            id: format!("{WORKTREE_STEP}-{}", self.next_seq),
+            path: worktree,
+            branch: String::new(),
+            made: Made::Again { begun: false },
+            output: proc::Printed::new(worktree::MAX_OUTPUT),
+            status: String::new(),
+        });
+    }
+
     /// The worktree being made got somewhere.
     async fn on_setup(&mut self, step: Option<worktree::Step>) {
         let Some(setup) = self.setup.as_mut() else { return };
+        let id = setup.id.clone();
         let result = match step {
+            Some(worktree::Step::Begin(branch)) => {
+                setup.branch = branch.clone();
+                setup.made = Made::Again { begun: true };
+                // At work, as when it was first made.
+                self.set_state(SessionState::Starting, None);
+                let title = format!("Set up the worktree on branch {branch} again");
+                self.persist(kind::TOOL_START, json!({"id": id, "name": "worktree", "title": title, "args": {"branch": branch}}));
+                self.recap_at = Instant::now() + RECAP_EVERY;
+                return;
+            }
             Some(worktree::Step::Line(line)) => {
                 setup.output.push(&line);
                 let over = !std::mem::take(&mut setup.status).is_empty();
-                self.live(kind::TOOL_DELTA, json!({"id": WORKTREE_STEP, "text": line}));
+                self.live(kind::TOOL_DELTA, json!({"id": id, "text": line}));
                 if over {
                     self.live(kind::INTENT, json!({"text": ""}));
                 }
@@ -1073,26 +1228,55 @@ impl Actor {
             None => Err("the worktree could not be made".into()),
         };
         let Some(setup) = self.setup.take() else { return };
-        self.live(kind::INTENT, json!({"text": ""}));
-        self.persist(kind::TOOL_END, json!({"id": WORKTREE_STEP, "ok": result.is_ok(), "output": setup.output.into_text()}));
-        match result {
-            Ok(()) => {
-                let (path, branch) = (setup.order.target, setup.order.branch);
+        let (path, branch) = (setup.path, setup.branch);
+        // One that was still there was not made: there is no step to end.
+        if !matches!(setup.made, Made::Again { begun: false }) {
+            self.live(kind::INTENT, json!({"text": ""}));
+            self.persist(kind::TOOL_END, json!({"id": id, "ok": result.is_ok(), "output": setup.output.into_text()}));
+        }
+        let stopped = setup.stop.is_none();
+        match (result, setup.made) {
+            (Ok(()), Made::First { cwd, idle }) => {
                 self.persist(
                     kind::INFO,
                     json!({"sub": "worktree", "text": format!("Working in its own worktree on branch {branch}"), "path": path, "branch": branch}),
                 );
-                self.ready(setup.cwd, setup.idle).await;
+                self.ready(cwd, idle).await;
             }
-            Err(message) => {
+            (Ok(()), Made::Again { begun }) => {
+                self.meta.put_away = false;
+                self.save_meta();
+                if begun {
+                    self.persist(
+                        kind::INFO,
+                        json!({"sub": "worktree", "text": format!("Its worktree is there again, on branch {branch}"), "path": path, "branch": branch}),
+                    );
+                    // Ready for what comes; a message that waited begins its
+                    // turn, as the first one of a session does.
+                    if !self.deferred.iter().any(|command| matches!(command, Cmd::Deliver { .. })) {
+                        self.set_state(SessionState::Idle, None);
+                    }
+                }
+            }
+            (Err(message), Made::First { .. }) => {
                 // Nothing of it is left to remove.
                 if let Some(target) = self.meta.worktree.take() {
-                    self.shared.leave_worktree(&target);
+                    self.shared.worktrees.leave(&target, true);
                 }
                 // The error answers the messages that waited.
                 self.deferred.retain(|command| !matches!(command, Cmd::Deliver { .. }));
-                let stopped = setup.stop.is_none();
                 self.fail(if stopped { "stopped while its worktree was being set up".into() } else { message });
+            }
+            (Err(message), Made::Again { .. }) => {
+                // Still put away: the next thing it is asked tries again.
+                self.shared.worktrees.rest(&path);
+                // The error answers what waited for the folder.
+                self.deferred.retain(|command| !command.is_work());
+                self.fail(if stopped {
+                    "stopped while its worktree was being set up".into()
+                } else {
+                    format!("its worktree could not be made again: {message}")
+                });
             }
         }
     }
@@ -1102,7 +1286,7 @@ impl Actor {
         self.recap_at = Instant::now() + RECAP_EVERY;
         let mut printed: Vec<(String, String)> = self.shells.iter().map(|(id, running)| (id.clone(), running.output.recent().to_owned())).collect();
         let status = self.setup.as_ref().map(|setup| setup.status.clone()).unwrap_or_default();
-        printed.extend(self.setup.as_ref().map(|setup| (WORKTREE_STEP.to_owned(), setup.output.recent().to_owned())));
+        printed.extend(self.setup.as_ref().map(|setup| (setup.id.clone(), setup.output.recent().to_owned())));
         self.flush_delta();
         for (id, text) in printed.into_iter().filter(|(_, text)| !text.is_empty()) {
             self.shared.send(ToServer::Live {
@@ -1221,6 +1405,10 @@ impl Actor {
         }
         if !self.meta.initialized {
             return Err("the session's working directory could not be prepared".into());
+        }
+        // No agent in a worktree that may be cleared away under it.
+        if self.meta.put_away && self.meta.worktree.is_some() {
+            return Err("the session is archived: restore it to go on".into());
         }
         // Continuing a conversation: never while another process has it
         // open (two writers would fork it), and only with what was done in
@@ -1635,11 +1823,8 @@ impl Actor {
         }
         // A worktree goes with the last session that works in it: a fork
         // works where the session it was forked from does.
-        if let (Some(worktree), Some(root)) = (self.meta.worktree.as_deref(), self.meta.repo_root.as_deref())
-            && self.shared.leave_worktree(worktree)
-            && let Err(e) = git::remove_worktree(Path::new(root), Path::new(worktree)).await
-        {
-            shepherd_protocol::warn!("could not remove worktree {worktree}: {e}");
+        if let (Some(worktree), Some(root)) = (self.meta.worktree.as_deref(), self.meta.repo_root.as_deref()) {
+            self.shared.worktrees.left(Path::new(root), Path::new(worktree), !self.meta.put_away).await;
         }
         if let Err(e) = tokio::fs::remove_dir_all(&self.dir).await {
             shepherd_protocol::warn!("could not remove {}: {e}", self.dir.display());

@@ -324,6 +324,18 @@ here has an end-to-end test (named in brackets; `smoke` is
   of the checkout, what the `post-checkout` hook prints, and the time it
   takes. Stop ends it with everything it started; a set-up that fails says
   why and leaves nothing behind [worktree, unit tests in `worktree.rs`].
+- **Archiving frees the room a worktree takes.** When a session with a
+  worktree of its own is archived, the worktree is removed — build output,
+  installed packages and all — as long as nothing is lost by it: its branch
+  keeps what was committed, and a worktree with changes or files that are
+  not committed, or that is not on a branch, stays (the session says
+  which). Restoring the session, or writing to it, makes the worktree again
+  from its branch, hook and all, as a step you can watch; a branch that was
+  deleted meanwhile is made again where it was. A worktree that forks
+  share stays while one of them is not archived. Sessions archived earlier,
+  or while their worker was offline, are cleared when the worker next
+  connects. Deleting a session removes its worktree whatever is in it
+  [worktree, unit tests in `worktree.rs` and `lib.rs` of the worker].
 - A running tool call shows how long it has been at it [worktree].
 - **Review**: comment on lines of the diff (added, unchanged and removed
   ones) and on lines or selections of a file; the comments are collected

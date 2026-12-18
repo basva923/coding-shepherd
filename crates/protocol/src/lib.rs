@@ -637,11 +637,23 @@ pub enum ToWorker {
         by: String,
     },
     /// Release the session on the worker; `delete` also removes its files
-    /// (spool, worktree).
+    /// (spool, worktree). Without it the session was archived: it is put
+    /// away, and a worktree of its own that holds nothing git does not have
+    /// is removed until the session is taken up again (see [`ToWorker::Restore`]).
     Close {
         session_id: String,
         #[serde(default)]
         delete: bool,
+    },
+    /// These sessions are archived, said when the worker connects: one that
+    /// was archived while the worker could not be told is put away now.
+    Archived {
+        sessions: Vec<String>,
+    },
+    /// The session was restored from the archive: what was cleared away when
+    /// it was put away (its worktree) is brought back.
+    Restore {
+        session_id: String,
     },
     /// Everything up to `seq` is stored durably.
     Ack {

@@ -145,9 +145,11 @@ pub struct Shared {
     natives: Mutex<HashMap<String, Known>>,
     /// Conversations whose session was deleted here: never imported again.
     forgotten: Mutex<HashSet<String>>,
-    /// How many sessions work in each worktree this worker made: a session
-    /// and the forks of it share one, which goes with the last of them.
-    worktrees: Mutex<HashMap<String, usize>>,
+    /// The worktrees this worker made, and the sessions that work in each.
+    pub(crate) worktrees: Arc<worktree::Sharing>,
+    /// Held while the server's archived sessions are put away (see
+    /// [`Worker::put_away`]): one list at a time.
+    putting_away: tokio::sync::Mutex<()>,
     /// Conversations reported to the server on this connection.
     announced: Mutex<HashSet<String>>,
     /// Transcripts imported at the same time.
@@ -286,42 +288,22 @@ impl Shared {
         }
     }
 
-    /// One more session works in the worktree at `path`.
-    pub(crate) fn share_worktree(&self, path: &str) {
-        *self.worktrees.lock().unwrap().entry(path.to_owned()).or_default() += 1;
-    }
-
-    /// A session that worked in the worktree at `path` is gone. True when
-    /// it was the last one: the worktree can go too.
-    pub(crate) fn leave_worktree(&self, path: &str) -> bool {
-        let mut worktrees = self.worktrees.lock().unwrap();
-        let left = worktrees.get(path).copied().unwrap_or(1).saturating_sub(1);
-        if left == 0 {
-            worktrees.remove(path);
-        } else {
-            worktrees.insert(path.to_owned(), left);
-        }
-        left == 0
-    }
-
     /// Read what the state directory says about the agents' conversations
     /// and the worktrees of the sessions.
     fn load_natives(&self) {
         let mut natives = HashMap::new();
-        let mut worktrees: HashMap<String, usize> = HashMap::new();
         if let Ok(entries) = std::fs::read_dir(self.state_dir.join("sessions")) {
             for entry in entries.flatten() {
                 let session_id = entry.file_name().to_string_lossy().into_owned();
                 let Some(meta) = Meta::load(&entry.path()) else { continue };
-                if let Some(worktree) = meta.worktree {
-                    *worktrees.entry(worktree).or_default() += 1;
+                if let Some(worktree) = &meta.worktree {
+                    self.worktrees.join(worktree, !meta.put_away);
                 }
                 let Some(native_id) = meta.native_id.or(meta.spec.resume) else { continue };
                 natives.insert(native_id, Known { session_id, backend: meta.spec.backend, cwd: meta.cwd, offset: meta.transcript_offset });
             }
         }
         *self.natives.lock().unwrap() = natives;
-        *self.worktrees.lock().unwrap() = worktrees;
         let forgotten = std::fs::read_to_string(self.forgotten_file()).unwrap_or_default();
         *self.forgotten.lock().unwrap() = forgotten.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect();
     }
@@ -424,6 +406,8 @@ impl Worker {
             .collect();
         let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
         let shared = Arc::new(Shared {
+            worktrees: Arc::new(worktree::Sharing::new(&options.state_dir)),
+            putting_away: Default::default(),
             state_dir: options.state_dir,
             home_dir: std::fs::canonicalize(&home).unwrap_or_else(|_| PathBuf::from(&home)),
             home,
@@ -444,7 +428,6 @@ impl Worker {
             mock_signed_out: AtomicBool::new(std::env::var("SHEPHERD_MOCK_SIGNED_OUT").is_ok_and(|v| v == "1")),
             natives: Mutex::new(HashMap::new()),
             forgotten: Mutex::new(HashSet::new()),
-            worktrees: Mutex::new(HashMap::new()),
             announced: Mutex::new(HashSet::new()),
             imports: Arc::new(tokio::sync::Semaphore::new(2)),
             updating: Mutex::new(HashSet::new()),
@@ -664,6 +647,9 @@ impl Worker {
             start_head: origin.start_head,
             worktree: origin.worktree,
             repo_root: origin.repo_root,
+            // A fork of a session that is put away has no folder to work in
+            // either, until it is given something to do.
+            put_away: origin.put_away,
             initialized: true,
             next_seq: seq + 1,
             ..Default::default()
@@ -697,13 +683,43 @@ impl Worker {
         std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
         meta.save(&dir);
         if let Some(worktree) = &meta.worktree {
-            self.shared.share_worktree(worktree);
+            self.shared.worktrees.join(worktree, !meta.put_away);
         }
         self.shared.seen.lock().unwrap().insert(session_id.to_owned());
         let mailbox = session::spawn(self.shared.clone(), session_id.to_owned(), dir, meta, seq, false);
         self.shared.sessions.lock().unwrap().insert(session_id.to_owned(), mailbox.clone());
         let _ = mailbox.send(Cmd::Forked { from: from.to_owned() });
         Ok(())
+    }
+
+    /// The server's archived sessions, said when the link came up: put away
+    /// those that still have a worktree to clear, as archiving does. That is
+    /// one archived while this worker could not be told, or before workers
+    /// cleared worktrees; and one whose worktree had to stay is looked at
+    /// again. The others are not woken for it. After an update there can be
+    /// hundreds, and a session that is awake holds its files open: they are
+    /// woken one after another, each when the one before it is done.
+    fn put_away(self: &Arc<Self>, sessions: Vec<String>) {
+        /// A session that was taken up meanwhile does not end: go on.
+        const WAIT: std::time::Duration = std::time::Duration::from_secs(300);
+        let worker = self.clone();
+        tokio::spawn(async move {
+            let _turn = worker.shared.putting_away.lock().await;
+            for session_id in sessions.iter().filter(|id| is_safe_id(id)) {
+                let live = worker.shared.sessions.lock().unwrap().contains_key(session_id);
+                if !live {
+                    let dir = worker.shared.session_dir(session_id);
+                    let to_clear = move || Meta::load(&dir).and_then(|meta| meta.worktree).is_some_and(|worktree| Path::new(&worktree).exists());
+                    if !tokio::task::spawn_blocking(to_clear).await.unwrap_or(false) {
+                        continue;
+                    }
+                }
+                let Some(mailbox) = worker.mailbox(session_id) else { continue };
+                if mailbox.send(Cmd::Close { delete: false }).is_ok() && !live {
+                    let _ = tokio::time::timeout(WAIT, mailbox.closed()).await;
+                }
+            }
+        });
     }
 
     /// Tell the server about a command that could not reach a session.
@@ -762,6 +778,14 @@ impl Worker {
                 // Closing something that is already gone is a success.
                 if let Some(mailbox) = self.mailbox(&session_id) {
                     let _ = mailbox.send(Cmd::Close { delete });
+                }
+            }
+            ToWorker::Archived { sessions } => self.put_away(sessions),
+            // Only for a session there is: one this worker lost begins again
+            // with its next message.
+            ToWorker::Restore { session_id } => {
+                if let Some(mailbox) = self.mailbox(&session_id) {
+                    let _ = mailbox.send(Cmd::Restore);
                 }
             }
             ToWorker::Ack { session_id, seq } => {
@@ -1659,19 +1683,80 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Stored events until one of the kind `info` says `text`.
+    async fn until_told(rx: &mut mpsc::UnboundedReceiver<ToServer>, text: &str) {
+        loop {
+            let message = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv()).await.expect("timed out").expect("closed");
+            if let ToServer::Events { events, .. } = message
+                && events.iter().any(|event| event.kind == kind::INFO && event.data["text"].as_str().is_some_and(|said| said.contains(text)))
+            {
+                return;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_archived_while_the_worker_was_away_is_put_away_when_the_server_says_so() {
+        let dir = std::env::temp_dir().join(format!("shepherd-worker-test-{}", shepherd_protocol::enc::random_b32(8)));
+        let (root, state) = (dir.join("repo"), dir.join("state"));
+        std::fs::create_dir_all(&root).unwrap();
+        let git = |args: &[&str]| assert!(std::process::Command::new("git").args(args).current_dir(&root).output().unwrap().status.success(), "git {args:?}");
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("a.txt"), "one\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-qm", "init"]);
+        let tree = state.join("worktrees/repo-w");
+        let archived = || ToWorker::Archived { sessions: vec!["ses_w".into(), "ses_unknown".into(), "../ses_w".into()] };
+        {
+            let (worker, mut rx) = test_worker(&state);
+            worker.connected(HashMap::new());
+            let spec = SessionSpec { worktree: Some(Default::default()), ..spec(&root) };
+            worker.handle(ToWorker::Start { session_id: "ses_w".into(), spec, prompt: None, source: String::new(), after: 0 }).await;
+            drain(&mut rx, SessionState::Idle).await;
+            assert!(tree.join("a.txt").exists());
+            // Archived, as far as the server knows: the worker never heard.
+            worker.handle(archived()).await;
+            until_told(&mut rx, "Its worktree was removed").await;
+            assert!(!tree.exists());
+        }
+        // Said again at every connection: a session with nothing left to clear is not woken for it.
+        let (worker, mut rx) = test_worker(&state);
+        worker.connected(HashMap::new());
+        worker.handle(archived()).await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(worker.shared.sessions.lock().unwrap().is_empty());
+        assert!(worker.session_dir("ses_w").await.unwrap_err().contains("removed when the session was archived"));
+        // Restored: the worktree is back, and the session is one that works again.
+        worker.handle(ToWorker::Restore { session_id: "ses_w".into() }).await;
+        until_told(&mut rx, "Its worktree is there again").await;
+        assert!(tree.join("a.txt").exists());
+        assert!(!Meta::load(&worker.shared.session_dir("ses_w")).unwrap().put_away);
+        assert_eq!(worker.session_dir("ses_w").await.unwrap(), tree);
+        worker.handle(ToWorker::Close { session_id: "ses_w".into(), delete: true }).await;
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while tree.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the worktree goes with its session");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn a_worktree_goes_with_the_last_session_that_works_in_it() {
         let dir = std::env::temp_dir().join(format!("shepherd-worker-test-{}", shepherd_protocol::enc::random_b32(8)));
         std::fs::create_dir_all(&dir).unwrap();
         let (worker, _rx) = test_worker(&dir);
         let shared = &worker.shared;
-        shared.share_worktree("/w/a");
+        let worktrees = &shared.worktrees;
+        worktrees.join("/w/a", true);
         // A fork of the session works there too.
-        shared.share_worktree("/w/a");
-        assert!(!shared.leave_worktree("/w/a"), "the other session still works in it");
-        assert!(shared.leave_worktree("/w/a"));
+        worktrees.join("/w/a", true);
+        assert!(!worktrees.leave("/w/a", true), "the other session still works in it");
+        assert!(worktrees.leave("/w/a", true));
         // One nobody was counted in (a session from before) is its only session's.
-        assert!(shared.leave_worktree("/w/b"));
+        assert!(worktrees.leave("/w/b", true));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

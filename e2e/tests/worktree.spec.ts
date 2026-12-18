@@ -1,12 +1,14 @@
 // Setting up a session's own worktree: what the repository's hook does is
 // seen while it happens, can be stopped, and its failure is explained.
+// Archiving the session clears the worktree away, and restoring it or
+// writing to it brings it back.
 // And looking at the other worktrees of a session's repository: their
 // changes and their files.
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { expect, test } from '@playwright/test';
-import { api, idleSession, makeRepo, openSession, replies, said, startSession, waitForState } from '../support';
+import { expect, test, type APIRequestContext } from '@playwright/test';
+import { api, fork, idleSession, lastReply, makeRepo, openSession, replies, said, startSession, tell, waitForState } from '../support';
 
 /** A repository whose `post-checkout` hook is `script`; `$0.go` is a file next to it. */
 function repoWithHook(name: string, script: string): { repo: string; go: () => void } {
@@ -20,6 +22,11 @@ function repoWithHook(name: string, script: string): { repo: string; go: () => v
 const WAIT = 'while [ ! -e "$0.go" ]; do sleep 0.1; done';
 const worktrees = (repo: string) => execFileSync('git', ['worktree', 'list'], { cwd: repo, encoding: 'utf8' }).trim().split('\n').length;
 const branches = (repo: string) => execFileSync('git', ['branch', '--list', 'shepherd/*'], { cwd: repo, encoding: 'utf8' }).trim();
+
+const commit = (dir: string, message: string) => {
+  execFileSync('git', ['add', '-A'], { cwd: dir });
+  execFileSync('git', ['-c', 'user.email=test@example.com', '-c', 'user.name=test', 'commit', '-qm', message], { cwd: dir });
+};
 
 test.describe('setting up a worktree', () => {
   test('shows what the hook prints, how far it is and for how long, and then starts', async ({ page, request }) => {
@@ -106,17 +113,118 @@ test.describe('setting up a worktree', () => {
   });
 });
 
+test.describe('the worktree of an archived session', () => {
+  const archive = (request: APIRequestContext, id: string, archived = true) => api(request, 'patch', `/api/sessions/${id}`, { archived });
+  /** The folder of the session's own worktree. */
+  const ownTree = async (request: APIRequestContext, id: string): Promise<string> =>
+    (await api(request, 'get', `/api/sessions/${id}/worktrees`)).worktrees.find((tree: { current?: boolean }) => tree.current).path;
+  /** A session that worked in a worktree of its own: one commit, and a build that git ignores. */
+  async function worked(request: APIRequestContext, name: string) {
+    const { repo } = repoWithHook(name, 'echo "installed for $(git rev-parse --abbrev-ref HEAD)"');
+    fs.writeFileSync(path.join(repo, '.gitignore'), 'build/\n');
+    commit(repo, 'ignore the build');
+    const session = await startSession(request, { cwd: repo, prompt: 'hello', title: `Worked ${name}`, worktree: true });
+    await waitForState(request, session.id, 'idle');
+    const tree = await ownTree(request, session.id);
+    fs.writeFileSync(path.join(tree, 'done.txt'), 'the work\n');
+    commit(tree, 'the work');
+    fs.mkdirSync(path.join(tree, 'build'));
+    fs.writeFileSync(path.join(tree, 'build/out.bin'), 'megabytes\n');
+    return { repo, session, tree };
+  }
+
+  test('is cleared away when nothing is lost by it, and is back when the session is restored or written to', async ({ page, request }) => {
+    const { repo, session, tree } = await worked(request, 'cleared');
+    // (Git marks a branch that a worktree is on.)
+    const branch = branches(repo).replace(/^\+\s*/, '');
+    await archive(request, session.id);
+    await expect.poll(() => worktrees(repo)).toBe(1);
+    expect(fs.existsSync(tree)).toBe(false);
+    // The branch keeps what was committed.
+    expect(branches(repo)).toBe(branch);
+    expect(execFileSync('git', ['show', `${branch}:done.txt`], { cwd: repo, encoding: 'utf8' })).toBe('the work\n');
+
+    await openSession(page, session.id);
+    await expect(page.getByText(/Its worktree was removed to free the room it took\. Branch shepherd\/\w+ keeps what was committed/)).toBeVisible();
+    // Its files are not there to look at, and that is said.
+    const files = await request.get(`/api/sessions/${session.id}/files?path=`);
+    expect(files.ok()).toBe(false);
+    expect(await files.text()).toContain('removed when the session was archived');
+    expect(await (await request.get(`/api/sessions/${session.id}/diff?mode=session`)).text()).toContain('removed when the session was archived');
+
+    // Restored: made again from its branch, hook and all.
+    await archive(request, session.id, false);
+    const step = page.locator('.tool', { hasText: /Set up the worktree on branch shepherd\/\w+ again/ });
+    await expect(step).toBeVisible();
+    await expect(page.getByText(/Its worktree is there again, on branch shepherd\//)).toBeVisible();
+    await waitForState(request, session.id, 'idle');
+    await step.locator('.tool-head').click();
+    await expect(step.locator('.tool-output')).toContainText('installed for shepherd/');
+    expect(fs.readFileSync(path.join(tree, 'done.txt'), 'utf8')).toBe('the work\n');
+    expect(fs.existsSync(path.join(tree, 'build'))).toBe(false);
+    expect((await api(request, 'get', `/api/sessions/${session.id}/files?path=`)).entries.map((entry: { name: string }) => entry.name)).toContain('done.txt');
+
+    // Archived again, and then simply written to: the message waits for the worktree.
+    await archive(request, session.id);
+    await expect.poll(() => fs.existsSync(tree)).toBe(false);
+    await tell(request, session.id, 'and again');
+    await expect.poll(() => lastReply(request, session.id)).toContain('You said: and again');
+    expect(fs.existsSync(path.join(tree, 'done.txt'))).toBe(true);
+    await expect(page.locator('.tool', { hasText: /Set up the worktree on branch shepherd\/\w+ again/ })).toHaveCount(2);
+    await expect(page.getByRole('alert')).toHaveCount(0);
+
+    // Deleted: nothing is left but the branch.
+    await api(request, 'delete', `/api/sessions/${session.id}`);
+    await expect.poll(() => worktrees(repo)).toBe(1);
+    expect(branches(repo)).toBe(branch);
+  });
+
+  test('stays when it holds work that is not committed, and goes once that is', async ({ page, request }) => {
+    const { repo, session, tree } = await worked(request, 'kept');
+    fs.writeFileSync(path.join(tree, 'half.txt'), 'not committed\n');
+    await archive(request, session.id);
+    await openSession(page, session.id);
+    await expect(page.getByText('Its worktree stays where it is: it holds changes that are not committed. Deleting the session removes it.')).toBeVisible();
+    expect(worktrees(repo)).toBe(2);
+    expect(fs.readFileSync(path.join(tree, 'half.txt'), 'utf8')).toBe('not committed\n');
+    // Still there to look at, and to go on in: nothing has to be made.
+    expect((await api(request, 'get', `/api/sessions/${session.id}/files?path=`)).entries.map((entry: { name: string }) => entry.name)).toContain('half.txt');
+    await tell(request, session.id, 'go on');
+    await expect.poll(() => lastReply(request, session.id)).toContain('You said: go on');
+    await expect(page.locator('.tool', { hasText: 'again' })).toHaveCount(0);
+
+    // Committed, and archived once more: now it goes.
+    commit(tree, 'the other half');
+    await waitForState(request, session.id, 'idle');
+    await archive(request, session.id);
+    await expect.poll(() => worktrees(repo)).toBe(1);
+    await expect(page.getByText(/Its worktree was removed to free the room it took/)).toBeVisible();
+  });
+
+  test('stays while a fork of the session works in it', async ({ request }) => {
+    const { repo, session, tree } = await worked(request, 'shared');
+    const copy = await fork(request, session.id, 'hello');
+    await waitForState(request, copy.id, 'idle');
+    await archive(request, session.id);
+    await tell(request, copy.id, 'still here');
+    await expect.poll(() => lastReply(request, copy.id)).toContain('You said: still here');
+    expect(fs.existsSync(path.join(tree, 'build/out.bin'))).toBe(true);
+    // The last of them is put away: the worktree goes, and comes back for whichever is taken up.
+    await waitForState(request, copy.id, 'idle');
+    await archive(request, copy.id);
+    await expect.poll(() => worktrees(repo)).toBe(1);
+    await tell(request, session.id, 'back');
+    await expect.poll(() => lastReply(request, session.id)).toContain('You said: back');
+    expect(fs.existsSync(path.join(tree, 'done.txt'))).toBe(true);
+  });
+});
+
 /** A worktree of `repo` on a branch of its own, next to it. */
 function addWorktree(repo: string, branch: string): string {
   const dir = `${repo}-${branch}`;
   execFileSync('git', ['worktree', 'add', '-q', '-b', branch, dir], { cwd: repo, stdio: 'ignore' });
   return dir;
 }
-
-const commit = (dir: string, message: string) => {
-  execFileSync('git', ['add', '-A'], { cwd: dir });
-  execFileSync('git', ['-c', 'user.email=test@example.com', '-c', 'user.name=test', 'commit', '-qm', message], { cwd: dir });
-};
 
 test.describe('another worktree of the repository', () => {
   test('shows its changes and its files, and is reviewed and edited there', async ({ page, request }) => {

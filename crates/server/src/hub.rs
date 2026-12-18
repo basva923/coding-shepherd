@@ -417,6 +417,7 @@ impl Hub {
         // Queued behind the handshake's answer: where its projects are.
         self.place_sessions(&row.id);
         self.send_projects(&row.id);
+        self.send_archived(&row.id);
         let resume = self.sessions.read().unwrap().values().filter(|s| s.worker_id == row.id).map(|s| (s.id.clone(), s.last_seq)).collect();
         (generation, resume)
     }
@@ -530,6 +531,27 @@ impl Hub {
     fn send_projects(&self, worker_id: &str) {
         let dirs = self.projects.read().unwrap().values().filter(|p| p.worker_id == worker_id).map(|p| p.dir.clone()).collect();
         let _ = self.send_to_worker(worker_id, ToWorker::Projects { dirs });
+    }
+
+    /// Tell a worker which of its sessions are archived, of those that got
+    /// a worktree of their own: it clears away the worktrees that are still
+    /// there. Archiving says so itself; this is for the ones archived while
+    /// the worker was not connected, or before workers did this. (A worker
+    /// from before does not know the message, and leaves it.)
+    fn send_archived(&self, worker_id: &str) {
+        /// Ids in one message.
+        const AT_A_TIME: usize = 500;
+        let sessions: Vec<String> = self
+            .sessions
+            .read()
+            .unwrap()
+            .values()
+            .filter(|s| s.worker_id == worker_id && s.archived_at.is_some() && s.spec.worktree.is_some())
+            .map(|s| s.id.clone())
+            .collect();
+        for part in sessions.chunks(AT_A_TIME) {
+            let _ = self.send_to_worker(worker_id, ToWorker::Archived { sessions: part.to_vec() });
+        }
     }
 
     /// Put a worker's sessions in the project their folder is in (the
@@ -1525,10 +1547,15 @@ impl Hub {
             let moved = take_over(&mut self.sessions.write().unwrap(), session_id, now_ms());
             self.settle(moved);
         }
-        if archived {
-            // Free the agent on the worker; the history stays.
-            let _ = self.send_to_worker(&session.worker_id, ToWorker::Close { session_id: session_id.to_owned(), delete: false });
-        }
+        // Free the agent on the worker, and the room its worktree takes; the
+        // history stays. Restoring brings the worktree back. (A worker from
+        // before does not know that message and leaves it: a worktree it
+        // made is still there.)
+        let told = match archived {
+            true => ToWorker::Close { session_id: session_id.to_owned(), delete: false },
+            false => ToWorker::Restore { session_id: session_id.to_owned() },
+        };
+        let _ = self.send_to_worker(&session.worker_id, told);
         Ok(())
     }
 

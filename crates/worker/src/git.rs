@@ -25,7 +25,7 @@ pub(crate) fn command(cwd: &Path, args: &[&str]) -> Command {
 }
 
 /// Run git in `cwd`; `Ok(stdout)` when it exits with one of `ok_codes`.
-async fn git(cwd: &Path, args: &[&str], ok_codes: &[i32]) -> Result<String, String> {
+pub(crate) async fn git(cwd: &Path, args: &[&str], ok_codes: &[i32]) -> Result<String, String> {
     let output = command(cwd, args).output().await.map_err(|e| format!("cannot run git: {e}"))?;
     if ok_codes.contains(&output.status.code().unwrap_or(-1)) {
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
@@ -63,8 +63,8 @@ pub(crate) async fn branch_base(cwd: &Path) -> Option<String> {
     None
 }
 
-/// Remove a worktree created by [`crate::worktree`]. The branch is kept so no
-/// committed work is lost.
+/// Remove a worktree created by [`crate::worktree`], with whatever is in it.
+/// The branch is kept so no committed work is lost.
 pub async fn remove_worktree(repo: &Path, target: &Path) -> Result<(), String> {
     let target_text = target.to_string_lossy().into_owned();
     git(repo, &["worktree", "remove", "--force", &target_text], &[0]).await.map(drop)

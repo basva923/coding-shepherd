@@ -6,6 +6,18 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- **Archiving a session frees the room its worktree took.** A session that
+  works in a worktree of its own leaves a whole checkout behind, with its
+  build and installed packages. Archiving now removes that worktree when
+  nothing is lost by it: the branch keeps everything that was committed,
+  and a worktree that still holds uncommitted changes or files stays (the
+  session tells you so; deleting the session removes it). Restore the
+  session, or just write to it, and the worktree is made again from its
+  branch. Sessions that were archived before are cleared as soon as their
+  worker has updated and reconnects.
+
 ## [0.17.0] - 2026-12-11
 
 ### Added
