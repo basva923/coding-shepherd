@@ -20,6 +20,7 @@ pub mod external;
 pub mod forward;
 pub mod fs;
 pub mod git;
+pub mod history;
 pub mod install;
 pub mod link;
 pub mod mock;
@@ -645,6 +646,7 @@ impl Worker {
         let mut meta = Meta {
             cwd: origin.cwd.clone(),
             start_head: origin.start_head,
+            start_at: origin.start_at,
             worktree: origin.worktree,
             repo_root: origin.repo_root,
             // A fork of a session that is put away has no folder to work in
@@ -990,24 +992,25 @@ impl Worker {
                 Ok(Value::Null)
             }
             Request::Worktrees { session_id } => value(git::worktrees(&self.session_dir(&session_id).await?).await),
-            Request::Diff { session_id, mode, worktree: Some(wanted) } => {
+            Request::Diff { session_id, mode, commit, worktree: Some(wanted) } => {
                 let dir = self.tree_dir(&session_id, Some(&wanted)).await?;
                 // The session did not start there: what its branch changed is the nearest thing.
                 let mode = if mode == DiffMode::Session { DiffMode::Branch } else { mode };
-                value(diff::list(&dir, mode, None).await)
+                value(diff::list(&dir, mode, &history::Start::default(), commit.as_deref()).await)
             }
-            Request::Diff { session_id, mode, worktree: None } => {
+            Request::Diff { session_id, mode, commit, worktree: None } => {
                 let mailbox = self.mailbox(&session_id).ok_or("this session is not known on the worker")?;
                 let (reply, result) = oneshot::channel();
-                mailbox.send(Cmd::Diff { mode, reply }).map_err(|_| "the session has ended")?;
+                mailbox.send(Cmd::Diff { mode, commit, reply }).map_err(|_| "the session has ended")?;
                 let diff = result.await.map_err(|_| "the session has ended")??;
                 serde_json::to_value(diff).map_err(|e| e.to_string())
             }
-            Request::DiffPatches { session_id, base, files, worktree } => {
-                value(diff::patches(&self.tree_dir(&session_id, worktree.as_deref()).await?, &base, files).await?)
+            Request::DiffPatches { session_id, base, commit, files, worktree } => {
+                value(diff::patches(&self.tree_dir(&session_id, worktree.as_deref()).await?, &base, commit.as_deref(), files).await?)
             }
-            Request::DiffBlob { session_id, base, path, old, offset, len, worktree } => {
-                value(diff::blob(&self.tree_dir(&session_id, worktree.as_deref()).await?, &base, &path, old, offset, len).await?)
+            Request::DiffBlob { session_id, base, commit, path, old, offset, len, worktree } => {
+                let commit = if old { Some(base) } else { commit };
+                value(diff::blob(&self.tree_dir(&session_id, worktree.as_deref()).await?, commit.as_deref(), &path, offset, len).await?)
             }
             Request::ListDir { path } => {
                 // A worker limited to folders opens its picker in the first.

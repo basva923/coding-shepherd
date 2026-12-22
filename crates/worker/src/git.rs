@@ -46,8 +46,11 @@ pub async fn head_commit(cwd: &Path) -> Option<String> {
     git_line(cwd, &["rev-parse", "HEAD"]).await
 }
 
-/// The commit the current branch forked from the repository's default branch.
-pub(crate) async fn branch_base(cwd: &Path) -> Option<String> {
+/// Where the current branch forked from the repository's default branch, or
+/// last took it in. The default branch is there twice, as the remote had it
+/// last and as it is here, and either can have what the other does not: then
+/// there are two such commits.
+pub(crate) async fn branch_base(cwd: &Path) -> Vec<String> {
     let mut candidates = Vec::new();
     if let Some(remote_head) = git_line(cwd, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]).await {
         candidates.push(remote_head);
@@ -55,12 +58,20 @@ pub(crate) async fn branch_base(cwd: &Path) -> Option<String> {
     for name in ["origin/main", "origin/master", "main", "master"] {
         candidates.push(name.to_owned());
     }
+    let head = head_commit(cwd).await;
     for candidate in candidates {
-        if let Some(base) = git_line(cwd, &["merge-base", "HEAD", &candidate]).await {
-            return Some(base);
+        let Some(base) = git_line(cwd, &["merge-base", "HEAD", &candidate]).await else { continue };
+        if let Some(local) = candidate.strip_prefix("origin/")
+            && let Some(other) = git_line(cwd, &["merge-base", "HEAD", &format!("refs/heads/{local}")]).await
+            // With all of HEAD in it, it is this branch itself or has it merged.
+            && Some(&other) != head.as_ref()
+            && let Some(both) = git_line(cwd, &["merge-base", "--independent", &base, &other]).await
+        {
+            return both.lines().map(str::to_owned).collect();
         }
+        return vec![base];
     }
-    None
+    Vec::new()
 }
 
 /// Remove a worktree created by [`crate::worktree`], with whatever is in it.

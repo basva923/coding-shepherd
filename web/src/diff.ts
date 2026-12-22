@@ -195,6 +195,8 @@ export class PatchLoader {
     private readonly changed: () => void,
     /** The worktree the files are in, when it is not the session's own. */
     private readonly worktree = '',
+    /** The commit the patches are of, when they are not of the working copy. */
+    private readonly commit = '',
   ) {}
 
   /** The files as they are listed now. */
@@ -267,7 +269,7 @@ export class PatchLoader {
     let failure = '';
     try {
       const files = batch.map((state) => ({ path: state.file.path, old_path: state.file.old_path, untracked: state.file.untracked, offset: state.stale ? 0 : (state.next ?? 0) }));
-      const answer = await api.post<{ files: FilePatch[] }>(`/api/sessions/${this.sessionId}/diff/patches${this.worktree ? `?worktree=${encodeURIComponent(this.worktree)}` : ''}`, { base: this.base, files });
+      const answer = await api.post<{ files: FilePatch[] }>(`/api/sessions/${this.sessionId}/diff/patches${this.worktree ? `?worktree=${encodeURIComponent(this.worktree)}` : ''}`, { base: this.base, commit: this.commit || undefined, files });
       const found = new Map(answer.files.map((file) => [file.path, file]));
       // An answer may leave out what does not fit, but never everything.
       if (!batch.some((state) => found.has(state.file.path))) failure = 'The worker did not send the changes in this file.';

@@ -409,8 +409,9 @@ async fn delete_session(req: &mut Request) -> Api {
 }
 crate::endpoint!(delete_session_handler => delete_session);
 
-/// `GET /api/sessions/{id}/diff?mode=&worktree=` — the files that changed in
-/// the session's working copy, or in another worktree of its repository.
+/// `GET /api/sessions/{id}/diff?mode=&commit=&worktree=` — the files that
+/// changed in the session's working copy, or in another worktree of its
+/// repository: in all, or in one of the commits.
 async fn diff(req: &mut Request) -> Api {
     let place = crate::files::Place::of(req)?;
     let mode = match req.query::<String>("mode").as_deref() {
@@ -419,7 +420,7 @@ async fn diff(req: &mut Request) -> Api {
         _ => DiffMode::Worktree,
     };
     // An offline worker is a temporary condition, not a bad request.
-    to_json(&app().hub.diff(place.tree(), mode).await.map_err(crate::files::worker_error)?)
+    to_json(&app().hub.diff(place.tree(), mode, req.query::<String>("commit").filter(|commit| !commit.is_empty())).await.map_err(crate::files::worker_error)?)
 }
 crate::endpoint!(diff_handler => diff);
 
@@ -427,6 +428,9 @@ crate::endpoint!(diff_handler => diff);
 struct DiffPatches {
     /// `base_id` of the list the files are from.
     base: String,
+    /// Its `commit`, when it is the diff of one.
+    #[serde(default)]
+    commit: Option<String>,
     files: Vec<PatchRequest>,
 }
 
@@ -435,7 +439,7 @@ struct DiffPatches {
 async fn diff_patches(req: &mut Request) -> Api {
     let place = crate::files::Place::of(req)?;
     let input: DiffPatches = body(req).await?;
-    Ok(json!({"files": app().hub.diff_patches(place.tree(), &input.base, input.files).await.map_err(crate::files::worker_error)?}))
+    Ok(json!({"files": app().hub.diff_patches(place.tree(), &input.base, input.commit, input.files).await.map_err(crate::files::worker_error)?}))
 }
 crate::endpoint!(diff_patches_handler => diff_patches);
 

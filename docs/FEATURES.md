@@ -300,6 +300,16 @@ here has an end-to-end test (named in brackets; `smoke` is
 - Diff of uncommitted work, of everything since the session started, and of
   the branch against its base, with a file list; the files are not squeezed
   to fit, the list scrolls [changes, smoke].
+- **The changes of a session are its own**: commits that came in while it
+  worked (pulled, merged, rebased onto, a branch switched to) are left out,
+  also from files that both changed. How a conflict was resolved does show.
+  Sessions share the log of a folder: what another session, or you, commit in
+  the same folder counts too; what was committed in another worktree and
+  merged here is listed as pulled in [commits, unit tests in `history.rs`].
+- **The changes of one commit**: a list of the commits of the session (or the
+  branch), its own first and what was pulled in apart from them, shows one of
+  them as it was committed; a merge shows what it changed itself. The choice
+  lasts as long as the page [commits].
 - Diffs of any practical size (20 000 files, files with hundreds of thousands
   of changed lines) open at once and scroll smoothly: changes are fetched as
   you get to them [changes, smoke].
@@ -346,7 +356,8 @@ here has an end-to-end test (named in brackets; `smoke` is
 - **Review**: comment on lines of the diff (added, unchanged and removed
   ones) and on lines or selections of a file; the comments are collected
   and sent to the agent as one message that names the file and line of
-  each and links to it. A review in the making is kept in the browser: it
+  each and links to it. A comment made on a commit names that commit, and
+  shows there [commits]. A review in the making is kept in the browser: it
   outlives the tab and is the same in every tab [review].
 
 ## Board

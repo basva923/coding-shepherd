@@ -13,6 +13,8 @@ export interface ReviewComment {
   id: string;
   /** The worktree the file is in (its folder), when it is not the session's own. */
   worktree?: string;
+  /** The commit whose changes were looked at (its id): the line is where it is in that commit. */
+  commit?: string;
   path: string;
   /** 1-based; with `endLine` a range. */
   line: number;
@@ -38,7 +40,7 @@ function parse(stored: string | null): ReviewComment[] {
     if (!Array.isArray(list)) return [];
     return list.filter(
       (c): c is ReviewComment =>
-        !!c && typeof c.id === 'string' && (c.worktree === undefined || typeof c.worktree === 'string') && typeof c.path === 'string' && Number.isInteger(c.line) && (c.side === 'new' || c.side === 'old') && typeof c.quote === 'string' && typeof c.text === 'string',
+        !!c && typeof c.id === 'string' && (c.worktree === undefined || typeof c.worktree === 'string') && (c.commit === undefined || typeof c.commit === 'string') && typeof c.path === 'string' && Number.isInteger(c.line) && (c.side === 'new' || c.side === 'old') && typeof c.quote === 'string' && typeof c.text === 'string',
     );
   } catch {
     return [];
@@ -134,13 +136,20 @@ export function reference(comment: Pick<ReviewComment, 'path' | 'line' | 'endLin
   return `${comment.path}:${comment.line}${comment.endLine && comment.endLine !== comment.line ? `-${comment.endLine}` : ''}`;
 }
 
-/** The comments on the files of one worktree: '' for the session's own. */
-export const commentsIn = (comments: ReviewComment[], worktree: string) => comments.filter((c) => (c.worktree ?? '') === worktree);
+/** The comments on the files of one worktree ('' for the session's own): as they are now, or as they are in a commit. */
+export const commentsIn = (comments: ReviewComment[], worktree: string, commit = '') => comments.filter((c) => (c.worktree ?? '') === worktree && (c.commit ?? '') === commit);
 
 const OLD_NOTE = ' (before the change)';
+const COMMIT_NOTE = / \((in|before) commit [0-9a-f]{7,64}\)$/;
 const WORKTREE_NOTE = /^In the worktree (.+):$/;
 /** The first line of every review message; the trace recognises reviews by it. */
 export const REVIEW_HEADING = 'Code review';
+
+/** What follows a file and line when that is not where the line is now. */
+function when({ side, commit }: ReviewComment): string {
+  if (commit) return ` (${side === 'old' ? 'before' : 'in'} commit ${commit.slice(0, 12)})`;
+  return side === 'old' ? OLD_NOTE : '';
+}
 
 /**
  * The review as one message for the agent: every comment with the file and
@@ -152,7 +161,7 @@ export function reviewMessage(comments: ReviewComment[], summary: string): strin
   const parts = [`${REVIEW_HEADING} — ${comments.length} comment${comments.length === 1 ? '' : 's'}`];
   if (summary.trim()) parts.push(summary.trim());
   let worktree = '';
-  for (const comment of [...commentsIn(comments, ''), ...comments.filter((c) => c.worktree)]) {
+  for (const comment of [...comments.filter((c) => !c.worktree), ...comments.filter((c) => c.worktree)]) {
     if ((comment.worktree ?? '') !== worktree) {
       worktree = comment.worktree ?? '';
       parts.push(`In the worktree ${worktree}:`);
@@ -163,7 +172,7 @@ export function reviewMessage(comments: ReviewComment[], summary: string): strin
       .slice(0, 6)
       .filter((line) => line.trim())
       .map((line) => `> ${line}`);
-    parts.push([`${reference(comment)}${comment.side === 'old' ? OLD_NOTE : ''}`, ...quote, comment.text].join('\n'));
+    parts.push([`${reference(comment)}${when(comment)}`, ...quote, comment.text].join('\n'));
   }
   return parts.join('\n\n');
 }
@@ -175,8 +184,10 @@ export function parseWorktreeNote(line: string): string | null {
 
 /** A line of a review message that names a file and line, if it is one. */
 export function parseReference(line: string): { path: string; line: number; old: boolean } | null {
-  const old = line.endsWith(OLD_NOTE);
-  const found = /^(.+?):(\d+)(?:-\d+)?$/.exec(old ? line.slice(0, -OLD_NOTE.length) : line);
+  const commit = COMMIT_NOTE.exec(line);
+  const old = commit ? commit[1] === 'before' : line.endsWith(OLD_NOTE);
+  const note = commit ? commit[0].length : old ? OLD_NOTE.length : 0;
+  const found = /^(.+?):(\d+)(?:-\d+)?$/.exec(line.slice(0, line.length - note));
   if (!found || /\s$/.test(found[1]!)) return null;
   return { path: found[1]!, line: Number(found[2]), old };
 }

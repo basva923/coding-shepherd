@@ -4,6 +4,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { api, errorMessage } from '../api';
+import { chooseCommit, shortId } from '../comparison';
 import { filePath, modKey, navigate, sessionPath } from '../lib';
 import { clearReview, reference, removeComment, reviewMessage, saveComment, useReview, type ReviewComment } from '../review';
 import { notify } from '../store';
@@ -131,9 +132,10 @@ function ReviewDialog({ session, onClose }: { session: Session; onClose: () => v
                   <div className="review-item-head">
                     <a
                       className="file-ref"
-                      href={`#${comment.side === 'old' ? sessionPath(session.id, 'changes') : filePath(session.id, comment.path, comment.line)}`}
+                      href={`#${comment.side === 'old' || comment.commit ? sessionPath(session.id, 'changes') : filePath(session.id, comment.path, comment.line)}`}
                       onClick={() => {
                         chooseWorktree(session.id, comment.worktree ?? '');
+                        if (comment.commit) chooseCommit(session.id, comment.commit, comment.worktree ?? '');
                         onClose();
                       }}
                       title="Go to this line"
@@ -145,6 +147,7 @@ function ReviewDialog({ session, onClose }: { session: Session; onClose: () => v
                         {worktreeFolder(comment.worktree)}
                       </span>
                     )}
+                    {comment.commit && <span className="chip">commit {shortId(comment.commit)}</span>}
                     {comment.side === 'old' && <span className="chip">removed line</span>}
                     <span className="spacer" />
                     <IconButton icon="trash" label={`Remove the comment on ${reference(comment)}`} size={16} onClick={() => removeComment(session.id, comment.id)} />

@@ -1661,17 +1661,20 @@ impl Hub {
         Ok(Some(worktree))
     }
 
-    pub async fn diff(&self, at: Tree<'_>, mode: DiffMode) -> Result<DiffResult, String> {
-        let diff: DiffResult =
-            self.session_request(at.session_id, Request::Diff { session_id: at.session(), mode, worktree: at.worktree() }, Duration::from_secs(45)).await?;
-        if diff.is_git && diff.base_id.is_none() {
+    /// What changed; with `commit`, in that one of the commits listed.
+    pub async fn diff(&self, at: Tree<'_>, mode: DiffMode, commit: Option<String>) -> Result<DiffResult, String> {
+        let one = commit.is_some();
+        let request = Request::Diff { session_id: at.session(), mode, commit, worktree: at.worktree() };
+        let diff: DiffResult = self.session_request(at.session_id, request, Duration::from_secs(60)).await?;
+        // A worker that does not know of commits answers with all changes.
+        if diff.is_git && (diff.base_id.is_none() || (one && diff.commit.is_none())) {
             return Err("This worker still runs an older version. It updates itself as soon as none of its sessions is working.".into());
         }
         Ok(diff)
     }
 
-    pub async fn diff_patches(&self, at: Tree<'_>, base: &str, files: Vec<PatchRequest>) -> Result<Vec<FilePatch>, String> {
-        let request = Request::DiffPatches { session_id: at.session(), base: base.to_owned(), files, worktree: at.worktree() };
+    pub async fn diff_patches(&self, at: Tree<'_>, base: &str, commit: Option<String>, files: Vec<PatchRequest>) -> Result<Vec<FilePatch>, String> {
+        let request = Request::DiffPatches { session_id: at.session(), base: base.to_owned(), commit, files, worktree: at.worktree() };
         self.session_request(at.session_id, request, Duration::from_secs(60)).await
     }
 
@@ -1727,8 +1730,10 @@ impl Hub {
     }
 
     /// Part of a file as it is on one side of a session's diff.
-    pub async fn diff_blob(&self, at: Tree<'_>, base: &str, path: &str, old: bool, offset: u64, len: u32) -> Result<FsChunk, String> {
-        let request = Request::DiffBlob { session_id: at.session(), base: base.to_owned(), path: path.to_owned(), old, offset, len, worktree: at.worktree() };
+    #[allow(clippy::too_many_arguments)]
+    pub async fn diff_blob(&self, at: Tree<'_>, base: &str, commit: Option<String>, path: &str, old: bool, offset: u64, len: u32) -> Result<FsChunk, String> {
+        let request =
+            Request::DiffBlob { session_id: at.session(), base: base.to_owned(), commit, path: path.to_owned(), old, offset, len, worktree: at.worktree() };
         self.session_request(at.session_id, request, Duration::from_secs(60)).await
     }
 

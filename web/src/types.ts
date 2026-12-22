@@ -190,6 +190,18 @@ export interface Worktree {
   current?: boolean;
 }
 
+/** A commit made since the point a diff starts from. */
+export interface DiffCommit {
+  id: string;
+  subject: string;
+  author: string;
+  time: number;
+  /** It came in from elsewhere: it is not part of the session's changes. */
+  pulled?: boolean;
+  /** Its changes are only what the merge itself changed. */
+  merge?: boolean;
+}
+
 /** What changed: the files, without their changes (those are `FilePatch`es). */
 export interface DiffResult {
   is_git: boolean;
@@ -199,6 +211,13 @@ export interface DiffResult {
   base: string;
   /** The commit compared with, for fetching patches. */
   base_id?: string;
+  /** The commit this is the change of, when it is of one. */
+  commit?: string;
+  /** The newest first, and the session's own before those pulled in; absent when there are none. */
+  commits?: DiffCommit[];
+  /** Of all commits, also when not all are listed. */
+  total_commits?: number;
+  pulled_commits?: number;
   /** Of all files, also when not all are listed. */
   total_files: number;
   added: number;

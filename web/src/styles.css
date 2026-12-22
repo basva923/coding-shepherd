@@ -2565,14 +2565,33 @@ button.live-orb {
 .diff > .banner {
   margin: 8px 16px;
 }
+/* The commits above the files, and the changes beside both. */
 .diff-body {
   flex: 1;
   min-height: 0;
-  display: flex;
+  display: grid;
+  grid-template: auto minmax(0, 1fr) / 260px minmax(0, 1fr);
+}
+.diff-commits {
+  grid-area: 1 / 1;
+  padding: 8px 8px 0;
+  border-right: 1px solid var(--outline-variant);
+}
+.diff-commits:has(+ .empty) {
+  grid-row: 1 / 3;
+}
+.diff-commits select {
+  width: 100%;
+  text-overflow: ellipsis;
+}
+.diff-body > .empty {
+  grid-area: 1 / 2 / 3 / 3;
+}
+.diff-body > .empty:only-child {
+  grid-column: 1 / 3;
 }
 .diff-files {
-  flex: none;
-  width: 260px;
+  grid-area: 2 / 1;
   overflow-y: auto;
   padding: 8px;
   border-right: 1px solid var(--outline-variant);
@@ -2668,6 +2687,7 @@ button.live-orb {
   font-size: 12px;
 }
 .diff-content {
+  grid-area: 1 / 2 / 3 / 3;
   flex: 1;
   min-width: 0;
   position: relative;
@@ -4292,6 +4312,18 @@ button.live-orb {
   .diff-files,
   .diff-index-tools {
     display: none;
+  }
+  .diff-body {
+    grid-template-columns: 0 minmax(0, 1fr);
+  }
+  .diff-commits,
+  .diff-commits:has(+ .empty) {
+    grid-area: 1 / 1 / 2 / 3;
+    border: 0;
+  }
+  .diff-content,
+  .diff-body > .empty {
+    grid-row: 2;
   }
   .toolbar,
   .viewer-bar,

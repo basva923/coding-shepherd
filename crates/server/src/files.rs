@@ -224,9 +224,9 @@ pub async fn download_handler(req: &mut Request, res: &mut Response) {
     .await;
 }
 
-/// `GET /api/sessions/{id}/diff/blob?path=&side=old|new&base=&worktree=` — a file as
+/// `GET /api/sessions/{id}/diff/blob?path=&side=old|new&base=&commit=&worktree=` — a file as
 /// it is on one side of the session's diff: in the commit compared with, or
-/// in the working copy. For the pictures in a diff; an opaque download like
+/// in the working copy (in `commit`, for the diff of one). For the pictures in a diff; an opaque download like
 /// any other file, of which the page makes the preview.
 #[handler]
 pub async fn diff_blob_handler(req: &mut Request, res: &mut Response) {
@@ -237,13 +237,14 @@ pub async fn diff_blob_handler(req: &mut Request, res: &mut Response) {
     let place = std::sync::Arc::new(place);
     let old = req.query::<String>("side").as_deref() == Some("old");
     let base = req.query::<String>("base").unwrap_or_default();
+    let commit = req.query::<String>("commit").filter(|commit| !commit.is_empty());
     let name = path.clone();
     send(
         res,
         &name,
         Box::new(move |offset| {
-            let (place, path, base) = (place.clone(), path.clone(), base.clone());
-            Box::pin(async move { app().hub.diff_blob(place.tree(), &base, &path, old, offset, PART as u32).await })
+            let (place, path, base, commit) = (place.clone(), path.clone(), base.clone(), commit.clone());
+            Box::pin(async move { app().hub.diff_blob(place.tree(), &base, commit, &path, old, offset, PART as u32).await })
         }),
     )
     .await;

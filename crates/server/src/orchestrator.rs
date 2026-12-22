@@ -291,10 +291,11 @@ fn tool_list() -> Vec<ToolDef> {
         tool(
             "get_diff",
             true,
-            "What a session changed: the files, with their sizes. With `file`: the changes in that one file.",
+            "What a session changed: commits and files, or the changes in one `file`.",
             json!({
                 "session_id": session,
-                "file": {"type": "string", "description": "A path from the list of files."},
+                "file": {"type": "string", "description": "One of those files."},
+                "commit": {"type": "string", "description": "Only this commit."},
                 "mode": {"type": "string", "enum": ["session", "worktree", "branch"], "description": "session (default): since it started. worktree: uncommitted. branch: against the default branch."},
             }),
             &["session_id"],
@@ -934,7 +935,14 @@ async fn run_tool(hub: &Arc<Hub>, caller: &str, name: &str, args: &Value) -> Res
                 Some("branch") => DiffMode::Branch,
                 _ => DiffMode::Session,
             };
-            let diff = hub.diff(crate::hub::Tree::own(&session.id), mode).await?;
+            let mut diff = hub.diff(crate::hub::Tree::own(&session.id), mode, None).await?;
+            if let Some(wanted) = text_arg(args, "commit") {
+                // Listed with a short id, which is enough to name it.
+                let Some(id) = diff.commits.iter().map(|c| &c.id).find(|id| wanted.len() >= 7 && id.starts_with(wanted)).cloned() else {
+                    return Err(format!("{wanted} is not among the commits"));
+                };
+                diff = hub.diff(crate::hub::Tree::own(&session.id), mode, Some(id)).await?;
+            }
             if !diff.is_git {
                 return Ok("That session's directory is not a git repository, so there is no diff.".into());
             }
@@ -950,8 +958,11 @@ async fn run_tool(hub: &Arc<Hub>, caller: &str, name: &str, args: &Value) -> Res
                     return Err(format!("{file} is not among the changed files"));
                 };
                 let wanted = PatchRequest { path: found.path.clone(), old_path: found.old_path.clone(), untracked: found.untracked, offset: 0 };
-                let patch =
-                    hub.diff_patches(crate::hub::Tree::own(&session.id), &diff.base_id.unwrap_or_default(), vec![wanted]).await?.pop().unwrap_or_default();
+                let patch = hub
+                    .diff_patches(crate::hub::Tree::own(&session.id), &diff.base_id.unwrap_or_default(), diff.commit, vec![wanted])
+                    .await?
+                    .pop()
+                    .unwrap_or_default();
                 return match patch.error {
                     Some(error) => Err(error),
                     None => Ok(clip(&patch.patch, 6000)),
@@ -960,9 +971,25 @@ async fn run_tool(hub: &Arc<Hub>, caller: &str, name: &str, args: &Value) -> Res
             const SHOWN: usize = 60;
             let files: Vec<String> = diff.files.iter().take(SHOWN).map(|f| format!("{} {} (+{} -{})", f.status, f.path, f.added, f.removed)).collect();
             let more = (diff.total_files as usize).saturating_sub(files.len());
+            // All of a session's own come before those that were pulled in.
+            const COMMITS: usize = 20;
+            let own = diff.total_commits.saturating_sub(diff.pulled_commits);
+            let mut commits = String::new();
+            if diff.commit.is_none() && own > 0 {
+                commits.push_str("\nCommits, newest first:");
+                for commit in diff.commits.iter().filter(|c| !c.pulled).take(COMMITS) {
+                    commits += &format!("\n{} {}", commit.id.get(..8).unwrap_or(&commit.id), one_line(&commit.subject, 100));
+                }
+                if own > COMMITS as u64 {
+                    commits += &format!("\n… and {} more", own - COMMITS as u64);
+                }
+            }
+            let what = match &diff.commit {
+                Some(commit) => format!("Commit {}", commit.get(..8).unwrap_or(commit)),
+                None => format!("Branch {}", diff.branch),
+            };
             Ok(format!(
-                "Branch {} compared with {}: {} file(s) changed.\n{}{}",
-                diff.branch,
+                "{what} compared with {}: {} file(s) changed.\n{}{}{commits}",
                 diff.base,
                 diff.total_files,
                 files.join("\n"),

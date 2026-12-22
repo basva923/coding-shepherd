@@ -6,8 +6,22 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Look at the changes of one commit.** In Changes, a list above the
+  files has the commits of the session (or the branch): pick one to see only
+  what it changed, as it was committed. For a merge that is what the
+  merge itself changed (how conflicts were resolved), not everything it
+  brought in. Lines of a commit can be commented on; the review names the
+  commit.
+
 ### Changed
 
+- **"This session" no longer shows what the session pulled in.** Commits that
+  came from elsewhere while it worked — pulled, merged, or rebased onto — are
+  left out, also when they touch the same files, and are listed apart so that
+  you can still look at them. "Branch" does the same when the main branch here
+  and the one on the server have moved on differently.
 - **The web app is much lighter, above all with long conversations.** Text
   that streams in redraws only its own message instead of the whole
   conversation, so an agent at work no longer slows down typing and

@@ -465,6 +465,7 @@ res = await patches([{ path: '../../../../../../../../etc/passwd', untracked: tr
 check(res.status !== 200 || (res.json.files[0].error && !res.json.files[0].patch), 'nothing outside the repository is shown as a change', JSON.stringify(res.json));
 check((await patches([{ path: changedFile.path }], '--output=/tmp/x')).status === 400, 'a diff only compares with a commit');
 check((await api('GET', `/api/sessions/${s1}/diff?mode=session`)).json.files.length === 1, 'session diff works');
+check((await api('GET', `/api/sessions/${s1}/diff?mode=session&commit=HEAD`)).json.error?.includes('not a commit id'), 'a commit is named by its id only');
 
 res = await api('GET', `/api/sessions/${s1}/events?before=4&limit=2`);
 check(res.json.events.map((e) => e.seq).join() === '2,3', 'backward paging');

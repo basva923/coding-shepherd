@@ -1,9 +1,10 @@
-//! What changed in a working copy, in two steps: a list of files that is
+//! What changed in a working copy, or in one commit, in two steps: a list of files that is
 //! cheap however much changed, and the changes in the files somebody looks
 //! at. Nothing here holds more than a part of a patch in memory, so the size
 //! of a diff only shows in the list.
 
 use crate::git::{branch_base, command, git_line, repo_root};
+use crate::history::{self, History, Start};
 use futures_util::{StreamExt, stream};
 use shepherd_protocol::{DiffFile, DiffMode, DiffResult, FilePatch, FsChunk, PatchRequest, enc};
 use std::collections::{HashMap, HashSet};
@@ -65,7 +66,7 @@ fn diff_args<'a>(rest: &[&'a str]) -> Vec<&'a str> {
 
 /// Run git and read at most `max` bytes of what it prints; `None` in place of
 /// the output when there was more.
-async fn output(cwd: &Path, args: &[&str], max: u64) -> Result<Option<Vec<u8>>, String> {
+pub(crate) async fn output(cwd: &Path, args: &[&str], max: u64) -> Result<Option<Vec<u8>>, String> {
     let _permit = RUNNING.acquire().await.map_err(|e| e.to_string())?;
     let mut child = command(cwd, args).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn().map_err(|e| format!("cannot run git: {e}"))?;
     let (stdout, stderr) = (child.stdout.take().ok_or("no output")?, child.stderr.take().ok_or("no output")?);
@@ -141,9 +142,13 @@ fn numstat(output: &[u8]) -> HashMap<String, Option<(u32, u32)>> {
     counts
 }
 
-/// Names the state a file of the working copy is in.
-fn version(root: &Path, path: &str) -> String {
+/// Names the state a file is in: in `commit`, where it never changes, or in
+/// the working copy.
+fn version(root: &Path, commit: Option<&str>, path: &str) -> String {
     use std::os::unix::fs::MetadataExt;
+    if let Some(commit) = commit {
+        return commit.to_owned();
+    }
     match std::fs::symlink_metadata(root.join(path)) {
         Ok(meta) => format!("{:x}-{:x}-{:x}-{:x}", meta.size(), meta.mtime(), meta.mtime_nsec(), meta.mode()),
         Err(_) => "-".into(),
@@ -182,21 +187,10 @@ fn count_lines(path: &Path, budget: &mut u64) -> Option<u32> {
 }
 
 /// The files that differ between a working copy and the base selected by
-/// `mode`. `start_head` is the commit the session started from.
-pub async fn list(cwd: &Path, mode: DiffMode, start_head: Option<&str>) -> DiffResult {
+/// `mode`, or those that `only` changed: one of the commits in between.
+pub async fn list(cwd: &Path, mode: DiffMode, start: &Start, only: Option<&str>) -> DiffResult {
     let Some(root) = repo_root(cwd).await else {
         return DiffResult::default();
-    };
-    let base = match mode {
-        DiffMode::Worktree => Some("HEAD".to_owned()),
-        DiffMode::Session => start_head.map(str::to_owned),
-        DiffMode::Branch => branch_base(cwd).await,
-    };
-    // A repository without commits has nothing to compare with. The base is
-    // pinned to a commit: what is fetched later fits what is listed now.
-    let commit = match base {
-        Some(base) => git_line(cwd, &["rev-parse", "--verify", "--quiet", &format!("{base}^{{commit}}")]).await.unwrap_or_default(),
-        None => String::new(),
     };
     let mut result = DiffResult {
         is_git: true,
@@ -204,27 +198,58 @@ pub async fn list(cwd: &Path, mode: DiffMode, start_head: Option<&str>) -> DiffR
         branch: git_line(cwd, &["rev-parse", "--abbrev-ref", "HEAD"]).await.unwrap_or_default(),
         head: git_line(cwd, &["rev-parse", "--short", "HEAD"]).await.unwrap_or_default(),
         base: "(no base commit)".into(),
-        base_id: Some(commit.clone()),
         ..Default::default()
     };
-    if !commit.is_empty() {
-        result.base = git_line(cwd, &["rev-parse", "--short", &commit]).await.unwrap_or_else(|| commit.clone());
+    // A repository without commits has nothing to compare with. The base is
+    // pinned to a commit: what is fetched later fits what is listed now.
+    let since = async {
+        match mode {
+            DiffMode::Worktree => {
+                Ok(git_line(cwd, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]).await.map(|base| History { base, ..Default::default() }))
+            }
+            DiffMode::Session => history::since_start(&root, start).await,
+            DiffMode::Branch => history::since_fork(&root, &branch_base(cwd).await).await,
+        }
+    };
+    let mut since = match since.await {
+        Ok(since) => since.unwrap_or_default(),
+        Err(error) => return DiffResult { base_id: Some(String::new()), error: Some(error), ..result },
+    };
+    (result.commits, result.total_commits, result.pulled_commits) = (std::mem::take(&mut since.commits), since.total, since.pulled);
+    if let Some(only) = only {
+        result.commit = Some(only.to_owned());
+        since = match before(&root, only).await {
+            Ok(base) => History { base, ..Default::default() },
+            Err(error) => return DiffResult { base_id: Some(String::new()), error: Some(error), ..result },
+        };
     }
+    if !since.base.is_empty() {
+        result.base = name(&root, &since).await;
+    }
+    result.base_id = Some(since.base.clone());
     let tracked = async {
-        if commit.is_empty() {
+        if since.base.is_empty() {
             return Ok(Some(Vec::new()));
         }
-        output(&root, &diff_args(&["--raw", "--numstat", "-z", &commit, "--"]), MAX_LIST_OUTPUT).await
+        let sides = [Some(since.base.as_str()), only, Some("--")];
+        let args: Vec<&str> = ["--raw", "--numstat", "-z"].into_iter().chain(sides.into_iter().flatten()).collect();
+        output(&root, &diff_args(&args), MAX_LIST_OUTPUT).await
     };
     // Untracked files are part of "what changed" but invisible to `git diff`.
-    let untracked = output(&root, &["ls-files", "--others", "--exclude-standard", "-z"], MAX_LIST_OUTPUT);
+    let untracked = async {
+        match only {
+            Some(_) => Ok(Some(Vec::new())),
+            None => output(&root, &["ls-files", "--others", "--exclude-standard", "-z"], MAX_LIST_OUTPUT).await,
+        }
+    };
     let outputs = tokio::time::timeout(TIME_LIMIT, async { tokio::join!(tracked, untracked) }).await;
     let found = match outputs {
         Err(_) => Err("git took too long to list the changes".to_owned()),
         Ok((Err(e), _) | (_, Err(e))) => Err(format!("git could not list the changes: {e}")),
         Ok((Ok(None), _) | (_, Ok(None))) => Err("there are too many changed files to list".to_owned()),
         Ok((Ok(Some(tracked)), Ok(Some(untracked)))) => {
-            tokio::task::spawn_blocking(move || collect(&root, &tracked, &untracked)).await.map_err(|e| e.to_string())
+            let only = only.map(str::to_owned);
+            tokio::task::spawn_blocking(move || collect(&root, only.as_deref(), &tracked, &untracked)).await.map_err(|e| e.to_string())
         }
     };
     match found {
@@ -233,8 +258,29 @@ pub async fn list(cwd: &Path, mode: DiffMode, start_head: Option<&str>) -> DiffR
     }
 }
 
+/// What the commit `only` is compared with, when it is a commit.
+async fn before(root: &Path, only: &str) -> Result<String, String> {
+    if !is_commit(only) {
+        return Err("that is not a commit id".into());
+    }
+    if git_line(root, &["rev-parse", "--verify", "--quiet", &format!("{only}^{{commit}}")]).await.is_none() {
+        return Err("this commit is no longer in the repository".into());
+    }
+    history::before(root, only).await
+}
+
+/// How to call what is compared with.
+async fn name(root: &Path, since: &History) -> String {
+    let short = async |id: &str| git_line(root, &["rev-parse", "--short", id]).await.unwrap_or_else(|| id.to_owned());
+    match &since.composed {
+        Some(from) => format!("{} and what was pulled in", short(from).await),
+        None if since.mixed => format!("{}, which leaves what was pulled in among the changes", short(&since.base).await),
+        None => short(&since.base).await,
+    }
+}
+
 /// Put together what git listed: `--raw --numstat` and the untracked files.
-fn collect(root: &Path, tracked: &[u8], untracked: &[u8]) -> DiffResult {
+fn collect(root: &Path, only: Option<&str>, tracked: &[u8], untracked: &[u8]) -> DiffResult {
     let mut result = DiffResult::default();
     let mut bytes = 0;
     let (entries, rest) = raw_entries(tracked);
@@ -251,7 +297,7 @@ fn collect(root: &Path, tracked: &[u8], untracked: &[u8]) -> DiffResult {
         file.uncounted = counted.is_none();
         result.added += u64::from(file.added);
         result.removed += u64::from(file.removed);
-        file.version = version(root, &file.path);
+        file.version = version(root, only, &file.path);
         result.files.push(file);
         true
     };
@@ -362,9 +408,24 @@ async fn read_page(mut reader: impl AsyncBufRead + Unpin, offset: u64) -> std::i
     }
 }
 
+/// What a patch is between: the commit `base`, and the commit `only` or the
+/// working copy.
+#[derive(Clone, Copy)]
+struct Sides<'a> {
+    base: &'a str,
+    only: Option<&'a str>,
+}
+
+impl<'a> Sides<'a> {
+    /// As arguments of `git diff`, up to where the paths begin.
+    fn args(self) -> impl Iterator<Item = &'a str> {
+        [self.base].into_iter().chain(self.only).chain(["--"])
+    }
+}
+
 /// The changes in one file, from `offset` on.
-async fn one(root: &Path, base: &str, file: &PatchRequest) -> FilePatch {
-    let mut patch = FilePatch { path: file.path.clone(), version: version(root, &file.path), ..Default::default() };
+async fn one(root: &Path, sides: Sides<'_>, file: &PatchRequest) -> FilePatch {
+    let mut patch = FilePatch { path: file.path.clone(), version: version(root, sides.only, &file.path), ..Default::default() };
     // Asked to compare a link to a folder, `--no-index` looks inside the folder.
     if let Some(target) = file.untracked.then(|| std::fs::read_link(root.join(&file.path)).ok()).flatten() {
         let mut page = Page::default();
@@ -380,7 +441,7 @@ async fn one(root: &Path, base: &str, file: &PatchRequest) -> FilePatch {
         diff_args(&["--no-index", "--", "/dev/null", &file.path])
     } else {
         let old = file.old_path.as_deref().into_iter();
-        diff_args(&[base, "--"]).into_iter().chain(old).chain([file.path.as_str()]).collect()
+        diff_args(&[]).into_iter().chain(sides.args()).chain(old).chain([file.path.as_str()]).collect()
     };
     let work = async {
         let _permit = RUNNING.acquire().await.map_err(|e| e.to_string())?;
@@ -406,13 +467,14 @@ async fn one(root: &Path, base: &str, file: &PatchRequest) -> FilePatch {
 /// The changes in several tracked files with a single run of git, which
 /// reads the index of a big repository only once. `None` when that does not
 /// work out (they are too large together, say): then it takes one run each.
-async fn together(root: &Path, base: &str, files: &[&PatchRequest]) -> Option<HashMap<String, FilePatch>> {
-    let mut args = diff_args(&["--raw", "-p", "-z", base, "--"]);
+async fn together(root: &Path, sides: Sides<'_>, files: &[&PatchRequest]) -> Option<HashMap<String, FilePatch>> {
+    let mut args = diff_args(&["--raw", "-p", "-z"]);
+    args.extend(sides.args());
     for file in files {
         args.extend(file.old_path.as_deref());
         args.push(&file.path);
     }
-    let versions: Vec<String> = files.iter().map(|file| version(root, &file.path)).collect();
+    let versions: Vec<String> = files.iter().map(|file| version(root, sides.only, &file.path)).collect();
     let out = output(root, &args, MAX_PATCHES as u64).await.ok()??;
     let (entries, rest) = raw_entries(&out);
     // Patches come in the order of the entries, each starting with a line no
@@ -460,27 +522,27 @@ fn is_commit(base: &str) -> bool {
     matches!(base.len(), 40 | 64) && base.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Part of a file as it is on one side of a diff: in the commit `base`
-/// (`old`), or in the working copy. This is for the pictures in a diff,
-/// which have no lines to show. The old side is read from git's objects as
-/// they are — no filter of the repository runs — and the new side is held
+/// Part of a file as it is on one side of a diff: in a commit, or in the
+/// working copy. This is for the pictures in a diff,
+/// which have no lines to show. A commit is read from git's objects as
+/// they are — no filter of the repository runs — and the working copy is held
 /// to the repository as the file browser is held to its folder.
-pub async fn blob(cwd: &Path, base: &str, path: &str, old: bool, offset: u64, len: u32) -> Result<FsChunk, String> {
+pub async fn blob(cwd: &Path, commit: Option<&str>, path: &str, offset: u64, len: u32) -> Result<FsChunk, String> {
     if !sound(path) {
         return Err("invalid path".into());
     }
     let root = repo_root(cwd).await.ok_or("this is not a git repository")?;
     let too_large = |size: u64| format!("this file is too large to show here ({size} bytes)");
-    if !old {
+    let Some(commit) = commit else {
         let chunk = crate::fs::Root::open(&root).await?.read(path, offset, len).await?;
         return if chunk.size > MAX_BLOB { Err(too_large(chunk.size)) } else { Ok(chunk) };
-    }
-    if !is_commit(base) {
+    };
+    if !is_commit(commit) {
         return Err("the commit to compare with is not a commit id".into());
     }
     // `<commit>:<path>` names the file in that commit: the path is taken as
     // it is, and can lead nowhere but into the commit's tree.
-    let object = format!("{base}:{path}");
+    let object = format!("{commit}:{path}");
     let work = async {
         let _permit = RUNNING.acquire().await.map_err(|e| e.to_string())?;
         let size: u64 =
@@ -510,14 +572,18 @@ pub async fn blob(cwd: &Path, base: &str, path: &str, old: bool, offset: u64, le
 }
 
 /// The changes in some files of a diff against the commit `base`, as many as
-/// fit one answer.
-pub async fn patches(cwd: &Path, base: &str, files: Vec<PatchRequest>) -> Result<Vec<FilePatch>, String> {
+/// fit one answer: those in the working copy, or in the commit `only`.
+pub async fn patches(cwd: &Path, base: &str, only: Option<&str>, files: Vec<PatchRequest>) -> Result<Vec<FilePatch>, String> {
     if files.is_empty() || files.len() > MAX_REQUEST || !files.iter().all(|f| sound(&f.path) && f.old_path.as_deref().is_none_or(sound)) {
         return Err(format!("name between 1 and {MAX_REQUEST} files"));
     }
     if !is_commit(base) && (!base.is_empty() || files.iter().any(|f| !f.untracked)) {
         return Err("the commit to compare with is not a commit id".into());
     }
+    if only.is_some_and(|only| !is_commit(only) || files.iter().any(|f| f.untracked)) {
+        return Err("that is not a file of a commit".into());
+    }
+    let sides = Sides { base, only };
     let root = repo_root(cwd).await.ok_or("this is not a git repository")?;
     let work = async {
         // Files git does not track are compared as plain files, so what may
@@ -531,7 +597,7 @@ pub async fn patches(cwd: &Path, base: &str, files: Vec<PatchRequest>) -> Result
             known = listed.split(|b| *b == 0).map(|name| String::from_utf8_lossy(name).into_owned()).collect();
         }
         let tracked: Vec<&PatchRequest> = files.iter().filter(|f| !f.untracked && f.offset == 0).collect();
-        let ready = if tracked.len() > 1 { together(&root, base, &tracked).await } else { None };
+        let ready = if tracked.len() > 1 { together(&root, sides, &tracked).await } else { None };
         let (root, ready, known) = (&root, &ready, &known);
         let mut runs: Vec<Pin<Box<dyn Future<Output = FilePatch> + Send + '_>>> = Vec::new();
         for file in &files {
@@ -542,7 +608,7 @@ pub async fn patches(cwd: &Path, base: &str, files: Vec<PatchRequest>) -> Result
                 }
                 match ready.as_ref().and_then(|ready| ready.get(&file.path)).filter(|_| !file.untracked && file.offset == 0) {
                     Some(patch) => patch.clone(),
-                    None => one(root, base, file).await,
+                    None => one(root, sides, file).await,
                 }
             }));
         }
@@ -613,19 +679,19 @@ mod tests {
         let start = head_commit(&repo.0).await.unwrap();
         repo.write("a.txt", "one\ntwo\n");
         repo.write("new.txt", "fresh\nlines");
-        let d = list(&repo.0, DiffMode::Worktree, None).await;
+        let d = list(&repo.0, DiffMode::Worktree, &Start::default(), None).await;
         assert!(d.is_git && d.branch == "main" && d.error.is_none());
         assert_eq!((d.total_files, d.added, d.removed), (2, 3, 0));
         assert_eq!((file(&d, "new.txt").status.as_str(), file(&d, "new.txt").added, file(&d, "new.txt").untracked), ("A", 2, true));
-        let patches = patches(&repo.0, d.base_id.as_deref().unwrap(), wanted(&d.files)).await.unwrap();
+        let patches = patches(&repo.0, d.base_id.as_deref().unwrap(), None, wanted(&d.files)).await.unwrap();
         assert!(patches[0].patch.contains("\n+two\n") && patches[1].patch.contains("\n+fresh\n"), "{patches:?}");
         assert_eq!(patches[0].version, d.files[0].version);
 
         // Commit: the worktree is clean again but the session diff still shows it.
         repo.commit();
-        assert!(list(&repo.0, DiffMode::Worktree, None).await.files.is_empty());
-        assert_eq!(list(&repo.0, DiffMode::Session, Some(&start)).await.files.len(), 2);
-        assert!(!list(Path::new("/"), DiffMode::Worktree, None).await.is_git);
+        assert!(list(&repo.0, DiffMode::Worktree, &Start::default(), None).await.files.is_empty());
+        assert_eq!(list(&repo.0, DiffMode::Session, &Start { head: Some(start), at: None }, None).await.files.len(), 2);
+        assert!(!list(Path::new("/"), DiffMode::Worktree, &Start::default(), None).await.is_git);
     }
 
     #[tokio::test]
@@ -651,22 +717,22 @@ mod tests {
         repo.git(&["config", "diff.noprefix", "true"]);
         repo.git(&["config", "diff.context", "0"]);
         repo.git(&["config", "diff.external", "false"]);
-        let d = list(&repo.0, DiffMode::Worktree, None).await;
+        let d = list(&repo.0, DiffMode::Worktree, &Start::default(), None).await;
         assert_eq!(file(&d, "new name.txt").old_path.as_deref(), Some("old name.txt"));
         assert_eq!(file(&d, "typ").status, "T");
         assert!(file(&d, "bin").uncounted && file(&d, "gone.txt").status == "D");
         assert_eq!(file(&d, odd).added, 1);
         let base = d.base_id.clone().unwrap();
-        let all = patches(&repo.0, &base, wanted(&d.files)).await.unwrap();
+        let all = patches(&repo.0, &base, None, wanted(&d.files)).await.unwrap();
         assert_eq!(all.len(), d.files.len());
         let mut singly = Vec::new();
         for request in wanted(&d.files) {
-            singly.push(patches(&repo.0, &base, vec![request]).await.unwrap().remove(0));
+            singly.push(patches(&repo.0, &base, None, vec![request]).await.unwrap().remove(0));
         }
         for (one, batched) in singly.iter().zip(&all) {
             assert_eq!((&one.path, &one.patch, &one.error), (&batched.path, &batched.patch, &None));
         }
-        assert!(together(&repo.0, &base, &wanted(&d.files).iter().collect::<Vec<_>>()).await.is_some());
+        assert!(together(&repo.0, Sides { base: &base, only: None }, &wanted(&d.files).iter().collect::<Vec<_>>()).await.is_some());
         assert!(all.iter().find(|p| p.path == odd).unwrap().patch.ends_with("\n+diff --git a/x b/x\n"));
         assert!(all.iter().find(|p| p.path == "new name.txt").unwrap().patch.contains("rename from old name.txt"));
     }
@@ -679,13 +745,13 @@ mod tests {
         let lines: Vec<String> = (0..300_000).map(|n| format!("line {n}")).collect();
         repo.write("big.txt", lines.join("\n") + "\n");
         repo.write("long.txt", format!("{}\nend\n", "é".repeat(100_000)));
-        let d = list(&repo.0, DiffMode::Worktree, None).await;
+        let d = list(&repo.0, DiffMode::Worktree, &Start::default(), None).await;
         assert_eq!(file(&d, "big.txt").added, 300_000);
         let base = d.base_id.clone().unwrap();
         let mut request = PatchRequest { path: "big.txt".into(), ..Default::default() };
         let (mut seen, mut parts) = (Vec::new(), 0);
         loop {
-            let part = patches(&repo.0, &base, vec![request.clone()]).await.unwrap().remove(0);
+            let part = patches(&repo.0, &base, None, vec![request.clone()]).await.unwrap().remove(0);
             assert!(part.patch.len() <= MAX_PATCHES + MAX_LINE && part.error.is_none());
             seen.extend(part.patch.lines().filter_map(|l| l.strip_prefix("+line")).map(|l| format!("line{l}")));
             parts += 1;
@@ -696,12 +762,12 @@ mod tests {
         }
         assert!(parts > 2 && seen == lines, "{parts} parts, {} lines", seen.len());
 
-        let long = patches(&repo.0, &base, vec![PatchRequest { path: "long.txt".into(), untracked: true, ..Default::default() }]).await.unwrap();
+        let long = patches(&repo.0, &base, None, vec![PatchRequest { path: "long.txt".into(), untracked: true, ..Default::default() }]).await.unwrap();
         let text = &long[0].patch;
         assert!(text.len() < MAX_LINE * 2 && text.contains("é … [") && text.ends_with("\n+end\n") && !text.contains('\u{fffd}'));
 
         // What does not fit one answer is left out, and asked for again.
-        let both = patches(&repo.0, &base, vec![request_for("big.txt", false), request_for("long.txt", true)]).await.unwrap();
+        let both = patches(&repo.0, &base, None, vec![request_for("big.txt", false), request_for("long.txt", true)]).await.unwrap();
         assert_eq!(both.len(), 1);
     }
 
@@ -719,19 +785,19 @@ mod tests {
         std::os::unix::fs::symlink("/etc", repo.0.join("etc")).unwrap();
         let base = head_commit(&repo.0).await.unwrap();
         for path in ["../../../../../../etc/passwd", "/etc/passwd", "etc/passwd", "secret", ".git/config", "missing"] {
-            let answer = patches(&repo.0, &base, vec![request_for(path, true)]).await;
+            let answer = patches(&repo.0, &base, None, vec![request_for(path, true)]).await;
             assert!(answer.is_err() || answer.as_ref().is_ok_and(|a| a[0].error.is_some() && a[0].patch.is_empty()), "{path}: {answer:?}");
-            let answer = patches(&repo.0, &base, vec![request_for(path, false)]).await;
+            let answer = patches(&repo.0, &base, None, vec![request_for(path, false)]).await;
             assert!(answer.is_err() || answer.as_ref().is_ok_and(|a| a[0].patch.is_empty()), "{path}: {answer:?}");
         }
         // A link is shown as what it points to, not followed.
-        let link = patches(&repo.0, &base, vec![request_for("etc", true)]).await.unwrap();
+        let link = patches(&repo.0, &base, None, vec![request_for("etc", true)]).await.unwrap();
         assert!(link[0].patch.contains("\n+/etc\n"), "{link:?}");
         for base in ["", "HEAD", "--output=/tmp/x", "main"] {
-            assert!(patches(&repo.0, base, vec![request_for("a.txt", false)]).await.is_err(), "{base}");
+            assert!(patches(&repo.0, base, None, vec![request_for("a.txt", false)]).await.is_err(), "{base}");
         }
-        assert!(patches(&repo.0, &base, Vec::new()).await.is_err());
-        assert!(patches(&repo.0, &base, vec![request_for("a\0b", false)]).await.is_err());
+        assert!(patches(&repo.0, &base, None, Vec::new()).await.is_err());
+        assert!(patches(&repo.0, &base, None, vec![request_for("a\0b", false)]).await.is_err());
     }
 
     #[tokio::test]
@@ -748,10 +814,10 @@ mod tests {
         std::os::unix::fs::symlink("/etc/hostname", repo.0.join("link.png")).unwrap();
         // From a folder inside the repository as well: paths are the repository's.
         let cwd = repo.0.join("art");
-        for (old, expected) in [(true, &before), (false, &after)] {
+        for (commit, expected) in [(Some(base.as_str()), &before), (None, &after)] {
             let (mut bytes, mut offset) = (Vec::new(), 0);
             loop {
-                let chunk = blob(&cwd, &base, "art/logo.png", old, offset, 100_000).await.unwrap();
+                let chunk = blob(&cwd, commit, "art/logo.png", offset, 100_000).await.unwrap();
                 assert_eq!(chunk.size, expected.len() as u64);
                 bytes.extend(enc::unb64(&chunk.data).unwrap());
                 offset = bytes.len() as u64;
@@ -759,19 +825,19 @@ mod tests {
                     break;
                 }
             }
-            assert!(&bytes == expected, "old: {old}");
+            assert!(&bytes == expected, "{commit:?}");
         }
         // Beyond the end there is nothing, and that is the end.
-        let end = blob(&repo.0, &base, "art/logo.png", true, 400_000, 10).await.unwrap();
+        let end = blob(&repo.0, Some(&base), "art/logo.png", 400_000, 10).await.unwrap();
         assert!(end.eof && end.data.is_empty());
         // Nothing but files of the commit and of the repository.
         for path in ["missing.png", "../x", "/etc/hostname", "art", ".git/config", "a\0b", ""] {
-            assert!(blob(&repo.0, &base, path, true, 0, 10).await.is_err(), "old {path:?}");
-            assert!(blob(&repo.0, &base, path, false, 0, 10).await.is_err(), "new {path:?}");
+            assert!(blob(&repo.0, Some(&base), path, 0, 10).await.is_err(), "old {path:?}");
+            assert!(blob(&repo.0, None, path, 0, 10).await.is_err(), "new {path:?}");
         }
-        assert!(blob(&repo.0, &base, "link.png", false, 0, 10).await.is_err(), "a link that leads outside");
+        assert!(blob(&repo.0, None, "link.png", 0, 10).await.is_err(), "a link that leads outside");
         for base in ["", "HEAD", "--batch", "main"] {
-            assert!(blob(&repo.0, base, "art/logo.png", true, 0, 10).await.is_err(), "{base}");
+            assert!(blob(&repo.0, Some(base), "art/logo.png", 0, 10).await.is_err(), "{base}");
         }
     }
 
@@ -779,9 +845,9 @@ mod tests {
     async fn a_merge_conflict_and_a_repository_without_commits() {
         let repo = Repo::new();
         repo.write("first.txt", "1\n");
-        let d = list(&repo.0, DiffMode::Worktree, None).await;
+        let d = list(&repo.0, DiffMode::Worktree, &Start::default(), None).await;
         assert_eq!((d.base_id.as_deref(), d.files.len()), (Some(""), 1));
-        assert!(patches(&repo.0, "", wanted(&d.files)).await.unwrap()[0].patch.contains("\n+1\n"));
+        assert!(patches(&repo.0, "", None, wanted(&d.files)).await.unwrap()[0].patch.contains("\n+1\n"));
         repo.commit();
         repo.git(&["checkout", "-qb", "other"]);
         repo.write("first.txt", "2\n");
@@ -795,9 +861,9 @@ mod tests {
         let merged = std::process::Command::new("git").args(merge).current_dir(&repo.0).output().unwrap();
         assert_eq!(merged.status.code(), Some(1), "{merged:?}");
         repo.write("second.txt", "t\n");
-        let d = list(&repo.0, DiffMode::Worktree, None).await;
+        let d = list(&repo.0, DiffMode::Worktree, &Start::default(), None).await;
         assert_eq!(d.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["first.txt", "second.txt"]);
-        let shown = patches(&repo.0, d.base_id.as_deref().unwrap(), wanted(&d.files)).await.unwrap();
+        let shown = patches(&repo.0, d.base_id.as_deref().unwrap(), None, wanted(&d.files)).await.unwrap();
         assert!(shown[0].patch.contains("+<<<<<<<") && shown[1].patch.contains("+t"), "{shown:?}");
     }
 
@@ -810,7 +876,7 @@ mod tests {
             std::fs::write(repo.0.join(format!("f{n}")), "x\n").unwrap();
         }
         let started = std::time::Instant::now();
-        let d = list(&repo.0, DiffMode::Worktree, None).await;
+        let d = list(&repo.0, DiffMode::Worktree, &Start::default(), None).await;
         assert_eq!((d.files.len(), d.total_files), (MAX_FILES, MAX_FILES as u64 + 50));
         assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
         eprintln!("listed in {:?}", started.elapsed());

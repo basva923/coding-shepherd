@@ -173,6 +173,7 @@ pub enum Cmd {
     Resync(u64),
     Diff {
         mode: DiffMode,
+        commit: Option<String>,
         reply: oneshot::Sender<Result<DiffResult, String>>,
     },
     /// The agent's slash commands.
@@ -217,6 +218,7 @@ pub struct Origin {
     /// The agent's own id of the conversation, once it has one.
     pub native_id: Option<String>,
     pub start_head: Option<String>,
+    pub start_at: Option<i64>,
     pub worktree: Option<String>,
     pub repo_root: Option<String>,
     pub put_away: bool,
@@ -239,6 +241,10 @@ pub struct Meta {
     /// Commit the working copy was at when the session started.
     #[serde(default)]
     pub start_head: Option<String>,
+    /// When that was, in Unix milliseconds. Sessions from before this was
+    /// noted do not have it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_at: Option<i64>,
     /// Set when the worker created a worktree for the session.
     #[serde(default)]
     pub worktree: Option<String>,
@@ -1016,6 +1022,7 @@ impl Actor {
                         cwd: meta.cwd.clone(),
                         native_id: meta.native_id.clone(),
                         start_head: meta.start_head.clone(),
+                        start_at: meta.start_at,
                         worktree: meta.worktree.clone(),
                         repo_root: meta.repo_root.clone(),
                         put_away: meta.put_away,
@@ -1040,7 +1047,7 @@ impl Actor {
             Cmd::Cwd { reply } => {
                 let _ = reply.send(self.folder());
             }
-            Cmd::Diff { mode, reply } => {
+            Cmd::Diff { mode, commit, reply } => {
                 let cwd = match self.folder() {
                     Ok(cwd) => cwd,
                     Err(message) => {
@@ -1049,9 +1056,9 @@ impl Actor {
                     }
                 };
                 // Diffs can be slow on big repositories; never block the actor.
-                let start = self.meta.start_head.clone();
+                let start = crate::history::Start { head: self.meta.start_head.clone(), at: self.meta.start_at };
                 tokio::spawn(async move {
-                    let _ = reply.send(Ok(crate::diff::list(&cwd, mode, start.as_deref()).await));
+                    let _ = reply.send(Ok(crate::diff::list(&cwd, mode, &start, commit.as_deref()).await));
                 });
             }
         }
@@ -1386,6 +1393,7 @@ impl Actor {
     /// The working directory is there: remember where the session starts.
     async fn ready(&mut self, cwd: PathBuf, idle: bool) {
         self.meta.start_head = git::head_commit(&cwd).await;
+        self.meta.start_at = Some(now_ms());
         self.meta.cwd = cwd.to_string_lossy().into_owned();
         self.meta.initialized = true;
         self.save_meta();

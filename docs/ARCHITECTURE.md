@@ -928,7 +928,7 @@ Whatever a tool returns stays in the conversation for good, and the
 instructions and tool definitions travel with every model call. Therefore:
 
 - Tools answer with the least that is useful and give detail on request:
-  `get_diff` lists files and shows one file's changes when asked;
+  `get_diff` lists commits and files, and shows one file's changes when asked;
   `get_session` gives the outcome and a transcript only when asked for a
   number of entries; `list_projects` is a line per project, and
   `list_workers` describes one worker's models only when asked. Tests keep the instructions and tool definitions under
@@ -1610,6 +1610,11 @@ in the worker, not a message on the link, not the page.
   times and mode in the working copy): parts of different versions are not
   put together, and after a refresh only files whose version changed are
   fetched again — the old patch stays on screen until then.
+- **One commit is the same diff with another right side.** `Request::Diff`
+  takes the `commit` to look at, and the patches and pictures are asked for
+  with it, so that they come from git's objects instead of the working copy.
+  The answer lists the commits of the comparison either way: one request, so
+  the list and the changes are of the same moment.
 - **Paths are hostile here too.** A base is only ever a commit id, paths are
   literal, and an untracked file is only shown when git lists it as untracked
   inside the repository; a link is shown as what it points to. What comes out
@@ -1649,6 +1654,38 @@ in the worker, not a message on the link, not the page.
   is a request of its own, not the file API, because a diff is of the whole
   repository while a session may work in a folder of it.
 
+### What a session changed, and what it pulled in
+
+The commit a session started from is the wrong thing to compare with as soon
+as anything comes in: a pull, a merge or a rebase would show the work of
+others as the session's. What is compared with instead is the history
+*without the commits made here* (`crates/worker/src/history.rs`):
+
+- **The reflog tells what was made here.** An author does not: all sessions
+  of one person commit under one name. Every working copy keeps a log of how
+  its HEAD moved, and that tells a commit from a pull. A commit is remembered
+  by who wrote it and when, which stays the same when it is rebased. The log
+  of the branch is read too, as a worktree that was cleared away and made
+  again lost its own. Without a log (it can be off, and git drops entries
+  after some months) all since the start counts as the session's, as before.
+- **The base is found by walking the graph.** Of a commit with nothing of ours
+  before it, it is that commit; of one of ours, that of its parent; of a
+  merge, that of its sides together. Nearly always this is a commit there is.
+  Only when the two are woven together (a branch with earlier work that takes
+  in the main branch; others' work on top of ours) git merges in memory
+  (`git merge-tree`, git 2.38) and the result is stored as a commit that
+  nothing refers to. The same merge has the same id, so patches can be asked
+  for later, and git clears it away by itself. No branch, index or file is
+  touched, and the merge drivers a repository names are not run. When it
+  cannot be done, the start is compared with, and the page says so.
+- **A conflict that was resolved is work of the session**: the base has both
+  versions, marked, and the resolution is the change. A merge commit that is
+  looked at alone is compared the same way with its sides merged again.
+- **Sessions in one folder cannot be told apart**, nor from what the owner
+  commits there: they share the log. Worktrees are the answer to that.
+- **The branch** is compared with where it last met the main branch, as it
+  is here and as the server had it: with both, if each has something.
+
 The list beside it (`DiffIndex.tsx`, windowed as well) is flat or a tree of
 folders, and the diff is in the order of the tree either way, so that reading
 walks down the list. It marks the file being read: the one at the top edge of
@@ -1663,7 +1700,9 @@ A review is written in the browser and sent as text. Comments are made on
 lines of the diff and of files (`web/src/review.ts`; kept per session in
 the browser's local storage until sent, so a review outlives its tab and
 is the same in every tab) and sent as one ordinary message that names the
-file and line of each comment and quotes the line. Nothing about reviews
+file and line of each comment and quotes the line. A comment on a commit is
+about the line in that commit: it carries the commit's id, shows only there,
+and the message says "in commit …" after the line. Nothing about reviews
 exists on the server or in the protocol: the agent gets a message it can
 act on, the trace keeps what was said, and the UI turns each `file:line`
 of such a message — and each one an agent writes in a code span — into a

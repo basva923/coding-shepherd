@@ -693,6 +693,10 @@ pub enum Request {
     Diff {
         session_id: String,
         mode: DiffMode,
+        /// Only what this commit changed (one of [`DiffResult::commits`]),
+        /// instead of all of it. The commits listed are those of `mode`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        commit: Option<String>,
         /// Another worktree of the session's repository to look in, as
         /// [`WorktreeInfo::path`] names it; the session's own folder when
         /// left out. A worker only takes one git lists for that repository.
@@ -705,6 +709,10 @@ pub enum Request {
         session_id: String,
         /// [`DiffResult::base_id`].
         base: String,
+        /// [`DiffResult::commit`]: compared with that commit instead of with
+        /// the working copy.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        commit: Option<String>,
         files: Vec<PatchRequest>,
         /// Another worktree of the session's repository to look in, as
         /// [`WorktreeInfo::path`] names it; the session's own folder when
@@ -830,12 +838,15 @@ pub enum Request {
     },
     /// Part of a file as it is on one side of a diff, for showing a picture
     /// that changed: in the commit compared with ([`DiffResult::base_id`]),
-    /// or in the working copy. `path` is as [`DiffFile`] names it, relative
+    /// or in the working copy (or `commit`, when the diff is of one). `path` is as [`DiffFile`] names it, relative
     /// to the repository. Answer: [`FsChunk`].
     DiffBlob {
         session_id: String,
         /// The commit of the old side; not looked at for the new one.
         base: String,
+        /// [`DiffResult::commit`], for the new side.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        commit: Option<String>,
         path: String,
         old: bool,
         offset: u64,
@@ -932,7 +943,9 @@ pub struct WorktreeInfo {
 pub enum DiffMode {
     /// Uncommitted changes in the session's working copy (incl. untracked).
     Worktree,
-    /// Everything the session changed since it started (commits + uncommitted).
+    /// Everything the session changed since it started (commits + uncommitted),
+    /// without what came in from elsewhere meanwhile: pulled, merged, or
+    /// rebased onto.
     /// In another worktree than the session's own this is [`DiffMode::Branch`]:
     /// the session did not start there.
     Session,
@@ -953,10 +966,25 @@ pub struct DiffResult {
     /// What the diff is relative to (a commit id or description).
     #[serde(default)]
     pub base: String,
-    /// The commit it is relative to, for [`Request::DiffPatches`]; empty when
-    /// there is none. Absent from a worker that predates it.
+    /// The commit (or tree) it is relative to, for [`Request::DiffPatches`];
+    /// empty when there is none. Absent from a worker that predates it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_id: Option<String>,
+    /// The commit this is the change of, when one was asked for. A worker
+    /// that predates this leaves it out, and answers with all changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    /// The commits the changes are in, the newest first; none for
+    /// [`DiffMode::Worktree`]. Those of the session are all there before any
+    /// that came in from elsewhere is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commits: Vec<DiffCommit>,
+    /// How many commits there are, also when not all are in `commits`.
+    #[serde(default)]
+    pub total_commits: u64,
+    /// How many of them came in from elsewhere.
+    #[serde(default)]
+    pub pulled_commits: u64,
     /// How many files changed, also when not all are in `files`.
     #[serde(default)]
     pub total_files: u64,
@@ -970,6 +998,24 @@ pub struct DiffResult {
     /// Why git could not tell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+/// A commit made since the point a diff starts from.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct DiffCommit {
+    pub id: String,
+    pub subject: String,
+    pub author: String,
+    /// When it was written, in Unix milliseconds.
+    pub time: i64,
+    /// Not made in this working copy: it was pulled, merged or rebased onto,
+    /// and is not part of [`DiffMode::Session`].
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pulled: bool,
+    /// Its changes are only what the merge itself changed (how conflicts
+    /// were resolved), not what it brought in.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub merge: bool,
 }
 
 fn is_false(value: &bool) -> bool {
