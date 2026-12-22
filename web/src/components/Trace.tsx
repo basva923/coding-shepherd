@@ -1,15 +1,19 @@
 // Renders a session's trace: messages, reasoning, tool calls, approvals,
 // questions and errors. Consecutive tool calls are folded into one compact
 // group so long agent runs stay readable; every row expands to full detail.
+//
+// What the rows are is worked out in ../trace. Each is drawn by a memoized
+// `Row` that is handed only what it shows, so that streaming text into a long
+// conversation costs what the last row costs.
 
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { api, errorMessage } from '../api';
-import { openPermissions } from '../attention';
 import { clock, duration, filePath, isActive, modKey, navigate, sessionPath, useNow, usePrefs } from '../lib';
 import { FileLinks, Markdown } from '../markdown';
 import { parseReference, parseWorktreeNote, REVIEW_HEADING } from '../review';
 import { chooseWorktree } from '../worktrees';
-import { attempt, forkSession, notify, previewKey, sendMessage, useStore, type Trace as TraceData } from '../store';
+import { attempt, forkSession, loadEvent, notify, sendMessage, useStore } from '../store';
+import { buildItems, previewsOf, type Item, type ToolCall, type Trace as TraceData } from '../trace';
 import type { Session, TraceEvent } from '../types';
 import { Button, Icon, IconButton, Spinner, type IconName } from '../ui';
 import { speak } from '../voice';
@@ -37,132 +41,6 @@ function useKeys(enabled: boolean, onKey: (event: KeyboardEvent) => boolean) {
     window.addEventListener('keydown', listener, true);
     return () => window.removeEventListener('keydown', listener, true);
   }, [enabled]);
-}
-
-interface ToolCall {
-  id: string;
-  name: string;
-  title?: string;
-  intent?: string;
-  args: any;
-  ts: number;
-  end?: { ok: boolean; output: string; error?: string; exit_code?: number | null; ts: number; pictures: NamedPicture[] };
-}
-
-type Item =
-  | { type: 'user'; key: string; event: TraceEvent }
-  | { type: 'assistant'; key: string; text: string; ts?: number; streaming?: boolean }
-  | { type: 'reasoning'; key: string; text: string; streaming?: boolean }
-  | { type: 'tools'; key: string; calls: ToolCall[] }
-  | { type: 'shell'; key: string; call: ToolCall }
-  | { type: 'permission'; key: string; event: TraceEvent; decision?: { allow: boolean; by: string }; open: boolean }
-  | { type: 'question'; key: string; event: TraceEvent; answer?: string; by?: string }
-  | { type: 'aside'; key: string; question: string; answer?: string; error?: string; streaming?: string }
-  | { type: 'error'; key: string; event: TraceEvent }
-  | { type: 'note'; key: string; text: string }
-  | { type: 'fork'; key: string; from: string }
-  | { type: 'output'; key: string; command: string; text: string }
-  | { type: 'raw'; key: string; event: TraceEvent };
-
-/** Kinds that only matter when inspecting the full trace. */
-const BOOKKEEPING = new Set(['usage', 'cost', 'state', 'title', 'model', 'raw', 'permission_done', 'question_done', 'aside_done', 'image']);
-
-function buildItems(trace: TraceData, full: boolean): Item[] {
-  const items: Item[] = [];
-  const calls = new Map<string, ToolCall>();
-  const decisions = new Map<string, { allow: boolean; by: string }>();
-  const answers = new Map<string, { answer: string; by?: string }>();
-  const asides = new Map<string, { text?: string; error?: string }>();
-  const undecided = openPermissions(trace.events);
-  for (const event of trace.events) {
-    // A request the agent withdrew was not decided: it expired.
-    if (event.kind === 'permission_done' && !event.data.expired) decisions.set(event.data.id, { allow: event.data.allow, by: event.data.by });
-    if (event.kind === 'question_done') answers.set(event.data.id, { answer: event.data.answer, by: event.data.by });
-    if (event.kind === 'aside_done') asides.set(event.data.id, { text: event.data.text ?? undefined, error: event.data.error ?? undefined });
-  }
-  // Text that is still streaming in stands where it began: after the events
-  // there were then, before what was stored since (a thought between two tool
-  // calls stays between them).
-  const previews: { after: number; item: Item }[] = [];
-  for (const [id, text] of Object.entries(trace.streaming.reasoning)) {
-    const key = previewKey('reasoning', id);
-    previews.push({ after: trace.streaming.after[key] ?? Infinity, item: { type: 'reasoning', key, text, streaming: true } });
-  }
-  for (const [id, text] of Object.entries(trace.streaming.assistant)) {
-    const key = previewKey('assistant', id);
-    if (text) previews.push({ after: trace.streaming.after[key] ?? Infinity, item: { type: 'assistant', key, text, streaming: true } });
-  }
-  previews.sort((a, b) => a.after - b.after);
-  let placed = 0;
-  for (const event of trace.events) {
-    for (; placed < previews.length && previews[placed]!.after < event.seq; placed++) items.push(previews[placed]!.item);
-    const key = `e${event.seq}`;
-    const d = event.data;
-    switch (event.kind) {
-      case 'tool_start': {
-        const call: ToolCall = { id: d.id, name: d.name, title: d.title ?? undefined, intent: d.intent ?? undefined, args: d.args, ts: event.ts };
-        calls.set(call.id, call);
-        // A command the user ran themselves is theirs, not one of the agent's steps.
-        if (d.by === 'user') {
-          items.push({ type: 'shell', key, call });
-          break;
-        }
-        const last = items[items.length - 1];
-        if (last?.type === 'tools') last.calls.push(call);
-        else items.push({ type: 'tools', key, calls: [call] });
-        break;
-      }
-      case 'tool_end': {
-        const call = calls.get(d.id);
-        if (call) call.end = { ok: d.ok, output: d.output ?? '', error: d.error ?? undefined, exit_code: d.exit_code, ts: event.ts, pictures: namedPictures(d.images) };
-        break;
-      }
-      case 'user':
-        items.push({ type: 'user', key, event });
-        break;
-      case 'assistant':
-        items.push({ type: 'assistant', key, text: d.text, ts: event.ts });
-        break;
-      case 'reasoning':
-        items.push({ type: 'reasoning', key, text: d.text });
-        break;
-      case 'permission':
-        items.push({ type: 'permission', key, event, decision: decisions.get(d.id), open: undecided.has(d.id) });
-        break;
-      case 'question':
-        items.push({ type: 'question', key, event, answer: answers.get(d.id)?.answer, by: answers.get(d.id)?.by });
-        break;
-      case 'aside': {
-        const done = asides.get(d.id);
-        items.push({ type: 'aside', key, question: d.question, answer: done?.text, error: done?.error, streaming: done ? undefined : (trace.streaming.aside[d.id] ?? '') });
-        break;
-      }
-      case 'error':
-        items.push({ type: 'error', key, event });
-        break;
-      case 'info':
-        // What a slash command printed.
-        if (d.sub === 'command') items.push({ type: 'output', key, command: d.command, text: d.text });
-        // Where a fork's copy of another conversation ends and its own begins.
-        else if (d.sub === 'fork') items.push({ type: 'fork', key, from: String(d.session ?? '') });
-        // Backend chatter ("Disabled tools: …") is only for the full trace.
-        else if (full || d.sub !== 'info') items.push({ type: 'note', key, text: d.text });
-        break;
-      default:
-        break;
-    }
-    if (full && BOOKKEEPING.has(event.kind)) items.push({ type: 'raw', key: `${key}r`, event });
-  }
-  for (; placed < previews.length; placed++) items.push(previews[placed]!.item);
-  // A thought that something stored has followed is no longer being thought.
-  let followed = false;
-  for (let index = items.length - 1; index >= 0; index--) {
-    const item = items[index]!;
-    const preview = (item.type === 'reasoning' || item.type === 'assistant') && item.streaming;
-    if (item.type === 'reasoning' && preview && followed) items[index] = { ...item, streaming: false };
-    if (!preview && item.type !== 'raw' && item.type !== 'note' && item.type !== 'fork') followed = true;
-  }
-  return items;
 }
 
 // ---- tool calls ---------------------------------------------------------------------
@@ -235,7 +113,61 @@ function Pictures({ sessionId, pictures, what }: { sessionId: string; pictures: 
   );
 }
 
-function ToolRow({ call, live, active, sessionId }: { call: ToolCall; live?: string; active: boolean; sessionId: string }) {
+/**
+ * All of a step's event, when the server left the end of a long text out
+ * (`seq` 0: it did not). Asked for when the step is opened, and let go of
+ * with the opened step.
+ */
+function useWhole(sessionId: string, seq: number): { data?: Record<string, any>; note: string } {
+  const [whole, setWhole] = useState<{ data?: Record<string, any>; note: string }>({ note: 'Loading the rest…' });
+  useEffect(() => {
+    if (!seq) return;
+    let gone = false;
+    loadEvent(sessionId, seq).then(
+      (event) => gone || setWhole({ data: event.data, note: '' }),
+      (error) => gone || setWhole({ note: `The rest could not be loaded: ${errorMessage(error)}` }),
+    );
+    return () => {
+      gone = true;
+    };
+  }, [sessionId, seq]);
+  return seq ? whole : { note: '' };
+}
+
+/** What an opened step shows: what the tool was given and what came of it. */
+function StepBody({ call, live, running, sessionId }: { call: ToolCall; live?: string; running: boolean; sessionId: string }) {
+  const start = useWhole(sessionId, call.cut ? call.seq : 0);
+  const end = useWhole(sessionId, call.end?.cut ? call.end.seq : 0);
+  const args = start.data ? start.data.args : call.args;
+  const result = (end.data as { output?: string; error?: string } | undefined) ?? call.end;
+  const output = result ? result.error || result.output : live;
+  // Orchestrator tool calls point at sessions; offer to jump there.
+  const target = /^(start_session|send_to_session|get_session|stop_session|get_diff|follow_session)$/.test(call.name)
+    ? (String(args?.session_id ?? '').match(/ses_[a-z0-9]{20}/)?.[0] ?? result?.output?.match(/ses_[a-z0-9]{20}/)?.[0])
+    : undefined;
+  return (
+    <div className="tool-body">
+      <div className="tool-meta">
+        <span>{call.name}</span>
+        {call.end?.exit_code != null && <span>exit {call.end.exit_code}</span>}
+        <span>{clock(call.ts)}</span>
+        {target && (
+          <button type="button" className="link" onClick={() => navigate(sessionPath(target))}>
+            Open session
+          </button>
+        )}
+      </div>
+      {args && Object.keys(args).length > 0 && (
+        <pre className="tool-args">{typeof args.command === 'string' && Object.keys(args).length <= 2 ? args.command : JSON.stringify(args, null, 2)}</pre>
+      )}
+      {start.note && <div className="muted small">{start.note}</div>}
+      {output ? <pre className="tool-output">{output}</pre> : !running && <div className="muted small">No output</div>}
+      {end.note && <div className="muted small">{end.note}</div>}
+    </div>
+  );
+}
+
+const ToolRow = memo(function ToolRow({ call, live, active, sessionId }: { call: ToolCall; live?: string; active: boolean; sessionId: string }) {
   const [open, setOpen] = useState(false);
   const { label, detail } = toolSummary(call);
   // A call without a result is only still running while its turn is: a
@@ -243,12 +175,7 @@ function ToolRow({ call, live, active, sessionId }: { call: ToolCall; live?: str
   const running = !call.end && active;
   const interrupted = !call.end && !active;
   const failed = call.end && !call.end.ok;
-  const output = call.end ? call.end.error || call.end.output : live;
   const took = call.end ? call.end.ts - call.ts : 0;
-  // Orchestrator tool calls point at sessions; offer to jump there.
-  const target = /^(start_session|send_to_session|get_session|stop_session|get_diff|follow_session)$/.test(call.name)
-    ? (String(call.args?.session_id ?? '').match(/ses_[a-z0-9]{20}/)?.[0] ?? call.end?.output.match(/ses_[a-z0-9]{20}/)?.[0])
-    : undefined;
   return (
     <div className={`tool ${failed ? 'tool-failed' : ''} ${open ? 'tool-open' : ''}`}>
       <button type="button" className="tool-head" onClick={() => setOpen(!open)} aria-expanded={open}>
@@ -263,51 +190,39 @@ function ToolRow({ call, live, active, sessionId }: { call: ToolCall; live?: str
           {took >= 1000 && <span className="tool-time">{duration(took)}</span>}
         </span>
       </button>
-      {open && (
-        <div className="tool-body">
-          <div className="tool-meta">
-            <span>{call.name}</span>
-            {call.end?.exit_code != null && <span>exit {call.end.exit_code}</span>}
-            <span>{clock(call.ts)}</span>
-            {target && (
-              <button type="button" className="link" onClick={() => navigate(sessionPath(target))}>
-                Open session
-              </button>
-            )}
-          </div>
-          {call.args && Object.keys(call.args).length > 0 && (
-            <pre className="tool-args">{typeof call.args.command === 'string' && Object.keys(call.args).length <= 2 ? call.args.command : JSON.stringify(call.args, null, 2)}</pre>
-          )}
-          {output ? <pre className="tool-output">{output}</pre> : !running && <div className="muted small">No output</div>}
-        </div>
-      )}
+      {open && <StepBody call={call} live={live} running={running} sessionId={sessionId} />}
       {!open && running && live && <pre className="tool-live">{live.slice(-400)}</pre>}
       {/* What the agent saw is what its reader wants to see: shown without opening the step. */}
-      {call.end && <Pictures sessionId={sessionId} pictures={call.end.pictures} what={detail ? detail.slice(detail.lastIndexOf('/') + 1) : `Picture from ${call.name}`} />}
+      {call.end && <Pictures sessionId={sessionId} pictures={namedPictures(call.end.images)} what={detail ? detail.slice(detail.lastIndexOf('/') + 1) : `Picture from ${call.name}`} />}
     </div>
   );
-}
+});
 
-function ToolGroup({ calls, streaming, active, sessionId }: { calls: ToolCall[]; streaming: Record<string, string>; active: boolean; sessionId: string }) {
+/** Of a long run of steps, how many more are drawn at a time. */
+const MORE_STEPS = 200;
+
+function ToolGroup({ calls, streaming, active, sessionId }: { calls: ToolCall[]; streaming?: Record<string, string>; active: boolean; sessionId: string }) {
   // Long finished runs collapse to a summary; whatever is running stays visible.
   const COLLAPSE_AT = 6;
-  const [expanded, setExpanded] = useState(false);
-  const failures = calls.filter((c) => c.end && !c.end.ok).length;
-  const collapsed = !expanded && calls.length > COLLAPSE_AT;
-  const visible = collapsed ? calls.slice(-3) : calls;
+  /** The earliest step that is drawn, once the group was opened: later ones join below it. */
+  const [from, setFrom] = useState<number | null>(null);
+  const opened = from === null ? -1 : calls.findIndex((call) => call.seq >= from);
+  const first = opened >= 0 ? opened : calls.length > COLLAPSE_AT ? calls.length - 3 : 0;
+  const folded = calls.slice(0, first);
+  const failures = folded.length ? calls.filter((c) => c.end && !c.end.ok).length : 0;
   // What is folded away may be what the reader is looking for.
-  const hidden = collapsed ? calls.slice(0, -3).reduce((sum, call) => sum + (call.end?.pictures.length ?? 0), 0) : 0;
+  const hidden = folded.reduce((sum, call) => sum + namedPictures(call.end?.images).length, 0);
   return (
     <div className="tools">
-      {collapsed && (
-        <button type="button" className="tools-more" onClick={() => setExpanded(true)}>
+      {folded.length > 0 && (
+        <button type="button" className="tools-more" onClick={() => setFrom(calls[Math.max(0, first - MORE_STEPS)]!.seq)}>
           <Icon name="chevron" size={14} />
-          {calls.length - visible.length} earlier steps{failures > 0 ? ` · ${failures} failed` : ''}
+          {folded.length} earlier steps{failures > 0 ? ` · ${failures} failed` : ''}
           {hidden > 0 ? ` · ${hidden} picture${hidden === 1 ? '' : 's'}` : ''}
         </button>
       )}
-      {visible.map((call) => (
-        <ToolRow key={call.id || call.ts} call={call} live={streaming[call.id]} active={active} sessionId={sessionId} />
+      {calls.slice(first).map((call) => (
+        <ToolRow key={call.id || call.ts} call={call} live={streaming?.[call.id]} active={active} sessionId={sessionId} />
       ))}
     </div>
   );
@@ -593,10 +508,11 @@ function AssistantMessage({ text, ts, streaming, canSpeak }: { text: string; ts?
   );
 }
 
-function Permission({ session, event, decision, open, keys }: { session: Session; event: TraceEvent; decision?: { allow: boolean; by: string }; open: boolean; keys: boolean }) {
+function Permission({ sessionId, waiting, event, allow, by, open, keys }: { sessionId: string; waiting: boolean; event: TraceEvent; allow?: boolean; by?: string; open: boolean; keys: boolean }) {
   // One of an earlier turn stays what it is when the session waits again.
-  const pending = open && session.state === 'waiting';
-  const decide = (allow: boolean) => attempt(() => api.post(`/api/sessions/${session.id}/permission`, { request_id: event.data.id, allow }));
+  const pending = open && waiting;
+  const decided = allow !== undefined;
+  const decide = (yes: boolean) => attempt(() => api.post(`/api/sessions/${sessionId}/permission`, { request_id: event.data.id, allow: yes }));
   // Shift, so that a stray key press never approves anything.
   useKeys(keys && pending, (key) => {
     if (!key.shiftKey || (key.key !== 'A' && key.key !== 'D')) return false;
@@ -608,13 +524,13 @@ function Permission({ session, event, decision, open, keys }: { session: Session
       <div className="tcard-title">
         <Icon name="shield" size={18} />
         <span>{event.data.title || 'Permission requested'}</span>
-        {decision && (
-          <span className={`chip ${decision.allow ? 'chip-ok' : 'chip-bad'}`}>
-            {decision.allow ? 'approved' : 'denied'}
-            {decision.by === 'orchestrator' ? ' by Shepherd' : ''}
+        {decided && (
+          <span className={`chip ${allow ? 'chip-ok' : 'chip-bad'}`}>
+            {allow ? 'approved' : 'denied'}
+            {by === 'orchestrator' ? ' by Shepherd' : ''}
           </span>
         )}
-        {!decision && !pending && <span className="chip">expired</span>}
+        {!decided && !pending && <span className="chip">expired</span>}
       </div>
       {event.data.detail && <pre>{event.data.detail}</pre>}
       {pending && (
@@ -632,10 +548,10 @@ function Permission({ session, event, decision, open, keys }: { session: Session
 }
 
 /** `by`: who answered — said when it was not you. */
-function Question({ session, event, answer, by, keys }: { session: Session; event: TraceEvent; answer?: string; by?: string; keys: boolean }) {
-  const pending = answer === undefined && session.state === 'waiting';
+function Question({ sessionId, waiting, event, answer, by, keys }: { sessionId: string; waiting: boolean; event: TraceEvent; answer?: string; by?: string; keys: boolean }) {
+  const pending = answer === undefined && waiting;
   const choices: string[] = Array.isArray(event.data.choices) ? event.data.choices.filter((c: unknown) => typeof c === 'string') : [];
-  const reply = (text: string) => attempt(() => api.post(`/api/sessions/${session.id}/answer`, { request_id: event.data.id, answer: text }));
+  const reply = (text: string) => attempt(() => api.post(`/api/sessions/${sessionId}/answer`, { request_id: event.data.id, answer: text }));
   // The number keys pick an option.
   useKeys(keys && pending && choices.length > 0, (key) => {
     const choice = /^[1-9]$/.test(key.key) && !key.shiftKey ? choices[Number(key.key) - 1] : undefined;
@@ -735,6 +651,85 @@ function RawRow({ event }: { event: TraceEvent }) {
   );
 }
 
+interface RowProps {
+  item: Item;
+  sessionId: string;
+  /** What streams into this row, when something does: its text, or that of its calls by their id. */
+  text?: string;
+  outputs?: Record<string, string>;
+  /** The session is at work, for a row that depends on it. */
+  active: boolean;
+  /** The session waits for its owner, for a row that can be what it waits on. */
+  waiting: boolean;
+  /** Messages can be forked above, and changed. */
+  actions: boolean;
+  canSpeak: boolean;
+  keys: boolean;
+}
+
+/** One row of the trace. `data-seq` says where in the trace it is (see Chat.tsx). */
+const Row = memo(function Row(props: RowProps) {
+  return (
+    <div className="trace-row" data-seq={props.item.seq}>
+      <Content {...props} />
+    </div>
+  );
+});
+
+function Content({ item, sessionId, text = '', outputs, active, waiting, actions, canSpeak, keys }: RowProps) {
+  switch (item.type) {
+    case 'user':
+      return <UserMessage event={item.event} sessionId={sessionId} actions={actions} />;
+    case 'assistant':
+      return <AssistantMessage text={item.text} ts={item.ts} canSpeak={canSpeak} />;
+    case 'reasoning':
+      return <Reasoning text={item.text} />;
+    case 'preview':
+      return item.bucket === 'assistant' ? <AssistantMessage text={text} streaming canSpeak={false} /> : <Reasoning text={text} streaming={item.live} />;
+    case 'tools':
+      return <ToolGroup calls={item.calls} streaming={outputs} active={active} sessionId={sessionId} />;
+    case 'shell':
+      return <ShellCommand call={item.call} live={text} sessionId={sessionId} />;
+    case 'permission':
+      return <Permission sessionId={sessionId} waiting={waiting} event={item.event} allow={item.allow} by={item.by} open={item.open} keys={keys} />;
+    case 'question':
+      return <Question sessionId={sessionId} waiting={waiting} event={item.event} answer={item.answer} by={item.by} keys={keys} />;
+    case 'aside':
+      return <Aside question={item.question} answer={item.answer} error={item.error} streaming={text} />;
+    case 'error':
+      return (
+        <div className="tcard tcard-error" role="alert">
+          <div className="tcard-title">
+            <Icon name="alert" size={18} />
+            <span>Error</span>
+          </div>
+          <div className="tcard-text">{item.event.data.message}</div>
+        </div>
+      );
+    case 'note':
+      return <div className="note">{item.text}</div>;
+    case 'fork':
+      return <ForkNote from={item.from} />;
+    case 'output':
+      return (
+        <div className="command-output">
+          <b>/{item.command}</b>
+          <pre>{item.text}</pre>
+        </div>
+      );
+    case 'raw':
+      return <RawRow event={item.event} />;
+  }
+}
+
+/** What streams into a row. */
+function streamed(item: Item, streaming: TraceData['streaming']): string | undefined {
+  if (item.type === 'preview') return streaming[item.bucket][item.id];
+  if (item.type === 'shell') return item.call.end ? undefined : streaming.tool[item.call.id];
+  if (item.type === 'aside') return streaming.aside[item.id];
+  return undefined;
+}
+
 interface TraceViewProps {
   session: Session;
   trace: TraceData;
@@ -745,56 +740,31 @@ interface TraceViewProps {
 }
 
 export const TraceView = memo(function TraceView({ session, trace, full, canSpeak, keys = false }: TraceViewProps) {
-  const items = useMemo(() => buildItems(trace, full), [trace, full]);
+  const { events, streaming } = trace;
+  const previews = previewsOf(streaming);
+  const items = useMemo(() => buildItems(events, previews, full), [events, previews, full]);
+  const coding = session.kind === 'coding';
+  const active = isActive(session.state);
+  const waiting = session.state === 'waiting';
   return (
     // In a coding session, a `file:line` the agent mentions opens that line.
-    <FileLinks.Provider value={session.kind === 'coding' ? session.id : null}>
+    <FileLinks.Provider value={coding ? session.id : null}>
       {items.map((item) => {
-        switch (item.type) {
-          case 'user':
-            return <UserMessage key={item.key} event={item.event} sessionId={session.id} actions={keys && session.kind === 'coding'} />;
-          case 'assistant':
-            return <AssistantMessage key={item.key} text={item.text} ts={item.ts} streaming={item.streaming} canSpeak={canSpeak} />;
-          case 'reasoning':
-            return <Reasoning key={item.key} text={item.text} streaming={item.streaming} />;
-          case 'tools':
-            return <ToolGroup key={item.key} calls={item.calls} streaming={trace.streaming.tool} active={isActive(session.state)} sessionId={session.id} />;
-          case 'shell':
-            return <ShellCommand key={item.key} call={item.call} live={trace.streaming.tool[item.call.id]} sessionId={session.id} />;
-          case 'permission':
-            return <Permission key={item.key} session={session} event={item.event} decision={item.decision} open={item.open} keys={keys} />;
-          case 'question':
-            return <Question key={item.key} session={session} event={item.event} answer={item.answer} by={item.by} keys={keys} />;
-          case 'aside':
-            return <Aside key={item.key} question={item.question} answer={item.answer} error={item.error} streaming={item.streaming} />;
-          case 'error':
-            return (
-              <div key={item.key} className="tcard tcard-error" role="alert">
-                <div className="tcard-title">
-                  <Icon name="alert" size={18} />
-                  <span>Error</span>
-                </div>
-                <div className="tcard-text">{item.event.data.message}</div>
-              </div>
-            );
-          case 'note':
-            return (
-              <div key={item.key} className="note">
-                {item.text}
-              </div>
-            );
-          case 'fork':
-            return <ForkNote key={item.key} from={item.from} />;
-          case 'output':
-            return (
-              <div key={item.key} className="command-output">
-                <b>/{item.command}</b>
-                <pre>{item.text}</pre>
-              </div>
-            );
-          case 'raw':
-            return <RawRow key={item.key} event={item.event} />;
-        }
+        const running = item.type === 'tools' && item.running;
+        return (
+          <Row
+            key={item.key}
+            item={item}
+            sessionId={session.id}
+            text={streamed(item, streaming)}
+            outputs={running ? streaming.tool : undefined}
+            active={running && active}
+            waiting={waiting && (item.type === 'permission' || item.type === 'question')}
+            actions={keys && coding}
+            canSpeak={canSpeak}
+            keys={keys}
+          />
+        );
       })}
     </FileLinks.Provider>
   );

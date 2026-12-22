@@ -3,12 +3,13 @@
 // that nothing from a repository or an agent is ever a page of this site;
 // the picture is drawn here, from the bytes, as the type we say it is.
 //
-// The bytes are fetched when the picture comes on screen, so a trace with a
-// hundred screenshots costs what is looked at. A click opens it at full size.
+// The bytes are fetched when the picture comes on screen and let go of when
+// it is far from it, so a trace with a hundred screenshots costs what is
+// looked at. A click opens it at full size.
 
 import { useEffect, useRef, useState } from 'react';
 import { api, errorMessage } from '../api';
-import { formatBytes } from '../lib';
+import { formatBytes, useNear } from '../lib';
 import { Dialog, Icon, Spinner } from '../ui';
 
 /** A picture larger than this is not shown. */
@@ -32,6 +33,10 @@ export function namedPictures(images: unknown): NamedPicture[] {
 
 export const tracePicture = (sessionId: string, id: string) => `/api/sessions/${sessionId}/images/${id}`;
 
+/** Pixels from the screen at which a picture is fetched, and at which it is let go of. */
+const NEAR = 300;
+const FAR = 4000;
+
 type Loaded = { state: 'waiting' } | { state: 'loading' } | { state: 'shown'; url: string; bytes: number } | { state: 'failed'; reason: string };
 
 interface Props {
@@ -53,26 +58,18 @@ function describe(type: string, size: { width: number; height: number } | null, 
 
 export function Picture({ src, type, alt, className = '', info = false }: Props) {
   const box = useRef<HTMLSpanElement>(null);
-  const [near, setNear] = useState(false);
   const [loaded, setLoaded] = useState<Loaded>({ state: 'waiting' });
   const [size, setSize] = useState<{ width: number; height: number } | null>(null);
   const [open, setOpen] = useState(false);
-
   // Nothing is fetched for a picture nobody has scrolled to.
-  useEffect(() => {
-    const el = box.current;
-    if (!el || near) return;
-    const observer = new IntersectionObserver((entries) => entries.some((entry) => entry.isIntersecting) && setNear(true), { rootMargin: '300px' });
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, [near]);
+  // One that is looked at in full stays, wherever its place scrolls to.
+  const near = useNear(box, NEAR, FAR, open);
 
   useEffect(() => {
     if (!near) return;
     const stop = new AbortController();
     let url = '';
     setLoaded({ state: 'loading' });
-    setSize(null);
     api
       .blob(src, type, MAX_BYTES, stop.signal)
       .then((blob) => {
@@ -84,8 +81,11 @@ export function Picture({ src, type, alt, className = '', info = false }: Props)
     return () => {
       stop.abort();
       if (url) URL.revokeObjectURL(url);
+      setLoaded({ state: 'waiting' });
     };
   }, [near, src, type]);
+  // Another picture has another size.
+  useEffect(() => setSize(null), [src]);
 
   const said = loaded.state === 'shown' ? describe(type, size, loaded.bytes) : '';
   return (
@@ -107,7 +107,8 @@ export function Picture({ src, type, alt, className = '', info = false }: Props)
           <span>{loaded.reason}</span>
         </span>
       ) : (
-        <span className="picture-note" role="img" aria-label={alt}>
+        // One that was here before leaves its place as wide as it was.
+        <span className="picture-note" role="img" aria-label={alt} style={size && !info ? { width: 'auto', aspectRatio: size.width / size.height } : undefined}>
           {loaded.state === 'loading' && <Spinner />}
         </span>
       )}

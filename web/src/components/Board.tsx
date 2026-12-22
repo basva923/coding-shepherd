@@ -2,31 +2,39 @@
 // the one chosen in the navigation — each with its latest activity and a
 // quick reply box: the "watch the whole flock" view.
 
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api';
 import { boardOrder, groups, needLabel, needs, openQuestion, unread } from '../attention';
 import { quickLine } from '../commands';
-import { costLabel, isActive, sessionPath, setPrefs, stateLabel, timeAgo, useNow, usePrefs } from '../lib';
+import { costLabel, isActive, sessionPath, setPrefs, stateLabel, timeAgo, useNear, useNow, usePrefs } from '../lib';
 import { archiveDone, archiveSessions, attempt, markRead, useStore, watch } from '../store';
 import type { Session } from '../types';
 import { Button, Empty, IconButton, Spinner, StateDot } from '../ui';
 import { TraceView, workingOn } from './Trace';
 
-function Tile({ session }: { session: Session }) {
-  const trace = useStore((s) => s.traces[session.id]);
+/** Only the end of a trace: tiles are for glancing, not reading. */
+const TAIL = 60;
+
+/** Pixels from the screen at which a tile starts to follow its session, and at which it stops. */
+const NEAR = 300;
+const FAR = 900;
+
+const Tile = memo(function Tile({ session }: { session: Session }) {
+  const tile = useRef<HTMLElement>(null);
+  // What nobody can see is not kept up to date, nor drawn: painting a dozen
+  // traces that move is most of what a board costs.
+  const near = useNear(tile, NEAR, FAR);
+  const trace = useStore((s) => (near ? s.traces[session.id] : undefined));
   const worker = useStore((s) => s.workers[session.worker_id]);
   const project = useStore((s) => (session.project_id ? s.projects[session.project_id] : undefined));
   const [text, setText] = useState('');
   const scroller = useRef<HTMLDivElement>(null);
   const now = useNow();
-  useEffect(() => watch(session.id), [session.id]);
-  // A tile always shows the newest activity.
+  useEffect(() => (near ? watch(session.id, TAIL) : undefined), [session.id, near]);
+  // A tile always shows the newest activity: it scrolls from its end, which is its 0 (see `.tile-trace`).
   useLayoutEffect(() => {
-    const el = scroller.current;
-    if (el) el.scrollTop = el.scrollHeight;
+    if (scroller.current) scroller.current.scrollTop = 0;
   });
-  // Only the tail of the trace: tiles are for glancing, not reading.
-  const tail = useMemo(() => (trace ? { ...trace, events: trace.events.slice(-60) } : undefined), [trace]);
   const busy = isActive(session.state);
   // The question it waits on, which the tile shows: what is typed here answers it.
   const question = session.state === 'waiting' && trace ? openQuestion(trace.events) : undefined;
@@ -46,7 +54,7 @@ function Tile({ session }: { session: Session }) {
   const need = needs(session);
   const fresh = unread(session);
   return (
-    <article className={`tile tile-${session.state} ${fresh ? 'tile-unread' : ''}`} aria-label={session.title}>
+    <article className={`tile tile-${session.state} ${fresh ? 'tile-unread' : ''}`} aria-label={session.title} ref={tile}>
       <div className="tile-head">
         <StateDot state={session.state} offline={!worker?.online} unread={need === 'read'} />
         <a href={`#${sessionPath(session.id)}`} title="Open the session">
@@ -62,12 +70,14 @@ function Tile({ session }: { session: Session }) {
         {cost ? ` · ${cost}` : ''}
       </div>
       <div className="tile-trace" ref={scroller}>
-        {tail ? <TraceView session={session} trace={tail} full={false} canSpeak={false} /> : <Spinner />}
-        {(session.state === 'running' || session.state === 'starting') && (
-          <div className="working">
-            <Spinner /> <span>{workingOn(session, trace)}</span>
-          </div>
-        )}
+        <div className="tile-rows">
+          {trace ? <TraceView session={session} trace={trace} full={false} canSpeak={false} /> : <Spinner />}
+          {(session.state === 'running' || session.state === 'starting') && (
+            <div className="working">
+              <Spinner /> <span>{workingOn(session, trace)}</span>
+            </div>
+          )}
+        </div>
       </div>
       <div className="tile-reply">
         <textarea
@@ -89,7 +99,7 @@ function Tile({ session }: { session: Session }) {
       </div>
     </article>
   );
-}
+});
 
 export function Board({ onNew }: { onNew: () => void }) {
   const sessions = useStore((s) => s.sessions);

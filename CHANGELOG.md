@@ -6,6 +6,24 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- **The web app is much lighter, above all with long conversations.** Text
+  that streams in redraws only its own message instead of the whole
+  conversation, so an agent at work no longer slows down typing and
+  scrolling. A tab keeps what you look at and not every conversation you ever
+  opened: long outputs of steps are fetched when you open the step, and
+  messages far above the end when you scroll to them. The board only follows
+  the sessions that are on screen, and the pictures far from it are let go of.
+- Archived sessions are listed a hundred at a time.
+
+### Fixed
+
+- When older messages load, what you are reading stays in its place.
+- The start of a conversation could not be reached when its last few hundred
+  events fitted on one screen: "Show earlier messages" is now a button, and
+  the page fills itself.
+
 ## [0.18.0] - 2026-12-18
 
 ### Changed

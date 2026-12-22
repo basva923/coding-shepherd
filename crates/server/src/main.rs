@@ -4,6 +4,7 @@ mod api;
 mod app;
 mod assets;
 mod auth;
+mod brief;
 mod cbor;
 mod cron;
 mod db;

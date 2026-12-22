@@ -912,7 +912,8 @@ impl Hub {
             return;
         }
 
-        self.publish(Some(session_id), json!({"t": "events", "session_id": session_id, "events": fresh}), Some(Detail::Events(fresh.clone())));
+        let message = json!({"t": "events", "session_id": session_id, "events": crate::brief::brief_all(&fresh)});
+        self.publish(Some(session_id), message, Some(Detail::Events(fresh.clone())));
         self.publish_session(&snapshot);
 
         if let Some((state, seq)) = became {
@@ -1356,7 +1357,7 @@ impl Hub {
         }
         shepherd_worker::shell::check(command)?;
         self.worker_can(&session.worker_id, SHELL_SINCE, "run commands")?;
-        let id = enc::new_id("sh");
+        let id = enc::new_id(crate::brief::SHELL);
         self.send_to_worker(&session.worker_id, ToWorker::Shell { session_id: session_id.to_owned(), id: id.clone(), command: command.to_owned() })?;
         Ok(id)
     }

@@ -1,7 +1,8 @@
 // The parts of the web UI that only compute — what a slash or an
 // exclamation mark at the start of a message means, what a saved prompt
 // becomes, how what was spent is put into days, weeks and bars, which
-// sessions need you and in what order — on their
+// sessions need you and in what order, which rows a trace has, where the
+// lines of a file begin for the highlighter — on their
 // own: no browser, no server. What the pages do with them is in the specs
 // of the features (prompts, shell, spending).
 import { expect, test } from '@playwright/test';
@@ -9,6 +10,8 @@ import { boardOrder, groups, isNew, needs, nextInQueue, openPermissions, openQue
 import type { Session, TraceEvent } from '../../web/src/types';
 import { expandPrompt, fillPrompt, kept, summary, takesInput } from '../../web/src/prompts';
 import { matching, parseCommand, parseShell, type MenuEntry } from '../../web/src/slash';
+import { highlightLine, lineStarts, type Starts } from '../../web/src/highlight';
+import { applyLive, buildItems, dropBefore, emptyTrace, gapAfter, keepLatest, mergeEvents, previewsOf } from '../../web/src/trace';
 import { addDays, ALL, bars, compactCount, dayLabel, formatAmount, measure, metricsWith, niceScale, OTHER, rankSeries, totals, weekStart, type Amount, type SpendReport, type SpendRow } from '../../web/src/spend';
 
 test.describe('what is typed in a message box', () => {
@@ -300,4 +303,92 @@ test.describe('what needs you', () => {
     expect(open([asked('p1'), state('waiting'), state('idle'), state('running'), asked('p2'), state('waiting')])).toEqual(['p2']);
     expect(open([asked('p1'), state('error')])).toEqual([]);
   });
+});
+
+test.describe('the rows of a trace', () => {
+  let seq = 0;
+  const event = (kind: string, data: Record<string, unknown>): TraceEvent => ({ seq: ++seq, ts: 1000 * seq, kind, data }) as TraceEvent;
+  const step = (id: string) => [event('tool_start', { id, name: 'bash', args: { command: id } }), event('tool_end', { id, ok: true, output: `${id} done` })];
+  const rows = (trace: ReturnType<typeof emptyTrace>) => buildItems(trace.events, previewsOf(trace.streaming), false);
+  test.beforeEach(() => void (seq = 0));
+
+  test('what did not change is the same row, so only what changed is drawn', () => {
+    let trace = mergeEvents(emptyTrace(), [event('user', { id: 'u', text: 'go' }), ...step('a'), ...step('b'), event('assistant', { id: 'm', text: 'Half way.' }), ...step('c')]);
+    const before = rows(trace);
+    expect(before.map((item) => item.type)).toEqual(['user', 'tools', 'assistant', 'tools']);
+
+    // A word that streams in: every row there was is the very same object.
+    trace = applyLive(trace, 'assistant_delta', { id: 'n', text: 'All ' });
+    const streaming = rows(trace);
+    expect(streaming.map((item) => item.type)).toEqual(['user', 'tools', 'assistant', 'tools', 'preview']);
+    before.forEach((item, i) => expect(streaming[i]).toBe(item));
+    // The next word does not even ask for new rows.
+    const previews = previewsOf(trace.streaming);
+    trace = applyLive(trace, 'assistant_delta', { id: 'n', text: 'done.' });
+    expect(previewsOf(trace.streaming)).toBe(previews);
+
+    // Another step joins the last run of steps, and leaves the first alone.
+    trace = mergeEvents(trace, [event('assistant', { id: 'n', text: 'All done.' }), ...step('d')]);
+    trace = mergeEvents(trace, step('e'));
+    const after = rows(trace);
+    expect(after.map((item) => item.type)).toEqual(['user', 'tools', 'assistant', 'tools', 'assistant', 'tools']);
+    before.forEach((item, i) => expect(after[i]).toBe(item));
+  });
+
+  test('a step gets its result, and a run of steps knows whether one is still at work', () => {
+    const [start, end] = step('a') as [TraceEvent, TraceEvent];
+    let trace = mergeEvents(emptyTrace(), [start]);
+    const [running] = rows(trace);
+    expect(running).toMatchObject({ type: 'tools', running: true });
+    trace = mergeEvents(trace, [end]);
+    const [done] = rows(trace);
+    expect(done).not.toBe(running);
+    expect(done).toMatchObject({ type: 'tools', running: false, calls: [{ id: 'a', end: { ok: true, output: 'a done' } }] });
+  });
+
+  test('a thought that streams between two steps stays between them', () => {
+    let trace = mergeEvents(emptyTrace(), step('a'));
+    trace = applyLive(trace, 'reasoning_delta', { id: 'r', text: 'Hm.' });
+    trace = mergeEvents(trace, step('b'));
+    expect(rows(trace).map((item) => item.type)).toEqual(['tools', 'preview', 'tools']);
+    expect(rows(trace)[1]).toMatchObject({ live: false });
+  });
+
+  test('a trace is a window: what is let go of is missing at its start, not in it', () => {
+    const events = Array.from({ length: 10 }, (_, i) => event('assistant', { id: `m${i}`, text: `${i}` }));
+    const trace = mergeEvents(emptyTrace(), events);
+    expect(trace.complete).toBe(true);
+    const window = dropBefore(trace, 7);
+    expect([window.events[0]!.seq, window.events.length, window.complete, gapAfter(window)]).toEqual([7, 4, false, null]);
+    expect(keepLatest(trace, 3).events.map((e) => e.seq)).toEqual([8, 9, 10]);
+    // Nothing to let go of: the same trace.
+    expect(keepLatest(trace, 10)).toBe(trace);
+    expect(dropBefore(trace, 1)).toBe(trace);
+    // Fetched again, it is what it was.
+    expect(mergeEvents(window, events.slice(0, 6))).toMatchObject({ events, complete: true });
+  });
+});
+
+test('after an edit the highlighter knows how every line begins, as if it had read the whole file', () => {
+  // The same edits every run, among lines that open and close what spans lines.
+  let seed = 11;
+  const random = (below: number) => (seed = (seed * 48271) % 2147483647) % below;
+  const some = ['const a = 1;', '/* open', 'still a comment', 'closed */ let b;', 'const t = `a', 'more ${x} text', 'end`;', '', '// a line', '"text"'];
+  const line = () => some[random(some.length)]!;
+  const fromScratch = (lines: string[]) => {
+    let state = '';
+    return lines.map((text) => {
+      const at = state;
+      state = highlightLine('js', text, at).state;
+      return at;
+    });
+  };
+  let lines = Array.from({ length: 40 }, line);
+  let starts: Starts | null = null;
+  for (let edit = 0; edit < 1500; edit++) {
+    lines = [...lines];
+    lines.splice(random(lines.length + 1), random(4), ...Array.from({ length: random(4) }, line));
+    starts = lineStarts('js', lines, starts);
+    expect(starts.states, `edit ${edit}`).toEqual(fromScratch(lines));
+  }
 });

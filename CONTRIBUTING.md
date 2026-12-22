@@ -34,6 +34,10 @@ scripts/e2e.sh
 shellcheck -s sh install.sh scripts/*.sh
 ```
 
+When a change touches how the UI draws or keeps conversations, compare it
+with the build before it: `node scripts/bench-web.mjs` measures memory and
+processor time with weeks of made-up sessions.
+
 Add tests with your change: Rust unit tests next to the code, a check in
 `scripts/smoke.mjs` for behaviour that crosses the server, worker and API,
 and a Playwright test in `e2e/tests/` for anything a person does in the UI.

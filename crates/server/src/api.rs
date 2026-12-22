@@ -147,7 +147,8 @@ fn known_session(req: &Request) -> Result<String, ApiError> {
 }
 
 /// A page of the trace. `after=N` reads forward from N; `before=N` reads the
-/// page that precedes N; with neither, the newest page is returned.
+/// page that precedes N; with neither, the newest page is returned. With
+/// `brief=true` the long texts of its steps are cut (see `brief.rs`).
 async fn events(req: &mut Request) -> Api {
     let id = known_session(req)?;
     let limit = req.query::<u32>("limit").unwrap_or(300).clamp(1, 2000);
@@ -157,7 +158,11 @@ async fn events(req: &mut Request) -> Api {
         (None, before) => hub.events_before(&id, before.unwrap_or(u64::MAX >> 1), limit).await,
     }
     .map_err(ApiError::internal)?;
-    Ok(json!({"events": events, "session": hub.session(&id)}))
+    let session = hub.session(&id);
+    if req.query::<bool>("brief").unwrap_or(false) {
+        return Ok(json!({"events": crate::brief::brief_all(&events), "session": session}));
+    }
+    Ok(json!({"events": events, "session": session}))
 }
 crate::endpoint!(events_handler => events);
 

@@ -5,7 +5,8 @@
 // a server-sent event stream, so it shares the page's own connection. After
 // a reconnect (or when the server says we fell behind) the store reloads the
 // summaries and fetches whatever each watched trace missed, by sequence
-// number — so the view always converges without a page reload.
+// number — so the view always converges without a page reload. A trace is
+// kept while it is on screen (see trace.ts for what of it).
 //
 // The stream is an optimisation, never a requirement: every action applies
 // the server's answer right away, and while the stream is down the store
@@ -16,29 +17,8 @@ import { ApiError, api, errorMessage, setSignInGate } from './api';
 import { signIn } from './webauthn';
 import { groups, unread } from './attention';
 import { clearReview, pruneReviews } from './review';
+import { applyLive, dropBefore, emptyTrace, gapAfter, keepLatest, mergeEvents, type Trace } from './trace';
 import type { Bootstrap, Defaults, Delivery, Forwarding, Project, Routine, Session, TraceEvent, VoiceStatus, Worker } from './types';
-
-export interface Trace {
-  events: TraceEvent[];
-  /** True once the first event (seq 1) is loaded. */
-  complete: boolean;
-  loading: boolean;
-  /** Text still streaming in, keyed by message / reasoning / tool-call / side-question id. */
-  streaming: {
-    assistant: Record<string, string>;
-    reasoning: Record<string, string>;
-    tool: Record<string, string>;
-    aside: Record<string, string>;
-    /**
-     * Where each message and reasoning preview belongs in the trace: the
-     * sequence number of the last event there was when its text began, by
-     * `previewKey`. What is stored later comes after it.
-     */
-    after: Record<string, number>;
-  };
-  /** What the agent says it is doing right now. */
-  intent: string;
-}
 
 export interface Notice {
   id: number;
@@ -104,18 +84,25 @@ let state: State = {
 };
 
 const listeners = new Set<() => void>();
-let scheduled = false;
+let frame = 0;
+let timer: number | undefined;
 
-/** Replace the state; listeners run once per frame however many updates arrive. */
+function tell() {
+  cancelAnimationFrame(frame);
+  clearTimeout(timer);
+  timer = undefined;
+  listeners.forEach((listener) => listener());
+}
+
+/**
+ * Replace the state. The page is drawn once per frame, however many updates
+ * arrive; a page in the background has no frames, and follows a little later.
+ */
 function set(patch: Partial<State>) {
   state = { ...state, ...patch };
-  if (!scheduled) {
-    scheduled = true;
-    queueMicrotask(() => {
-      scheduled = false;
-      listeners.forEach((listener) => listener());
-    });
-  }
+  if (timer !== undefined) return;
+  frame = requestAnimationFrame(tell);
+  timer = window.setTimeout(tell, 250);
 }
 
 function subscribe(listener: () => void) {
@@ -336,123 +323,54 @@ export function setTimezone(timezone: string) {
 
 // ---- traces ----------------------------------------------------------------------
 
-const emptyTrace = (): Trace => ({ events: [], complete: false, loading: false, streaming: { assistant: {}, reasoning: {}, tool: {}, aside: {}, after: {} }, intent: '' });
+/** Session id → what a page of it needs, for as long as it is on screen. */
+interface Watched {
+  /** The number of components watching it. */
+  count: number;
+  /** Events asked for at first, and how many are kept while more come in (0: the view decides, see `forget`). */
+  page: number;
+  keep: number;
+}
+const watched = new Map<string, Watched>();
+
+/** Sessions that were on screen a moment ago, the latest first: their traces are kept for going back and forth. */
+let recent: string[] = [];
+const RECENT = 3;
+/** Away for longer than this many events, a trace starts afresh instead of catching up. */
+const CATCH_UP = 1000;
 
 function updateTrace(sessionId: string, change: (trace: Trace) => Trace) {
-  const current = state.traces[sessionId] ?? emptyTrace();
-  set({ traces: { ...state.traces, [sessionId]: change(current) } });
+  const current = state.traces[sessionId];
+  // News that was on its way when the page left the session: nobody needs it.
+  if (!current && !watched.has(sessionId)) return;
+  set({ traces: { ...state.traces, [sessionId]: change(current ?? emptyTrace()) } });
 }
 
-/** The name a streamed preview has in `streaming.after` (and on screen). */
-export const previewKey = (bucket: 'assistant' | 'reasoning', id: string) => `${bucket === 'assistant' ? 'sa' : 'sr'}${id}`;
-
-/**
- * Merge events into a trace. Batches can arrive in any order (a live event
- * may beat the page that fills the gap before it), so the result is always
- * sorted and free of duplicates.
- */
-export function mergeEvents(trace: Trace, incoming: TraceEvent[]): Trace {
-  if (incoming.length === 0) return trace;
-  const last = trace.events[trace.events.length - 1]?.seq ?? 0;
-  let events: TraceEvent[];
-  let added: TraceEvent[];
-  const appendOnly = incoming[0]!.seq > last && incoming.every((e, i) => i === 0 || e.seq > incoming[i - 1]!.seq);
-  if (appendOnly) {
-    // The common case: the next events in order.
-    added = incoming;
-    events = [...trace.events, ...incoming];
-  } else {
-    const known = new Set(trace.events.map((e) => e.seq));
-    added = incoming.filter((e) => !known.has(e.seq) && known.add(e.seq));
-    if (added.length === 0) return trace;
-    events = [...trace.events, ...added].sort((a, b) => a.seq - b.seq);
-  }
-  const streaming = {
-    assistant: { ...trace.streaming.assistant },
-    reasoning: { ...trace.streaming.reasoning },
-    tool: { ...trace.streaming.tool },
-    aside: { ...trace.streaming.aside },
-    after: { ...trace.streaming.after },
-  };
-  const close = (bucket: 'assistant' | 'reasoning', id: string) => {
-    delete streaming[bucket][id];
-    delete streaming.after[previewKey(bucket, id)];
-  };
-  // A preview that began before any of the trace was here follows what the
-  // first page holds: that page is older than the text that is streaming.
-  if (last === 0) for (const key of Object.keys(streaming.after)) streaming.after[key] = events[events.length - 1]!.seq;
-  let intent = trace.intent;
-  for (const event of added) {
-    if (event.seq <= last) continue; // history being filled in, not news
-    // The complete item replaces its streamed preview.
-    if (event.kind === 'assistant') close('assistant', event.data.id);
-    if (event.kind === 'reasoning') {
-      close('reasoning', event.data.id);
-      // An agent may store a thought under another name than it streamed it
-      // with (Copilot, when the thought comes with the message): the text
-      // tells which preview it was (a preview may hold only the end of it).
-      const stored = String(event.data.text ?? '').trim();
-      for (const [id, text] of Object.entries(streaming.reasoning)) if (text.trim() && stored.endsWith(text.trim())) close('reasoning', id);
-    }
-    if (event.kind === 'tool_end') delete streaming.tool[event.data.id];
-    if (event.kind === 'aside_done') delete streaming.aside[event.data.id];
-    // A side question is answered next to the turn, so the end of a turn leaves it alone.
-    if (event.kind === 'state' && event.data.state !== 'running' && event.data.state !== 'waiting') {
-      streaming.assistant = {};
-      streaming.reasoning = {};
-      streaming.tool = {};
-      streaming.after = {};
-      intent = '';
-    }
-  }
-  return { ...trace, events, streaming, intent, complete: trace.complete || events[0]?.seq === 1 };
+function dropTrace(sessionId: string) {
+  const { [sessionId]: _gone, ...traces } = state.traces;
+  set({ traces });
 }
 
-function applyLive(trace: Trace, kind: string, data: Record<string, any>): Trace {
-  const append = (bucket: 'assistant' | 'reasoning' | 'tool' | 'aside') => {
-    const current = trace.streaming[bucket][data.id] ?? '';
-    // Cap runaway tool output in memory; the full output arrives with tool_end.
-    // A recap repeats what was streamed: only news to a tab that missed it.
-    if (data.recap && current.length >= (data.text ?? '').length) return trace;
-    const next = (data.recap ? data.text : current + (data.text ?? '')).slice(-20000);
-    let after = trace.streaming.after;
-    if ((bucket === 'assistant' || bucket === 'reasoning') && !(data.id in trace.streaming[bucket])) {
-      after = { ...after, [previewKey(bucket, data.id)]: trace.events[trace.events.length - 1]?.seq ?? 0 };
-    }
-    return { ...trace, streaming: { ...trace.streaming, after, [bucket]: { ...trace.streaming[bucket], [data.id]: next } } };
-  };
-  switch (kind) {
-    case 'assistant_delta':
-      return append('assistant');
-    case 'reasoning_delta':
-      return append('reasoning');
-    case 'tool_delta':
-      return append('tool');
-    case 'aside_delta':
-      return append('aside');
-    case 'intent':
-      return { ...trace, intent: data.text ?? '' };
-    default:
-      return trace;
-  }
+/** Let go of the events before `seq`, which are far from what is on screen. */
+export function forget(sessionId: string, seq: number) {
+  // A page on its way joins on to the first event there is now.
+  if (!state.traces[sessionId]?.loading) updateTrace(sessionId, (t) => dropBefore(t, seq));
 }
 
-/** The sequence number after which a trace misses events, or `null` when it
- *  is whole: a batch that was pushed before this tab watched the session, or
- *  that never arrived. (Older pages that were not asked for yet are no gap.) */
-export function gapAfter(trace: Trace): number | null {
-  const events = trace.events;
-  if (events.length === 0) return null;
-  // Loaded from the start, and yet the first event is not the first.
-  if (trace.complete && events[0]!.seq > 1) return 0;
-  for (let i = 1; i < events.length; i++) if (events[i]!.seq > events[i - 1]!.seq + 1) return events[i - 1]!.seq;
-  return null;
+/** Where the events of a session are. The long texts of steps are left out: `loadEvent` has them. */
+const eventsUrl = (sessionId: string, query: string) => `/api/sessions/${sessionId}/events?brief=true&${query}`;
+
+/** One event with all of its text. */
+export async function loadEvent(sessionId: string, seq: number): Promise<TraceEvent> {
+  const { events } = await api.get<{ events: TraceEvent[] }>(`/api/sessions/${sessionId}/events?after=${seq - 1}&limit=1`);
+  if (events[0]?.seq !== seq) throw new ApiError(404, 'It is no longer there.');
+  return events[0];
 }
 
 /** Fetch the events after `seq`: what a trace turned out to miss. */
 async function loadAfter(sessionId: string, seq: number) {
   try {
-    const page = await api.get<{ events: TraceEvent[]; session: Session }>(`/api/sessions/${sessionId}/events?after=${seq}&limit=2000`);
+    const page = await api.get<{ events: TraceEvent[]; session: Session }>(eventsUrl(sessionId, `after=${seq}&limit=2000`));
     updateTrace(sessionId, (t) => mergeEvents(t, page.events));
     if (page.session) upsertSession(page.session);
   } catch {
@@ -465,8 +383,8 @@ async function loadLatest(sessionId: string, quiet = false) {
   try {
     const last = state.traces[sessionId]?.events.at(-1)?.seq;
     // Catch up from where we are, or start with the newest page.
-    const query = last ? `after=${last}&limit=2000` : `limit=${PAGE}`;
-    const page = await api.get<{ events: TraceEvent[]; session: Session }>(`/api/sessions/${sessionId}/events?${query}`);
+    const query = last ? `after=${last}&limit=2000` : `limit=${watched.get(sessionId)?.page ?? PAGE}`;
+    const page = await api.get<{ events: TraceEvent[]; session: Session }>(eventsUrl(sessionId, query));
     updateTrace(sessionId, (t) => ({ ...mergeEvents(t, page.events), loading: false, complete: t.complete || (!last && (page.events.length === 0 || page.events[0]?.seq === 1)) }));
     // An answer computed before the latest push must not undo it.
     if (page.session) upsertSession(page.session);
@@ -481,17 +399,24 @@ async function loadLatest(sessionId: string, quiet = false) {
   }
 }
 
-/** Load the page of events before the oldest one we have. */
-export async function loadOlder(sessionId: string) {
+/** Load the page of events before the oldest one we have. False when that did not work. */
+export async function loadOlder(sessionId: string): Promise<boolean> {
   const trace = state.traces[sessionId];
-  if (!trace || trace.loading || trace.complete || trace.events.length === 0) return;
+  if (!trace || trace.loading || trace.complete || trace.events.length === 0) return true;
+  const first = trace.events[0]!.seq;
   updateTrace(sessionId, (t) => ({ ...t, loading: true }));
   try {
-    const page = await api.get<{ events: TraceEvent[] }>(`/api/sessions/${sessionId}/events?before=${trace.events[0]!.seq}&limit=${PAGE}`);
-    updateTrace(sessionId, (t) => ({ ...mergeEvents(t, page.events), loading: false, complete: page.events.length === 0 || page.events[0]?.seq === 1 }));
+    const page = await api.get<{ events: TraceEvent[] }>(eventsUrl(sessionId, `before=${first}&limit=${PAGE}`));
+    updateTrace(sessionId, (t) => {
+      // The trace was let go of and loaded anew meanwhile: this page does not join on to it.
+      if (t.events[0]?.seq !== first) return { ...t, loading: false };
+      return { ...mergeEvents(t, page.events), loading: false, complete: page.events.length === 0 || page.events[0]?.seq === 1 };
+    });
+    return true;
   } catch (error) {
     updateTrace(sessionId, (t) => ({ ...t, loading: false }));
     notify('error', errorMessage(error));
+    return false;
   }
 }
 
@@ -543,8 +468,6 @@ let lastHeard = 0;
 let reconnectDelay = 500;
 let reconnectTimer: number | undefined;
 let pollTimer: number | undefined;
-/** Session id → number of components watching it. */
-const watched = new Map<string, number>();
 
 function sendWatch(sessionId: string, on: boolean) {
   if (!streamId) return; // sent for every watched session once the stream is up
@@ -554,22 +477,30 @@ function sendWatch(sessionId: string, on: boolean) {
   });
 }
 
-/** Watch a session's trace for as long as the returned function is not called. */
-export function watch(sessionId: string): () => void {
-  const count = watched.get(sessionId) ?? 0;
-  watched.set(sessionId, count + 1);
-  if (count === 0) {
+/**
+ * Watch a session's trace for as long as the returned function is not
+ * called. `tail`: only its last events are wanted, about so many.
+ */
+export function watch(sessionId: string, tail = 0): () => void {
+  const known = watched.get(sessionId);
+  if (known) known.count++;
+  else {
+    watched.set(sessionId, { count: 1, page: tail || PAGE, keep: tail });
+    recent = recent.filter((id) => id !== sessionId);
+    const last = state.traces[sessionId]?.events.at(-1)?.seq;
+    if (last && (state.sessions[sessionId]?.last_seq ?? 0) > last + CATCH_UP) dropTrace(sessionId);
     sendWatch(sessionId, true);
     void loadLatest(sessionId);
   }
   return () => {
-    const remaining = (watched.get(sessionId) ?? 1) - 1;
-    if (remaining > 0) {
-      watched.set(sessionId, remaining);
-      return;
-    }
+    const entry = watched.get(sessionId);
+    if (!entry || --entry.count > 0) return;
     watched.delete(sessionId);
     sendWatch(sessionId, false);
+    // What nobody looks at is not worth much memory: its end, for a moment.
+    updateTrace(sessionId, (t) => keepLatest(t, PAGE));
+    recent = [sessionId, ...recent];
+    for (const id of recent.splice(RECENT)) dropTrace(id);
   };
 }
 
@@ -607,7 +538,12 @@ function onMessage(raw: string) {
     case 'events': {
       const trace = state.traces[message.session_id];
       const last = trace?.events.at(-1)?.seq ?? 0;
-      updateTrace(message.session_id, (t) => mergeEvents(t, message.events));
+      const keep = watched.get(message.session_id)?.keep ?? 0;
+      updateTrace(message.session_id, (t) => {
+        const merged = mergeEvents(t, message.events);
+        // Not at every event: rows would go one by one.
+        return keep && merged.events.length > keep * 2 ? keepLatest(merged, keep) : merged;
+      });
       // A gap means we missed a batch: fetch what lies between. (While the
       // first page is still loading, its arrival checks for holes.)
       if (trace && message.events[0]?.seq > last + 1 && (last > 0 || trace.complete)) void loadAfter(message.session_id, last);

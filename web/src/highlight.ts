@@ -3,8 +3,8 @@
 // It works one line at a time: `highlightLine(lang, line, state)` returns the
 // line's tokens and the state the next line starts in (inside a block
 // comment, a multi-line string, a fenced code block, …). That is what lets
-// the editor colour only the lines on screen and reuse the work for lines
-// that did not change, however large the file.
+// the editor colour only the lines on screen and look again only at lines
+// that changed, however large the file (`lineStarts`).
 //
 // The tokenizers are deliberately approximate — good colouring for reading
 // and light editing, not a parser. Supported: JavaScript/TypeScript, Python,
@@ -452,20 +452,52 @@ function tokenize(lang: Lang, line: string, state: string): Line {
 
 /** Lines longer than this are shown plain: colouring them costs more than it gives. */
 const MAX_LINE = 2000;
-const cache = new Map<string, Line>();
 
-/** Tokens of one line, given the state the previous line ended in. Cached. */
+/** Tokens of one line, given the state the previous line ended in. */
 export function highlightLine(lang: Lang, line: string, state: string): Line {
   if (lang === 'text' || line.length > MAX_LINE) return { tokens: [['', line]], state: line.length > MAX_LINE ? state : '' };
-  const key = `${lang}\0${state}\0${line}`;
-  let result = cache.get(key);
-  if (!result) {
-    result = tokenize(lang, line, state);
-    // Bounded: dropping everything now and then is cheaper than tracking use.
-    if (cache.size > 60_000) cache.clear();
-    cache.set(key, result);
+  return tokenize(lang, line, state);
+}
+
+/** The lines of a text and the state each of them starts in. */
+export interface Starts {
+  lang: Lang;
+  lines: string[];
+  states: string[];
+}
+
+/**
+ * The state every line starts in. Of a text that was changed, only the lines
+ * that changed are looked at, and those after them until the states are what
+ * they were: a keystroke costs the same in a short and in a long file, and
+ * nothing is kept but the states.
+ */
+export function lineStarts(lang: Lang, lines: string[], before: Starts | null): Starts {
+  const old = before?.lang === lang ? before : null;
+  const states: string[] = new Array(lines.length);
+  let i = 0;
+  let state = '';
+  if (old) {
+    const shared = Math.min(lines.length, old.lines.length);
+    while (i < shared && lines[i] === old.lines[i]) {
+      states[i] = old.states[i]!;
+      i++;
+    }
+    if (i > 0) state = i < old.states.length ? old.states[i]! : highlightLine(lang, lines[i - 1]!, states[i - 1]!).state;
   }
-  return result;
+  /** Where the lines that are the same at the end begin, and how far they moved. */
+  const shift = old ? lines.length - old.lines.length : 0;
+  let tail = lines.length;
+  if (old) while (tail > i && tail - shift > i && lines[tail - 1] === old.lines[tail - shift - 1]) tail--;
+  for (; i < lines.length; i++) {
+    if (old && i >= tail && old.states[i - shift] === state) {
+      for (; i < lines.length; i++) states[i] = old.states[i - shift]!;
+      break;
+    }
+    states[i] = state;
+    state = highlightLine(lang, lines[i]!, state).state;
+  }
+  return { lang, lines, states };
 }
 
 /** Highlight a whole text (for code blocks). */

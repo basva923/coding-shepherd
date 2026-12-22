@@ -3,7 +3,7 @@
 // here — full-text search across every transcript, and the app's few
 // destinations. It collapses to a narrow rail.
 
-import { useEffect, useMemo, useState } from 'react';
+import { memo, useEffect, useMemo, useState } from 'react';
 import { api } from '../api';
 import { groups, isNew, needLabel, needs, unread } from '../attention';
 import { costLabel, isActive, navigate, sessionPath, setPrefs, stateLabel, timeAgo, useNow, usePrefs, type Route } from '../lib';
@@ -14,7 +14,7 @@ import { Icon, IconButton, Spinner, StateDot, type IconName } from '../ui';
 import { endLive, LIVE_LABEL, muteLive, useLive } from '../voice';
 
 /** `place`: where the session runs (its project), said when the list mixes projects. */
-function SessionItem({ session, active, now, place, mixed, offline }: { session: Session; active: boolean; now: number; place?: string; mixed?: boolean; offline: boolean }) {
+const SessionItem = memo(function SessionItem({ session, active, now, place, mixed, offline }: { session: Session; active: boolean; now: number; place?: string; mixed?: boolean; offline: boolean }) {
   const cost = costLabel(session);
   // Archiving releases the agent, so a session with work in flight keeps its place.
   const archivable = !session.archived_at && !isActive(session.state);
@@ -46,7 +46,10 @@ function SessionItem({ session, active, now, place, mixed, offline }: { session:
       )}
     </div>
   );
-}
+});
+
+/** Archived sessions are listed so many at a time: there can be thousands. */
+const ARCHIVED = 100;
 
 function SearchResults({ query, onPick }: { query: string; onPick: () => void }) {
   const sessions = useStore((s) => s.sessions);
@@ -159,6 +162,7 @@ export function Nav({ route, collapsed, open, onNew, onNavigate }: Props) {
   const prefs = usePrefs();
   const [query, setQuery] = useState('');
   const [archivedOpen, setArchivedOpen] = useState<boolean | null>(null);
+  const [archivedShown, setArchivedShown] = useState(ARCHIVED);
   const now = useNow();
   const activeId = route.page === 'session' ? route.id : '';
 
@@ -353,7 +357,12 @@ export function Nav({ route, collapsed, open, onNew, onNavigate }: Props) {
                 <button type="button" className="nav-label" onClick={() => setArchivedOpen(!showArchived)} aria-expanded={showArchived}>
                   Archived <span>{archived.length}</span>
                 </button>
-                {showArchived && archived.map((session) => item(session, false))}
+                {showArchived && archived.slice(0, archivedShown).map((session) => item(session, false))}
+                {showArchived && archived.length > archivedShown && (
+                  <button type="button" className="nav-label" onClick={() => setArchivedShown(archivedShown + ARCHIVED)}>
+                    Show more <span>{archived.length - archivedShown}</span>
+                  </button>
+                )}
               </>
             )}
           </>

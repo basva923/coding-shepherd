@@ -3,13 +3,13 @@
 // copy of the visible lines drawn underneath it.
 //
 // Only the lines on screen are rendered, and highlighting works line by
-// line with cached results, so the cost of a keystroke does not grow with
-// the size of the file. A line is one row high, unless lines are wrapped:
+// line from where the text changed, so the cost of a keystroke does not grow
+// with the size of the file. A line is one row high, unless lines are wrapped:
 // then the browser wraps them, in the textarea and in the copy alike, and the
 // height of those that may not fit is measured (see ../wrap).
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { highlightLine, type Lang, type Token } from '../highlight';
+import { highlightLine, lineStarts, type Lang, type Starts, type Token } from '../highlight';
 import { cells } from '../lib';
 import { renderTokens } from '../markdown';
 import { Ruler } from '../wrap';
@@ -52,17 +52,9 @@ export function Editor({ value, language, onChange, onSave, readOnly, wrap, mark
   const [flash, setFlash] = useState(0);
 
   const lines = useMemo(() => value.split('\n'), [value]);
-  // The state each line starts in. One pass over the file, but every line
-  // that did not change is a cache hit.
-  const starts = useMemo(() => {
-    const states: string[] = new Array(lines.length);
-    let state = '';
-    for (let i = 0; i < lines.length; i++) {
-      states[i] = state;
-      state = highlightLine(language, lines[i]!, state).state;
-    }
-    return states;
-  }, [lines, language]);
+  // The state each line starts in, worked out from what it was before the last change.
+  const known = useRef<Starts | null>(null);
+  const starts = useMemo(() => (known.current = lineStarts(language, lines, known.current)).states, [lines, language]);
   // A line is at most four cells per character wide, so most need no closer look.
   const widest = useMemo(() => lines.reduce((max, line) => (line.length * 4 > max ? Math.max(max, cells(line)) : max), 0), [lines]);
 
@@ -199,8 +191,11 @@ export function Editor({ value, language, onChange, onSave, readOnly, wrap, mark
   const last = Math.min(lines.length, range.last);
   const first = Math.min(range.first, Math.max(0, last - 1));
   const heightOf = (line: number) => (tops ? topOf(line + 1) - topOf(line) : LINE);
-  const visible: { number: number; tokens: Token[] }[] = [];
-  for (let i = first; i < last; i++) visible.push({ number: i + 1, tokens: highlightLine(language, lines[i]!, starts[i]!).tokens });
+  const visible = useMemo(() => {
+    const drawn: { number: number; tokens: Token[] }[] = [];
+    for (let i = first; i < last; i++) drawn.push({ number: i + 1, tokens: highlightLine(language, lines[i]!, starts[i]!).tokens });
+    return drawn;
+  }, [first, last, language, lines, starts]);
 
   return (
     <div className={`editor ${tops ? 'editor-wrap' : ''}`} ref={scroller} onScroll={measure}>

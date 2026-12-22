@@ -75,6 +75,11 @@ here has an end-to-end test (named in brackets; `smoke` is
   questions, errors, notes; long runs of tool calls fold; a full-trace mode
   shows every stored event; what the agent is thinking streams in where it
   is thought, between the tool calls around it [session, copilot].
+- Conversations of any length: the page opens at the end and loads older
+  messages when you scroll to them ("Show earlier messages"), with what you
+  read staying in its place. It keeps what is near and lets go of the rest;
+  a step's whole output is fetched when you open it [performance, logic;
+  unit tests in `brief.rs`].
 - **Pictures the agent looks at are in the conversation**: an image file it
   reads, a screenshot a tool takes. Each is shown under the step that got
   it, without opening the step, and opens at full size with its dimensions
@@ -152,7 +157,8 @@ here has an end-to-end test (named in brackets; `smoke` is
   session), or every finished session you have read at once ("Archive all"
   in the navigation, "Archive done" on the board); busy sessions and
   results you have not read are left alone, and the notice offers **Undo**.
-  Or ask Shepherd [archive, attention].
+  Or ask Shepherd. The archived ones are at the foot of the navigation, a
+  hundred at a time [archive, attention].
 - Usage per session: context window, tokens, model calls, cost (premium
   requests, credits or dollars, as the agent reports) [session, claude].
 - Full-text search across all transcripts [layout, smoke].
@@ -346,7 +352,9 @@ here has an end-to-end test (named in brackets; `smoke` is
 ## Board
 
 - Tiles big enough to read in: two or three side by side, each most of a
-  window high, with text at the size of a conversation [board].
+  window high, with text at the size of a conversation [board]. A tile shows
+  the end of its conversation and stays there; one that is out of sight
+  rests until it is scrolled to [performance].
 - All live sessions side by side — who waits for you or failed first, then
   what is at work, then what there is to read, then what is done — each
   with its project, what it needs from you, its latest activity and a quick

@@ -1,6 +1,6 @@
 // Formatting helpers and the hash router.
 
-import { useEffect, useState, useSyncExternalStore } from 'react';
+import { type RefObject, useEffect, useState, useSyncExternalStore } from 'react';
 import type { ContextTier, Session, SessionState } from './types';
 
 export function compact(n: number): string {
@@ -51,15 +51,19 @@ export function timeAgo(ts: number, now = Date.now()): string {
   if (s < 3600) return `${Math.round(s / 60)}m`;
   if (s < 86400) return `${Math.round(s / 3600)}h`;
   if (s < 86400 * 14) return `${Math.round(s / 86400)}d`;
-  return new Date(ts).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  return dayOfYear.format(ts);
 }
+
+// Made once: a formatter costs more than what it formats, and a trace has hundreds of times.
+const timeOfDay = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' });
+const dayOfYear = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' });
 
 /** The time of day; with the date too when it was not today (imported conversations can be old). */
 export function clock(ts: number): string {
   const when = new Date(ts);
-  const time = when.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+  const time = timeOfDay.format(when);
   if (when.toDateString() === new Date().toDateString()) return time;
-  return `${when.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })} ${time}`;
+  return `${dayOfYear.format(when)} ${time}`;
 }
 
 export function shortPath(path: string, home = ''): string {
@@ -100,6 +104,27 @@ export function useNow(intervalMs = 30_000): number {
 // ---- hash router -------------------------------------------------------------------
 
 /** What a session's main area shows. */
+/** Whether a browser sees distance inside something that scrolls, not only to the window. */
+const knowsDistance = 'scrollMargin' in IntersectionObserver.prototype;
+
+/**
+ * Whether an element is on screen or close to it: from `near` pixels away
+ * until it is `far` away again, so that what is expensive is there when it is
+ * looked at and gone when it is not. With `keep` it stays, wherever it is.
+ */
+export function useNear(ref: RefObject<Element | null>, near: number, far: number, keep = false): boolean {
+  const [is, setIs] = useState(false);
+  useEffect(() => {
+    // Without distance, "far" would be "just off screen": then it stays.
+    if (!ref.current || (is && (keep || !knowsDistance))) return;
+    const margin = `${is ? far : near}px`;
+    const observer = new IntersectionObserver((entries) => setIs(entries.at(-1)!.isIntersecting), { rootMargin: margin, scrollMargin: margin } as IntersectionObserverInit);
+    observer.observe(ref.current);
+    return () => observer.disconnect();
+  }, [ref, near, far, keep, is]);
+  return is;
+}
+
 export type SessionView = 'chat' | 'files' | 'changes';
 
 /** A place in a file: what a link from a review comment points at. */
@@ -215,8 +240,13 @@ export function formatBytes(bytes: number): string {
   return `${(bytes / 1024 / 1024).toFixed(bytes < 10 * 1024 * 1024 ? 1 : 0)} MB`;
 }
 
+/** What is not one cell wide: tabs and wide characters. */
+const UNEVEN = /[\t\u1100-\uffff]/;
+
 /** Width of a line in character cells (tabs and wide characters count for more). */
 export function cells(line: string): number {
+  // Nearly every line; a file has them by the thousand, for every key that is typed.
+  if (!UNEVEN.test(line)) return line.length;
   let width = 0;
   for (let i = 0; i < line.length; i++) {
     const code = line.charCodeAt(i);

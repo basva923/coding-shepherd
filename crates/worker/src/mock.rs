@@ -15,7 +15,9 @@
 //! (reports what the session cost so far, in every unit there is: a quarter
 //! of a dollar, a premium request and one and a half credits per such turn),
 //! `recall` (the reply is what was said to it before, which is all it
-//! remembers of a conversation: what a fork of one has to remember too).
+//! remembers of a conversation: what a fork of one has to remember too),
+//! `marathon` (a thousand events in no time, most of them steps that print
+//! kilobytes: what a long conversation weighs).
 //! Pictures that come with a message are part of what it says it was told
 //! (`[with 1 image: image/png, 2048 bytes]` — "image", since `picture` is
 //! one of the words above).
@@ -575,6 +577,20 @@ impl Shared {
                     kind::TOOL_END,
                     json!({"id": id, "ok": true, "output": "Viewed image file successfully.", "images": [{"mime": "image/png", "data": picture}]}),
                 );
+            }
+        }
+        if has("marathon") {
+            // A long run in no time: a thousand events, most of them steps
+            // that print a lot, with something said now and then.
+            for leg in 1..=40 {
+                for step in 1..=12 {
+                    let id = self.next_id("call");
+                    self.persist(kind::TOOL_START, json!({"id": id, "name": "bash", "args": {"command": format!("make leg-{leg} step-{step}")}}));
+                    let output = format!("leg {leg} step {step} begins\n{}leg {leg} step {step} ends\n", "a line of what it printed on the way\n".repeat(160));
+                    self.persist(kind::TOOL_END, json!({"id": id, "ok": true, "output": output, "exit_code": 0}));
+                }
+                self.persist(kind::ASSISTANT, json!({"id": self.next_id("msg"), "text": format!("Leg {leg} of 40 is done."), "model": "mock-1"}));
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
         }
         if has("story") {

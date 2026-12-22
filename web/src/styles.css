@@ -1672,6 +1672,12 @@ a.nav-item:hover {
   gap: 10px;
   min-height: 100%;
 }
+.trace-row {
+  flex: none;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
 .note {
   align-self: center;
   max-width: 100%;
@@ -3430,15 +3436,31 @@ button.live-orb {
   font-size: 12px;
   color: var(--on-surface-variant);
 }
+/* Reversed, it scrolls from its end: the newest line stays where it is,
+   however high what is above it turns out to be. */
 .tile-trace {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
   padding: 6px 12px;
   display: flex;
+  flex-direction: column-reverse;
+  border-top: 1px solid var(--outline-variant);
+}
+.tile-rows {
+  flex: none;
+  min-width: 0;
+  /* A short one starts at the top. */
+  margin-bottom: auto;
+  display: flex;
   flex-direction: column;
   gap: 8px;
-  border-top: 1px solid var(--outline-variant);
+}
+/* What is scrolled out of a tile is not laid out nor painted: with several
+   sessions at work that is most of what a frame of the board costs. */
+.tile-rows > .trace-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 60px;
 }
 .tile-trace .msg {
   font-size: 14px;

@@ -81,6 +81,33 @@ test.describe('archive', () => {
     for (const id of [older.id, newer.id]) await api(request, 'delete', `/api/sessions/${id}`);
   });
 
+  test('years of archived sessions are listed a hundred at a time', async ({ page, request }) => {
+    const one = await startSession(request, { cwd: makeRepo('archive-many'), prompt: 'hello', title: 'Kept for later' });
+    await waitForState(request, one.id, 'idle');
+    // More than a test can make: the page is told of copies of it.
+    await page.route('**/api/bootstrap', async (route) => {
+      const response = await route.fetch();
+      const boot = await response.json();
+      const session = boot.sessions.find((s: { id: string }) => s.id === one.id);
+      const copies = Array.from({ length: 230 }, (_, i) => ({ ...session, id: `ses_${String(i).padStart(20, 'z')}`, title: `Old work ${i}`, archived_at: 1000 + i, updated_at: 1000 + i }));
+      await route.fulfill({ response, json: { ...boot, sessions: [session, ...copies] } });
+    });
+    await page.goto('/');
+    await nav(page).getByRole('button', { name: /^Archived/ }).click();
+    const old = nav(page).getByRole('link', { name: /Old work/ });
+    await expect(old).toHaveCount(100);
+    // The most recent first.
+    await expect(old.first()).toContainText('Old work 229');
+    const more = nav(page).getByRole('button', { name: /^Show more/ });
+    await expect(more).toContainText('130');
+    await more.click();
+    await expect(old).toHaveCount(200);
+    await more.click();
+    await expect(old).toHaveCount(230);
+    await expect(more).toHaveCount(0);
+    await api(request, 'delete', `/api/sessions/${one.id}`);
+  });
+
   test('Shepherd archives what you are done with', async ({ request }) => {
     const repo = makeRepo('archive-shepherd');
     const done = await startSession(request, { cwd: repo, prompt: 'hello', title: 'Shepherd tidies this' });

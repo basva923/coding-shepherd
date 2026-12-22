@@ -1029,7 +1029,8 @@ server's version.
 The UI reads and writes through a JSON API and receives pushes over one
 server-sent event stream (`live.rs`): session summaries and worker changes
 for everyone, trace events only for the sessions a stream watches
-(`POST /api/live/{stream}/watch`).
+(`POST /api/live/{stream}/watch`), without the long texts of their steps
+(see *What the page holds*).
 
 Why not a WebSocket: a WebSocket needs a connection of its own, while an
 event stream is an ordinary response on the connection the page already has
@@ -1538,8 +1539,10 @@ worktree of its repository, see below —
 The editor (`web/src/components/Editor.tsx`) is a plain textarea — typing,
 selection, undo and accessibility are the browser's — over a coloured copy
 of the visible lines only. Highlighting (`web/src/highlight.ts`) works line
-by line with a cache, so a keystroke costs the same in a 20-line and a
-20 000-line file. A line is one row high, unless lines are wrapped: the
+by line. All it keeps of a file is the state each line starts in (inside a
+comment, a string, …); after an edit it looks at the lines that changed and
+goes on until the states are what they were (`lineStarts`), so a keystroke
+costs the same in a 20-line and a 20 000-line file. A line is one row high, unless lines are wrapped: the
 browser breaks them, with the same rules in the textarea and in the copy, so
 the heights come from the browser as well. Most lines certainly fit; the others
 are measured once, together, in a hidden element (`Ruler` in `web/src/wrap.ts`),
@@ -1802,6 +1805,61 @@ Two rules keep the keyboard from doing what was not meant:
   use the generic `sans-serif`. A block still being streamed is code until
   its fence closes; drawn diagrams are kept per theme and source, so a
   trace drawn again does not lay them out again.
+
+### What the page holds
+
+A tab stays open for days, next to an editor and a build, with sessions of
+thousands of events. What it costs must follow from what is on screen, not
+from what was ever looked at:
+
+- **A trace in the page is a window, not a copy** (`web/src/trace.ts`,
+  `TracePane` in `Chat.tsx`). It opens with the last 400 events and loads
+  older ones when they are scrolled to. At the end of a trace of more than
+  1200 events, what is screens above is let go of again. Of the sessions
+  that were left, the ends of the last three stay, so that going back is
+  instant; any other is fetched again. Dropping is safe because the server
+  has everything and events have numbers.
+- **What is read stays where it is.** The pane remembers which row is at its
+  top edge and how far from it, and puts that row back after every change
+  above it: older messages, a picture, the full trace. Measuring the
+  difference in height, as it did before, only holds when nothing else
+  changes in the same moment.
+- **The text of a step comes when the step is opened.** What tools were given
+  and printed is nearly all of a trace's bytes and is folded away. So the
+  page asks for events in brief (`?brief=true`, and always over the live
+  stream): texts over 4 kB are cut to their first kilobyte and the event is
+  marked `cut` (`crates/server/src/brief.rs`). Opening the step fetches the
+  whole event and closing it lets go of it. Everyone else — the API without
+  `brief`, Shepherd's tools, the store — has whole events. The user's own
+  commands are never cut: their end is on screen.
+- **The same events give the same row objects** (`buildItems`), and rows are
+  memoised on them. A word that streams in therefore draws its own row and no
+  other. Before, every word drew the whole conversation, which on a long
+  one took several frames per word.
+- **At most one update per frame.** News of the stream is applied to the store
+  at once, and the components hear of it once per frame, however many
+  sessions talk at the same time. A tab in the background has no frames; a
+  timer stands in, so that its title and its notifications go on.
+- **The board is alive where it is seen.** A tile follows its session only
+  while it is near the screen (`useNear`), and rows scrolled out of a tile
+  are skipped by the browser (`content-visibility`). Their heights are then
+  estimates, so a tile scrolls from its end (`column-reverse`), where the
+  newest line is. The conversation itself does not use this: its reader
+  scrolls through it, and estimates would move the scroll bar.
+- **A picture is let go of** when it is thousands of pixels away, and leaves
+  its place as large as it was.
+
+`scripts/bench-web.mjs` measures it: it fills a throwaway server with 300
+sessions and 125 MB of events and reports memory, page elements and processor
+time for opening, scrolling, streaming, typing and the board. Point
+`SHEPHERD_WEB_DIR` at another build of the UI to compare.
+
+A list that only draws the rows on screen (virtual scrolling) was considered
+for the trace and not chosen: rows have no known height, find in page and
+selecting across messages would stop at the edge of the screen, and with the
+window above there are never many rows at the end, where a session is watched.
+Whoever scrolls back through a whole conversation has all of it in the page
+until they return to its end.
 
 ## Archiving
 
