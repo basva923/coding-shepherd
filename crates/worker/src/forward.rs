@@ -415,6 +415,22 @@ mod tests {
         panic!("the listener did not say how listening went");
     }
 
+    /// Have it listen on ports that were let go of just now, the first of
+    /// them at least. Not always at once: a process that another test starts
+    /// has a copy of every socket until it runs its program.
+    async fn listens(listener: &Arc<Forwarding>, said: &Mutex<Vec<Frame>>, forwards: Vec<Listen>) -> Vec<(String, String)> {
+        for _ in 0..100 {
+            said.lock().unwrap().clear();
+            listener.handle(Frame::Listen { forwards: forwards.clone() }).await;
+            let went = listening(said, forwards.len()).await;
+            if went[0].1.is_empty() {
+                return went;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the port stays in use");
+    }
+
     async fn settled(forwarding: &Forwarding) {
         for _ in 0..200 {
             if forwarding.streams() == 0 {
@@ -445,8 +461,8 @@ mod tests {
 
         let (listener, dialer, said) = pair(target);
         let local = free_port().await;
-        listener.handle(Frame::Listen { forwards: vec![Listen { id: "fwd_1".into(), port: local, label: "the program".into() }] }).await;
-        assert_eq!(listening(&said, 1).await, [("fwd_1".to_owned(), String::new())]);
+        let forwards = vec![Listen { id: "fwd_1".into(), port: local, label: "the program".into() }];
+        assert_eq!(listens(&listener, &said, forwards).await, [("fwd_1".to_owned(), String::new())]);
 
         // Several megabytes each way: many windows' worth, so the credits
         // have to keep it going, and nothing may arrive changed.
@@ -476,15 +492,19 @@ mod tests {
         listener.handle(Frame::Listen { forwards: vec![Listen { id: "fwd_1".into(), port: local, label: String::new() }] }).await;
         assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, local)).await.is_ok());
         listener.handle(Frame::Listen { forwards: Vec::new() }).await;
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, local)).await.is_err());
+        let stopped = async {
+            while TcpStream::connect((Ipv4Addr::LOCALHOST, local)).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), stopped).await.expect("it stops listening");
     }
 
     #[tokio::test]
     async fn a_port_nothing_listens_on_ends_the_connection() {
         let (listener, dialer, said) = pair(free_port().await);
         let local = free_port().await;
-        listener.handle(Frame::Listen { forwards: vec![Listen { id: "fwd_1".into(), port: local, label: String::new() }] }).await;
+        listens(&listener, &said, vec![Listen { id: "fwd_1".into(), port: local, label: String::new() }]).await;
         let mut socket = TcpStream::connect((Ipv4Addr::LOCALHOST, local)).await.unwrap();
         let mut answer = Vec::new();
         // Closed, with or without a reset: nothing ever arrives.
@@ -492,7 +512,6 @@ mod tests {
         assert!(answer.is_empty());
         settled(&listener).await;
         settled(&dialer).await;
-        drop(said);
     }
 
     #[tokio::test]
@@ -507,9 +526,8 @@ mod tests {
         assert!(first[1].1.contains("below 1024"), "{first:?}");
         // Asked again once the port is free, it listens.
         drop(taken);
-        said.lock().unwrap().clear();
-        listener.handle(Frame::Listen { forwards }).await;
-        assert_eq!(listening(&said, 2).await[0], ("fwd_taken".to_owned(), String::new()));
+        let again = listens(&listener, &said, forwards).await;
+        assert_eq!(again[0], ("fwd_taken".to_owned(), String::new()));
     }
 
     #[tokio::test]
