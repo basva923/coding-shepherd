@@ -50,6 +50,41 @@ test.describe('routines', () => {
     for (const routine of await routines(request)) if (routine.project_id === project) await api(request, 'delete', `/api/routines/${routine.id}`);
   });
 
+  test('a snapshot from before the time zone was chosen does not undo it', async ({ page, request }) => {
+    // First, while there are no routines: a new zone moves those, which is news and hides this.
+    test.skip(!zones, 'no time zone data on this machine');
+    // The page takes a snapshot when it opens and another once its stream is
+    // up. That second one is taken before the zone is stored, and arrives after.
+    let snapshots = 0;
+    let taken = () => {};
+    let arrive = () => {};
+    const isTaken = new Promise<void>((resolve) => (taken = resolve));
+    const mayArrive = new Promise<void>((resolve) => (arrive = resolve));
+    await page.route('**/api/bootstrap', async (route) => {
+      const second = ++snapshots === 2;
+      const response = await route.fetch();
+      if (second) {
+        taken();
+        await mayArrive;
+      }
+      await route.fulfill({ response });
+    });
+    await page.route('**/api/settings', async (route) => {
+      if (route.request().method() === 'PUT') await isTaken;
+      await route.continue();
+    });
+    await page.goto('/#/routines');
+    const says = page.locator('.page-inner > p.muted');
+    await expect(says).toContainText('Times are in Europe/Brussels');
+    arrive();
+    // It is older than what the page knows, so another is taken.
+    await expect.poll(() => snapshots).toBeGreaterThan(2);
+    await expect(says).toContainText('Times are in Europe/Brussels');
+    await page.unrouteAll({ behavior: 'wait' });
+    const { settings } = await api(request, 'get', '/api/settings');
+    await api(request, 'put', '/api/settings', { ...settings, timezone: '' });
+  });
+
   test('a routine is made from a prompt, a project and a schedule', async ({ page, request }) => {
     await page.goto('/#/routines');
     await expect(page.getByRole('heading', { name: 'Routines', exact: true })).toBeVisible();

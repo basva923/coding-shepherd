@@ -318,6 +318,7 @@ export async function runRoutine(id: string): Promise<Session> {
 
 /** The time zone schedules are in, after it was changed in the settings. */
 export function setTimezone(timezone: string) {
+  news++;
   set({ timezone: timezone || 'UTC' });
 }
 
@@ -648,8 +649,9 @@ setInterval(() => {
   }
 }, 10_000);
 
-/** Stream messages that change what a snapshot lists, and how many came. */
+/** Stream messages that change what a snapshot lists. */
 const LISTED = new Set(['session', 'worker', 'worker_removed', 'project', 'project_removed', 'routine', 'routine_removed', 'forwards']);
+/** How often what a snapshot lists has changed: by those, and by settings this page stored (the stream does not tell of them). */
 let news = 0;
 
 async function resync(quiet = false) {
@@ -693,6 +695,7 @@ function applyBootstrap(boot: Bootstrap) {
 
 /** Apply defaults the server just stored, without waiting for the next reload. */
 export function setDefaults(defaults: Defaults) {
+  news++;
   set({
     defaults: {
       shepherd_agent: defaults.shepherd_agent,

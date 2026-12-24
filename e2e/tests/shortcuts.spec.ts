@@ -68,6 +68,8 @@ test.describe('keyboard', () => {
     await leaveBox(page);
     const title = sessionPanel(page).getByRole('heading').first();
     const before = await title.innerText();
+    // Reading a session moves it in the list: walk from where it ends up.
+    await expect(navigation(page).locator(`a[href="#/s/${second}"]`)).not.toHaveClass(/unread/);
     // Walking looks at sessions: the focus stays out of their message boxes, so the next key is a key again.
     await page.keyboard.press('j');
     await expect(title).not.toHaveText(before);

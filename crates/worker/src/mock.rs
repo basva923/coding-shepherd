@@ -94,6 +94,8 @@ struct Shared {
     aborted: AtomicBool,
     waiting: Mutex<HashMap<String, oneshot::Sender<String>>>,
     steering: Mutex<Vec<String>>,
+    /// Turns that were asked for and have not ended.
+    asked: AtomicU64,
     /// Present for orchestrator sessions: where their tools are run, and the
     /// session id the tools act on behalf of.
     tools: Option<(Arc<dyn ToolHost>, String)>,
@@ -143,6 +145,7 @@ impl MockSession {
             aborted: AtomicBool::new(false),
             waiting: Mutex::new(HashMap::new()),
             steering: Mutex::new(Vec::new()),
+            asked: AtomicU64::new(0),
             tools,
             instructions,
         });
@@ -161,6 +164,7 @@ impl MockSession {
                     }
                 };
                 worker.waiting.lock().unwrap().clear();
+                worker.asked.fetch_sub(1, Ordering::SeqCst);
                 match finished {
                     Ok(()) => worker.emit_state(SessionState::Idle),
                     Err(message) => {
@@ -180,11 +184,18 @@ impl MockSession {
     pub async fn send(&self, id: Option<&str>, text: &str, mode: Delivery, pictures: Vec<Picture>) -> Result<(), String> {
         let text = with_pictures(text, &pictures);
         memory().entry(self.shared.native_id.clone()).or_default().said.push((id.map(str::to_owned), text.clone()));
-        match mode {
-            Delivery::Steer => self.shared.steering.lock().unwrap().push(text),
-            Delivery::Enqueue => self.queue.send(text).map_err(|_| "mock session ended".to_owned())?,
+        // Without a turn to steer it begins one, as with the real agents.
+        if mode == Delivery::Steer && self.shared.asked.load(Ordering::SeqCst) > 0 {
+            self.shared.steering.lock().unwrap().push(text);
+            return Ok(());
         }
-        Ok(())
+        self.ask(text)
+    }
+
+    /// Ask for a turn, after those that were asked for before.
+    fn ask(&self, prompt: String) -> Result<(), String> {
+        self.shared.asked.fetch_add(1, Ordering::SeqCst);
+        self.queue.send(prompt).map_err(|_| "mock session ended".to_owned())
     }
 
     pub async fn abort(&self) -> Result<(), String> {
@@ -213,7 +224,7 @@ impl MockSession {
             "usage" => note(format!("Mock usage\n\nTurns: {}\nCredits: 0", self.shared.turns.load(Ordering::Relaxed))),
             "compact" => note("Conversation compacted".into()),
             // A command that turns into a prompt for the agent.
-            "review" => self.queue.send(format!("Review the changes. {input}").trim().to_owned()).map_err(|_| "mock session ended".to_owned())?,
+            "review" => self.ask(format!("Review the changes. {input}").trim().to_owned())?,
             other => return Err(format!("/{other} is not available in this session")),
         }
         Ok(())
@@ -697,6 +708,19 @@ mod tests {
         // The checksum of the header chunk, as every PNG reader computes it.
         assert_eq!(&small[29..33], [0xbd, 0xb9, 0x76, 0x32].as_slice(), "{:x?}", &small[29..33]);
         assert!(png(1200, 800).len() > 4 * shepherd_protocol::image::PART);
+    }
+
+    #[tokio::test]
+    async fn steering_a_session_at_rest_begins_a_turn() {
+        let (sink, mut events) = mpsc::unbounded_channel();
+        let options =
+            MockOptions { session_id: "ses_m".into(), kind: SessionKind::Coding, cwd: "/".into(), auto_approve: true, long_context: false, tool_host: None };
+        let session = MockSession::open(None, options, sink);
+        for _ in 0..2 {
+            session.send(None, "hello", Delivery::Steer, Vec::new()).await.unwrap();
+            let ended = async { while !matches!(events.recv().await, Some(BackendEvent::State(SessionState::Idle, _))) {} };
+            tokio::time::timeout(Duration::from_secs(10), ended).await.expect("the turn ends");
+        }
     }
 
     #[test]

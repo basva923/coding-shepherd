@@ -21,6 +21,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- A session could stay marked as new, or show an earlier state, although you
+  had opened it: two changes to it at the same moment reached the page in the
+  wrong order.
+- Right after the time zone or the default models were set, a page could go
+  back to showing the earlier ones until it was reloaded.
 - **A worktree that is still being used is no longer removed.** Archiving or
   deleting a session removed its worktree also when another session (or you)
   was working in that folder. It now stays when anything in it changed after

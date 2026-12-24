@@ -1062,6 +1062,13 @@ The stream is an optimisation, never a requirement:
 - while the stream is down the page polls, and says so;
 - a ping every 15 seconds lets the page detect a dead stream.
 
+**A summary is told as it is, not as a change left it.** Changes to one
+session come from several sides at once: its worker's events, a page that
+says it was read. Each is followed by `Hub::share`, which reads the row
+again and hands it to the browsers and the database under one lock, so the
+last thing told is the latest. Were each change to tell its own copy, a page
+could end with the older of two, and nothing would correct it.
+
 Trade-off: over plain HTTP/1.1 (no TLS) browsers allow six connections per
 site and each tab holds one. Real deployments are behind HTTPS.
 

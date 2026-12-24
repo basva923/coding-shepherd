@@ -215,6 +215,9 @@ pub struct Hub {
     pub db: Db,
     pub identity: Identity,
     sessions: RwLock<HashMap<String, SessionRow>>,
+    /// Held while a session is told of and handed to the database (see
+    /// [`Hub::share`]).
+    sharing: Mutex<()>,
     workers: RwLock<HashMap<String, WorkerEntry>>,
     projects: RwLock<HashMap<String, ProjectRow>>,
     ui: broadcast::Sender<UiMsg>,
@@ -248,6 +251,7 @@ impl Hub {
             db,
             identity,
             sessions: RwLock::new(sessions.into_iter().map(|s| (s.id.clone(), s)).collect()),
+            sharing: Mutex::new(()),
             workers: RwLock::new(workers.into_iter().map(|row| (row.id.clone(), WorkerEntry { row, conn: None, chatter: (0, 0) })).collect()),
             projects: RwLock::new(projects.into_iter().map(|p| (p.id.clone(), p)).collect()),
             ui,
@@ -284,6 +288,17 @@ impl Hub {
     fn publish(&self, session: Option<&str>, message: Value, detail: Option<Detail>) {
         // No receivers is not an error: nobody has the UI open.
         let _ = self.ui.send(UiMsg { session: session.map(Arc::from), json: Arc::from(message.to_string()), detail: detail.map(Arc::new) });
+    }
+
+    /// Tell every browser how a session is now, and store that, after it was
+    /// changed. Not how the change left it: two changes at once (a turn ends
+    /// while a page says it was read) would be told in either order, and a
+    /// page that heard of the older one last would show it for good.
+    fn share(&self, session_id: &str) {
+        let _in_order = self.sharing.lock().unwrap();
+        let Some(session) = self.session(session_id) else { return };
+        self.publish_session(&session);
+        self.db.write_behind(move |c| store::session_upsert(c, &session), |_| {});
     }
 
     fn publish_session(&self, session: &SessionRow) {
@@ -914,7 +929,37 @@ impl Hub {
 
         let message = json!({"t": "events", "session_id": session_id, "events": crate::brief::brief_all(&fresh)});
         self.publish(Some(session_id), message, Some(Detail::Events(fresh.clone())));
-        self.publish_session(&snapshot);
+        // Durable first, then acknowledged.
+        let ack = self
+            .workers
+            .read()
+            .unwrap()
+            .get(worker_id)
+            .and_then(|w| w.conn.as_ref())
+            .map(|c| (c.tx.clone(), ToWorker::Ack { session_id: session_id.to_owned(), seq: snapshot.last_seq }));
+        let owned_id = session_id.to_owned();
+        let spent = ledger.into_entries();
+        {
+            // As in `share`, but stored together with the events.
+            let _in_order = self.sharing.lock().unwrap();
+            let session = self.session(session_id).unwrap_or_else(|| snapshot.clone());
+            self.publish_session(&session);
+            self.db.write_behind(
+                move |c| {
+                    store::events_insert(c, &owned_id, &fresh)?;
+                    store::image_parts_insert(c, &owned_id, &pictures)?;
+                    store::spend_add(c, &spent)?;
+                    store::session_upsert(c, &session)
+                },
+                move |result| match (result, ack) {
+                    (Ok(()), Some((tx, message))) => {
+                        let _ = tx.send(message);
+                    }
+                    (Err(e), _) => shepherd_protocol::error!("could not store events: {e}"),
+                    _ => {}
+                },
+            );
+        }
 
         if let Some((state, seq)) = became {
             self.changed.notify_waiters();
@@ -929,32 +974,6 @@ impl Hub {
                 self.compact_if_large(&snapshot);
             }
         }
-
-        // Durable first, then acknowledged.
-        let ack = self
-            .workers
-            .read()
-            .unwrap()
-            .get(worker_id)
-            .and_then(|w| w.conn.as_ref())
-            .map(|c| (c.tx.clone(), ToWorker::Ack { session_id: session_id.to_owned(), seq: snapshot.last_seq }));
-        let owned_id = session_id.to_owned();
-        let spent = ledger.into_entries();
-        self.db.write_behind(
-            move |c| {
-                store::events_insert(c, &owned_id, &fresh)?;
-                store::image_parts_insert(c, &owned_id, &pictures)?;
-                store::spend_add(c, &spent)?;
-                store::session_upsert(c, &snapshot)
-            },
-            move |result| match (result, ack) {
-                (Ok(()), Some((tx, message))) => {
-                    let _ = tx.send(message);
-                }
-                (Err(e), _) => shepherd_protocol::error!("could not store events: {e}"),
-                _ => {}
-            },
-        );
     }
 
     // ---- sessions: queries ----------------------------------------------------
@@ -1037,9 +1056,7 @@ impl Hub {
             change(session);
             session.clone()
         };
-        let stored = snapshot.clone();
-        self.db.write_behind(move |c| store::session_upsert(c, &stored), |_| {});
-        self.publish_session(&snapshot);
+        self.share(id);
         Ok(snapshot)
     }
 
@@ -1056,9 +1073,7 @@ impl Hub {
             if session.kind == SessionKind::Orchestrator && session.archived_at.is_some() {
                 let _ = self.send_to_worker(&session.worker_id, ToWorker::Close { session_id: session.id.clone(), delete: false });
             }
-            let stored = session.clone();
-            self.db.write_behind(move |c| store::session_upsert(c, &stored), |_| {});
-            self.publish_session(&session);
+            self.share(&session.id);
         }
     }
 
@@ -2119,6 +2134,33 @@ pub fn check_offered(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn changes_made_at_once_are_told_and_stored_in_order() {
+        let dir = std::env::temp_dir().join(format!("shepherd-hub-test-{}", enc::random_b32(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let hub = Hub::open(Db::open(&dir.join("shepherd.db")).unwrap(), Identity::generate()).await.unwrap();
+        let session = blank_session();
+        let id = session.id.clone();
+        hub.sessions.write().unwrap().insert(id.clone(), session);
+        let mut told = hub.subscribe();
+        // The end of a turn and the page that read it, say: from several threads.
+        std::thread::scope(|threads| {
+            for _ in 0..4 {
+                threads.spawn(|| (0..500).for_each(|_| drop(hub.update_session(&id, |s| s.read_seq += 1))));
+            }
+        });
+        let mut last = 0;
+        while let Ok(message) = told.try_recv() {
+            let read = serde_json::from_str::<Value>(&message.json).unwrap()["session"]["read_seq"].as_u64().unwrap();
+            assert!(read >= last, "a page was told {read} after {last}");
+            last = read;
+        }
+        assert_eq!(last, 2000);
+        hub.db.flush().await;
+        assert_eq!(hub.db.read(store::session_all).await.unwrap()[0].read_seq, 2000);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     pub(crate) fn blank_session() -> SessionRow {
         SessionRow {
