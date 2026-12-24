@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **The file editor saves by itself**: a second after you stop typing, and at
+  once when you go to another file or view. When the agent changed or deleted
+  the file meanwhile, nothing is overwritten and you choose, as before. A
+  save that fails is shown until it succeeds.
+
 ### Fixed
 
 - **A worktree that is still being used is no longer removed.** Archiving or

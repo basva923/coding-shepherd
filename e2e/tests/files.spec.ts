@@ -117,9 +117,58 @@ test.describe('files', () => {
     await page.keyboard.type('greet("x");');
     await page.keyboard.press('Enter');
     await page.keyboard.type('done();');
-    await save.click();
+    await page.keyboard.press('Control+s');
     await expect(save).toBeDisabled();
     expect(fs.readFileSync(path.join(repo, 'src/app.ts'), 'utf8')).toContain('if (answer) {\n  greet("x");\n  done();');
+  });
+
+  test('what is typed is saved by itself, and typing goes on meanwhile', async ({ page }) => {
+    const file = path.join(repo, 'src/main.rs');
+    const onDisk = () => fs.readFileSync(file, 'utf8');
+    await openFile(page, 'src', 'main.rs');
+    await editor(page).click();
+    await page.keyboard.press('Control+End');
+
+    // Typed while the save is under way: not lost, and saved after it.
+    let release = () => {};
+    const held = new Promise<void>((resolve) => (release = resolve));
+    let saves = 0;
+    await page.route('**/files/text?*', async (route) => {
+      if (route.request().method() === 'PUT' && ++saves === 1) await held;
+      await route.continue();
+    });
+    await page.keyboard.type('// one');
+    await expect.poll(() => saves).toBe(1);
+    await page.keyboard.type(' two');
+    release();
+    await expect.poll(onDisk).toBe(`${FILES['src/main.rs']}// one two`);
+    await expect(page.getByTitle('Unsaved changes')).toHaveCount(0);
+    expect(saves).toBe(2);
+    await expect(editor(page)).toBeFocused();
+
+    // A save that fails says so, and the next one makes up for it.
+    await page.unroute('**/files/text?*');
+    await page.route('**/files/text?*', (route) => (route.request().method() === 'PUT' ? route.abort() : route.continue()));
+    await page.keyboard.type(' three');
+    await expect(page.getByText('Your changes are not saved')).toBeVisible();
+    await expect(page.getByTitle('Unsaved changes')).toBeVisible();
+    await page.unroute('**/files/text?*');
+    await page.getByRole('button', { name: 'Try again' }).click();
+    await expect(page.getByText('Your changes are not saved')).toHaveCount(0);
+    expect(onDisk()).toBe(`${FILES['src/main.rs']}// one two three`);
+  });
+
+  test('a file that was deleted is not brought back by itself', async ({ page }) => {
+    const file = path.join(repo, 'gone.txt');
+    fs.writeFileSync(file, 'here\n');
+    await tree(page).getByRole('button', { name: 'Refresh' }).click();
+    await openFile(page, 'gone.txt');
+    await expect(editor(page)).toHaveValue('here\n');
+    fs.unlinkSync(file);
+    await editor(page).click();
+    await page.keyboard.type('mine ');
+    await expect(page.getByText('This file changed on disk since you opened it')).toBeVisible();
+    expect(fs.existsSync(file)).toBe(false);
   });
 
   test('saving over a file that changed on disk asks first', async ({ page }) => {
@@ -132,7 +181,6 @@ test.describe('files', () => {
     await editor(page).click();
     await page.keyboard.press('Control+End');
     await page.keyboard.type('mine: true\n');
-    await page.keyboard.press('Control+s');
     await expect(page.getByText('This file changed on disk since you opened it')).toBeVisible();
     expect(fs.readFileSync(file, 'utf8')).toBe('server:\n  port: 9090\n');
     await page.getByRole('button', { name: 'overwrite it with yours' }).click();
@@ -149,17 +197,32 @@ test.describe('files', () => {
     await expect(editor(page)).toHaveValue('theirs: true\n');
   });
 
-  test('switching files with unsaved changes asks first', async ({ page }) => {
+  test('switching files saves the one that is left, and asks when it cannot', async ({ page }) => {
+    const file = path.join(repo, 'data.csv');
     await openFile(page, 'data.csv');
     await editor(page).click();
+    await page.keyboard.press('Control+Home');
     await page.keyboard.type('zzz');
-    page.once('dialog', (dialog) => dialog.dismiss());
     await openFile(page, 'notes.md');
+    await expect(page.locator('.viewer-path')).toContainText('notes.md');
+    expect(fs.readFileSync(file, 'utf8')).toBe(`zzz${FILES['data.csv']}`);
+
+    // Somebody else changed it: nothing is overwritten or dropped unasked.
+    await openFile(page, 'data.csv');
+    await expect(editor(page)).toHaveValue(/^zzzid/);
+    fs.writeFileSync(file, FILES['data.csv']!);
+    fs.utimesSync(file, new Date(), new Date(Date.now() + 5000));
+    await editor(page).click();
+    await page.keyboard.type('yyy');
+    // Asked once the save was refused, so a moment after the click.
+    const asked = page.waitForEvent('dialog').then((dialog) => dialog.dismiss());
+    await openFile(page, 'notes.md');
+    await asked;
     await expect(page.locator('.viewer-path')).toContainText('data.csv');
     page.once('dialog', (dialog) => dialog.accept());
     await openFile(page, 'notes.md');
     await expect(page.locator('.viewer-path')).toContainText('notes.md');
-    expect(fs.readFileSync(path.join(repo, 'data.csv'), 'utf8')).toBe(FILES['data.csv']);
+    expect(fs.readFileSync(file, 'utf8')).toBe(FILES['data.csv']);
   });
 
   test('markdown has a rendered preview', async ({ page }) => {
@@ -284,6 +347,8 @@ test.describe('files', () => {
     await expect(page.locator('.composer')).toBeVisible();
     await page.getByRole('tab', { name: 'Files' }).click();
     await expect(editor(page)).toHaveValue(/3,Grace,100$/);
-    await expect(page.getByTitle('Unsaved changes')).toBeVisible();
+    // Leaving the view saved it, without waiting for a pause in the typing.
+    await expect(page.getByTitle('Unsaved changes')).toHaveCount(0);
+    expect(fs.readFileSync(path.join(repo, 'data.csv'), 'utf8')).toMatch(/3,Grace,100$/);
   });
 });

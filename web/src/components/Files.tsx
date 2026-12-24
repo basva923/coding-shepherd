@@ -5,40 +5,30 @@
 // selected file — text in the editor (with a rendered preview for
 // Markdown), images as pictures. Big and binary files are not opened, only
 // offered for download. Files can be uploaded (button or drag and drop),
-// created, saved and deleted.
+// created and deleted; what is typed is saved by itself (see ../openfile).
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ApiError, api, errorMessage } from '../api';
+import { api, errorMessage } from '../api';
 import { languageOf } from '../highlight';
 import { formatBytes, pictureType, setPrefs, usePrefs, type FileTarget } from '../lib';
 import { FileFolder, FileLinks, FileWorktree, Markdown } from '../markdown';
+import { openFileOf, useOpenFile } from '../openfile';
 import { commentsIn, removeComment, saveComment, useReview } from '../review';
 import { attempt, notify } from '../store';
 import type { FsEntry, FsListing, Session } from '../types';
 import { Banner, Button, Dialog, Empty, Field, Icon, IconButton, Spinner } from '../ui';
-import { useWorktrees, worktreeQuery } from '../worktrees';
+import { useWorktrees } from '../worktrees';
 import { Editor } from './Editor';
 import { Picture } from './Picture';
 import { CommentBox, ReviewButton } from './Review';
 import { WorktreePicker } from './Worktrees';
 
-/** Pictures larger than this are offered for download instead of shown. */
-const MAX_IMAGE = 12 * 1024 * 1024;
-
 const parentOf = (path: string) => (path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '');
 const join = (dir: string, name: string) => (dir ? `${dir}/${name}` : name);
-
-/** The file open in the viewer. */
-type Doc =
-  | { kind: 'loading'; path: string }
-  | { kind: 'text'; path: string; text: string; saved: string; mtime: number }
-  | { kind: 'image'; path: string; type: string; mtime: number }
-  | { kind: 'closed'; path: string; reason: string };
 
 /** What the browser remembers per session and worktree while the app is open. */
 interface Memory {
   expanded: Set<string>;
-  doc: Doc | null;
   /** Where uploads and new files go: the folder last clicked. */
   folder: string;
 }
@@ -47,7 +37,7 @@ function memoryOf(sessionId: string, worktree: string): Memory {
   const key = `${sessionId}\n${worktree}`;
   let memory = memories.get(key);
   if (!memory) {
-    memory = { expanded: new Set(), doc: null, folder: '' };
+    memory = { expanded: new Set(), folder: '' };
     memories.set(key, memory);
   }
   return memory;
@@ -94,21 +84,18 @@ export function Files(props: Props) {
   // Listed anew when the agent finished a turn: it may have made a worktree.
   const { list, chosen } = useWorktrees(session.id, `${online} ${session.state === 'idle'}`);
   // Another worktree is other files: nothing of the one shown before applies.
-  return <Tree key={chosen} {...props} worktree={chosen} trees={<WorktreePicker sessionId={session.id} list={list} chosen={chosen} />} />;
+  return <Tree key={`${session.id}\n${chosen}`} {...props} worktree={chosen} trees={<WorktreePicker sessionId={session.id} list={list} chosen={chosen} />} />;
 }
 
 /** The files of one working copy: `worktree` is its folder, or empty for the session's own. */
 function Tree({ session, online, target, worktree, trees }: Props & { worktree: string; trees: React.ReactNode }) {
   const memory = memoryOf(session.id, worktree);
-  const base = `/api/sessions/${session.id}/files`;
-  /** The address of a file, or of what else there is to ask about one (`/text`, `/raw`). */
-  const url = useCallback((path: string, what = '') => `${base}${what}?path=${encodeURIComponent(path)}${worktreeQuery(worktree, '&')}`, [base, worktree]);
+  const file = openFileOf(session.id, worktree);
+  const { doc, conflict, problem } = useOpenFile(file);
+  const { url } = file;
   const [listings, setListings] = useState<Record<string, FsListing | { error: string } | undefined>>({});
   const [expanded, setExpanded] = useState(memory.expanded);
   const [folder, setFolder] = useState(memory.folder);
-  const [doc, setDocState] = useState<Doc | null>(memory.doc);
-  const [conflict, setConflict] = useState(false);
-  const [saving, setSaving] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [dropping, setDropping] = useState(false);
   const [creating, setCreating] = useState(false);
@@ -119,16 +106,6 @@ function Tree({ session, online, target, worktree, trees }: Props & { worktree: 
   const comments = commentsIn(useReview(session.id), worktree);
   const { wrapLines } = usePrefs();
   const picker = useRef<HTMLInputElement>(null);
-  const docRef = useRef(doc);
-  docRef.current = doc;
-
-  const setDoc = useCallback(
-    (next: Doc | null) => {
-      memory.doc = next;
-      setDocState(next);
-    },
-    [memory],
-  );
 
   const loadDir = useCallback(
     async (path: string) => {
@@ -147,47 +124,39 @@ function Tree({ session, online, target, worktree, trees }: Props & { worktree: 
     for (const path of memory.expanded) void loadDir(path);
   }, [loadDir, memory]);
 
-  const dirty = doc?.kind === 'text' && doc.text !== doc.saved;
+  const dirty = file.dirty;
 
   const open = useCallback(
-    async (path: string, entry?: FsEntry) => {
-      setConflict(false);
+    (path: string, entry?: FsEntry) => {
       setPreview(false);
       setCommenting(null);
-      const type = pictureType(path);
-      if (type) {
-        // The picture fetches itself; it is another one when the file changed.
-        if (entry && entry.size > MAX_IMAGE) return setDoc({ kind: 'closed', path, reason: `This picture is too large to show here (${formatBytes(entry.size)}).` });
-        return setDoc({ kind: 'image', path, type, mtime: entry?.mtime ?? Date.now() });
-      }
-      setDoc({ kind: 'loading', path });
-      try {
-        const file = await api.get<{ text: string; mtime: number }>(url(path, '/text'));
-        if (docRef.current?.path === path) setDoc({ kind: 'text', path, text: file.text, saved: file.text, mtime: file.mtime });
-      } catch (error) {
-        if (docRef.current?.path !== path) return;
-        const status = error instanceof ApiError ? error.status : 0;
-        const reason = status === 413 ? 'This file is too large to open here.' : status === 415 ? 'This is a binary file.' : errorMessage(error);
-        setDoc({ kind: 'closed', path, reason });
-      }
+      return file.open(path, entry);
     },
-    [url, setDoc],
+    [file],
   );
 
-  const select = (path: string, entry: FsEntry) => {
-    if (dirty && !confirm(`Discard the unsaved changes to ${doc.path}?`)) return;
-    void open(path, entry);
+  /** Before another file is shown: this one is saved, or what cannot be saved may go. */
+  const leave = useCallback(async () => (await file.settle()) || confirm(`Discard the unsaved changes to ${file.now().doc?.path}?`), [file]);
+
+  const select = async (path: string, entry: FsEntry) => {
+    if (await leave()) void open(path, entry);
   };
+
+  // Leaving the view does not wait for the pause in the typing.
+  useEffect(() => () => void file.settle(), [file]);
+
+  // What could not be saved while the worker was away is saved when it is back.
+  useEffect(() => {
+    if (online) file.saveSoon();
+  }, [online, file]);
 
   // First visit, another session, or the agent finished a turn: look again.
   const idle = session.state === 'idle';
   useEffect(() => {
     if (!online) return;
     refresh();
-    const current = docRef.current;
-    if (current?.kind === 'text' && current.text === current.saved) void open(current.path);
-    if (current?.kind === 'image') void open(current.path);
-  }, [session.id, idle, online, refresh, open]);
+    void file.refresh();
+  }, [idle, online, refresh, file]);
 
   // A link to a file (and line) — from a review, or from what the agent wrote.
   const targetPath = target?.path ?? '';
@@ -197,14 +166,17 @@ function Tree({ session, online, target, worktree, trees }: Props & { worktree: 
     const show = () => {
       if (targetLine > 0) setReveal({ line: targetLine, nonce: Date.now() });
     };
-    const current = docRef.current;
+    const current = file.now().doc;
     if (current?.path === targetPath && current.kind === 'text') {
       show();
       return;
     }
-    // Unsaved work in another file is not thrown away for a link.
-    if (current?.kind === 'text' && current.text !== current.saved && !confirm(`Discard the unsaved changes to ${current.path}?`)) return;
-    void open(targetPath).then(show);
+    let stale = false;
+    void leave().then(async (left) => {
+      if (!left || stale) return;
+      await open(targetPath);
+      show();
+    });
     // Show where the file is in the tree.
     const next = new Set(memory.expanded);
     for (let dir = parentOf(targetPath); dir; dir = parentOf(dir)) {
@@ -213,7 +185,10 @@ function Tree({ session, online, target, worktree, trees }: Props & { worktree: 
     }
     memory.expanded = next;
     setExpanded(next);
-  }, [targetPath, targetLine, online, open, loadDir, memory]);
+    return () => {
+      stale = true;
+    };
+  }, [targetPath, targetLine, online, open, leave, file, loadDir, memory]);
 
   const toggle = (path: string) => {
     const next = new Set(expanded);
@@ -228,29 +203,11 @@ function Tree({ session, online, target, worktree, trees }: Props & { worktree: 
     setFolder(path);
   };
 
-  const save = async (overwrite = false) => {
-    const current = docRef.current;
-    if (current?.kind !== 'text' || saving) return;
-    setSaving(true);
-    try {
-      const written = await api.put<{ mtime: number }>(url(current.path, '/text'), { text: current.text, mtime: overwrite ? undefined : current.mtime });
-      setConflict(false);
-      // Keep whatever was typed while the save was under way.
-      const latest = docRef.current;
-      if (latest?.kind === 'text' && latest.path === current.path) setDoc({ ...latest, saved: current.text, mtime: written.mtime });
-    } catch (error) {
-      if (error instanceof ApiError && error.status === 409) setConflict(true);
-      else notify('error', errorMessage(error));
-    } finally {
-      setSaving(false);
-    }
-  };
-
   const upload = async (files: FileList | File[]) => {
     setUploading(true);
     let done = 0;
-    for (const file of Array.from(files)) {
-      const uploaded = await attempt(() => api.upload(url(join(folder, file.name), '/raw'), file));
+    for (const one of Array.from(files)) {
+      const uploaded = await attempt(() => api.upload(url(join(folder, one.name), '/raw'), one));
       if (uploaded) done++;
     }
     setUploading(false);
@@ -259,6 +216,7 @@ function Tree({ session, online, target, worktree, trees }: Props & { worktree: 
   };
 
   const create = async (path: string) => {
+    if (!(await leave())) return;
     const created = await attempt(() => api.put(url(path, '/text'), { text: '' }));
     if (!created) return;
     setCreating(false);
@@ -273,10 +231,9 @@ function Tree({ session, online, target, worktree, trees }: Props & { worktree: 
 
   const remove = async () => {
     if (!doc || !confirm(`Delete ${doc.path}? This cannot be undone.`)) return;
-    const removed = await attempt(() => api.delete(url(doc.path)));
-    if (!removed) return;
-    void loadDir(parentOf(doc.path));
-    setDoc(null);
+    const { path } = doc;
+    await attempt(() => file.remove());
+    void loadDir(parentOf(path));
   };
 
   const rows = (path: string, depth: number): React.ReactNode => {
@@ -296,7 +253,7 @@ function Tree({ session, online, target, worktree, trees }: Props & { worktree: 
                 style={{ paddingLeft: 8 + depth * 14 }}
                 title={entry.dir ? full : `${full} · ${formatBytes(entry.size)}`}
                 aria-expanded={entry.dir ? isOpen : undefined}
-                onClick={() => (entry.dir ? toggle(full) : select(full, entry))}
+                onClick={() => (entry.dir ? toggle(full) : void select(full, entry))}
               >
                 <span className={`tree-caret ${isOpen ? 'open' : ''}`}>{entry.dir && <Icon name="chevron" size={14} />}</span>
                 <Icon name={entry.dir ? 'folder' : pictureType(entry.name) ? 'image' : 'file'} size={16} />
@@ -402,7 +359,7 @@ function Tree({ session, online, target, worktree, trees }: Props & { worktree: 
               {markdown && <IconButton icon="eye" label={preview ? 'Edit' : 'Preview'} active={preview} onClick={() => setPreview(!preview)} />}
               {doc.kind === 'text' && !preview && <IconButton icon="wrap" label="Wrap long lines" active={wrapLines} onClick={() => setPrefs({ wrapLines: !wrapLines })} />}
               {doc.kind === 'text' && (
-                <Button variant={dirty ? 'filled' : 'text'} icon="save" busy={saving} disabled={!dirty || !online} onClick={() => void save()} title="Save (Ctrl+S)">
+                <Button variant="text" icon="save" disabled={!dirty || !online} onClick={() => void file.save()} title="Save now (Ctrl+S); it is also done by itself">
                   Save
                 </Button>
               )}
@@ -419,10 +376,20 @@ function Tree({ session, online, target, worktree, trees }: Props & { worktree: 
                     Load the new version
                   </button>{' '}
                   or{' '}
-                  <button type="button" className="link" onClick={() => void save(true)}>
+                  <button type="button" className="link" onClick={() => void file.save(true)}>
                     overwrite it with yours
                   </button>
                   .
+                </Banner>
+              )}
+              {problem && (
+                <Banner kind="warn">
+                  Your changes are not saved: {problem}{' '}
+                  {online && (
+                    <button type="button" className="link" onClick={() => void file.save()}>
+                      Try again
+                    </button>
+                  )}
                 </Banner>
               )}
               {doc.kind === 'loading' && (
@@ -459,8 +426,8 @@ function Tree({ session, online, target, worktree, trees }: Props & { worktree: 
                   <Editor
                     value={doc.text}
                     language={languageOf(doc.path)}
-                    onChange={(text) => setDoc({ ...doc, text })}
-                    onSave={() => void save()}
+                    onChange={(text) => file.edit(text)}
+                    onSave={() => void file.save()}
                     readOnly={!online}
                     wrap={wrapLines}
                     marks={marks}

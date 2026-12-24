@@ -306,7 +306,6 @@ test.describe('another worktree of the repository', () => {
     const editor = page.getByRole('textbox', { name: 'File contents' });
     await expect(editor).toHaveValue('committed on the branch\n');
     await editor.fill('changed from the page\n');
-    await page.getByRole('button', { name: 'Save' }).click();
     await expect.poll(() => fs.readFileSync(path.join(feature, 'feature.txt'), 'utf8')).toBe('changed from the page\n');
     expect(fs.existsSync(path.join(session.cwd, 'feature.txt'))).toBe(false);
 

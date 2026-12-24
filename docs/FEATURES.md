@@ -268,8 +268,13 @@ here has an end-to-end test (named in brackets; `smoke` is
 - Edit text files with syntax colours for JavaScript/TypeScript, Python,
   Rust, JSON, YAML, Markdown and CSV; Markdown has a rendered preview
   [files].
-- Save with Ctrl+S; a file that changed on disk since it was opened is not
-  overwritten without asking [files, smoke].
+- What is typed is saved by itself, a second after the last keystroke and at
+  once when another file or view is opened; Ctrl+S saves right away. A dot
+  shows what is not saved yet, and a save that failed says why until one
+  succeeds [files].
+- A file that changed on disk since it was opened, or was deleted, is not
+  overwritten or brought back without asking [files, smoke, unit tests in
+  `fs.rs`].
 - Pictures (PNG, JPEG, GIF, WebP, AVIF, BMP, ICO, SVG) are shown, with
   their dimensions and size, and open at their own size [files, pictures].
 - Markdown follows the usual line rule, in previews and agent answers alike:

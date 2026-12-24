@@ -1531,7 +1531,20 @@ worktree of its repository, see below —
   nothing planted in the repository can redirect the write.
 - The editor opens text up to 1 MB. Larger and binary files are only offered
   for download. A save carries the modification time the edit was based on
-  and is refused if the file changed since (the agent may be editing too).
+  and is refused if the file changed or was deleted since (the agent may be
+  editing too).
+- The editor saves by itself, after a second without typing. There is no
+  setting for it and no separate draft: the file on disk is what the agent
+  sees, and a draft it does not know of is how the two get out of step. The
+  open file and its saving live outside the component
+  (`web/src/openfile.ts`), because a save outlasts the view that started it:
+  one that ends after the person left and came back must still set the
+  version the next save is based on. Saves go one at a time for the same
+  reason. After a refusal nothing is saved until the person chose; after
+  another failure the next edit, the worker's return or "Try again" does it.
+  A page that is closed with something unsaved asks first.
+- When a turn ends the open file is read again, and replaced only if it is
+  another version and nothing was typed: the cursor stays where it was.
 - Downloads are always `application/octet-stream` attachments under a
   `sandbox` policy; previews are built in the page from the bytes. A file
   from a repository can therefore never run as a page of this origin.

@@ -194,9 +194,8 @@ impl Root {
 
     async fn finish(&self, part: &Path, dest: &Path, relative: &str, expect_mtime: Option<i64>) -> Result<i64, String> {
         let existing = tokio::fs::metadata(dest).await.ok();
-        if let (Some(expected), Some(meta)) = (expect_mtime, existing.as_ref())
-            && mtime_ms(meta) != expected
-        {
+        // A file that is gone changed too: saving an edit must not bring it back.
+        if expect_mtime.is_some() && expect_mtime != existing.as_ref().map(mtime_ms) {
             return Err(format!("{relative} changed on disk since it was opened"));
         }
         // An edited file keeps its permissions (think executable scripts).
@@ -363,6 +362,10 @@ mod tests {
         );
         root.write(&staging, "docs/notes/a.md", "up4", 0, &enc::b64(b"mine"), true, Some(written.mtime)).await.unwrap();
         assert_eq!(std::fs::read_to_string(dir.join("docs/notes/a.md")).unwrap(), "mine");
+
+        // So is saving over one that was deleted since: it does not come back.
+        let gone = root.write(&staging, "docs/notes/gone.md", "up5", 0, &enc::b64(b"mine"), true, Some(written.mtime)).await;
+        assert!(gone.unwrap_err().contains("changed on disk") && !dir.join("docs/notes/gone.md").exists());
 
         // Deleting: files only, and a link is removed, not its target.
         assert!(root.delete("src").await.is_err());
