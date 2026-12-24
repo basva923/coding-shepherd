@@ -471,6 +471,14 @@ const SCHEMA: &[&str] = &[
         UNIQUE (to_kind, to_id, local_port)
     );
     ",
+    // v12: what the runs of a routine work with: the agent, its model,
+    // reasoning effort and context window. Empty: the owner's default.
+    "
+    ALTER TABLE routines ADD COLUMN agent TEXT NOT NULL DEFAULT '';
+    ALTER TABLE routines ADD COLUMN model TEXT NOT NULL DEFAULT '';
+    ALTER TABLE routines ADD COLUMN effort TEXT NOT NULL DEFAULT '';
+    ALTER TABLE routines ADD COLUMN context_tier TEXT NOT NULL DEFAULT '';
+    ",
 ];
 
 pub struct Db {

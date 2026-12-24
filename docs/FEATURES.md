@@ -454,6 +454,11 @@ here has an end-to-end test (named in brackets; `smoke` is
   nine o'clock stays nine o'clock when the clocks change. A time the clocks
   skip runs that much later; a time they show twice runs once
   [routines, smoke, unit tests in `cron.rs` and `tz.rs`].
+- A routine with a project can have an agent, model, reasoning effort and
+  context window of its own; the dialog offers what the project's worker has
+  and says what your defaults come to. What the worker does not offer is
+  refused when it is saved, and a run does not start, with the reason, when
+  it is no longer offered [routines, smoke, unit test in `routines.rs`].
 - A run is an ordinary session, named after its routine and marked as its
   run; its first message says it came from a routine. The Routines page
   shows each routine's next run, its latest runs and what the last one came

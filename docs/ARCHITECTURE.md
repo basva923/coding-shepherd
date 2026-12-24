@@ -870,9 +870,17 @@ every hour, the first of the month. Without one it waits to be used.
   is saved (`SHEPHERD_ROUTINE_MIN_MINUTES`): every run is a session that
   costs something and stays in the lists.
 - **A run works unattended.** It approves its own tool requests, starts with
-  the owner's default agent, model and effort as they are when it runs, and
-  is named after its routine, so its runs are told apart by when they ran.
+  the agent, model, effort and context window chosen for the routine (each
+  empty: the owner's default as it is when it runs), and is named after its routine, so its runs are told apart by when they ran.
   With "own worktree" each run gets a branch and checkout of its own.
+- **What was chosen for a routine is what runs, or nothing does.** A default
+  from Settings gives way where a worker's agent does not offer it; a choice
+  for one routine does not. Nobody is there to notice that something else,
+  and maybe something dearer, ran instead. `hub::check_offered` decides, the
+  same for Shepherd's `start_session`; it is asked when a routine is saved
+  while its worker is online, and again at every run. The four go together:
+  another agent or model drops the levels and windows of the one before
+  (`routines::choose`), and a routine without a project has none.
 - **Schedules are cron, read in the owner's time zone** (`cron.rs`). Five
   fields, because that is what people who schedule things can already write
   and read; the UI offers the common ones and shows the next runs of

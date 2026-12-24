@@ -38,6 +38,11 @@ export interface Routine {
   schedule: string;
   /** Empty: no project, which a routine without a schedule may be. */
   project_id: string;
+  /** What its runs work with; each '' = your default when it runs. */
+  agent: string;
+  model: string;
+  effort: string;
+  context_tier: string;
   /** Each run works in a git worktree of its own. */
   worktree: boolean;
   enabled: boolean;

@@ -32,7 +32,7 @@
 use crate::app::app;
 use crate::cron::{Schedule, local_time};
 use crate::http::{Api, ApiError, body, param, to_json};
-use crate::hub::NewSession;
+use crate::hub::{NewSession, check_choice, check_offered};
 use crate::store::{self, RoutineRow, SessionRow};
 use crate::tz::Zone;
 use salvo::prelude::*;
@@ -108,6 +108,11 @@ pub struct Change {
     pub prompt: Option<String>,
     pub schedule: Option<String>,
     pub project_id: Option<String>,
+    /// These four: empty for the owner's default.
+    pub agent: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub context_tier: Option<String>,
     pub worktree: Option<bool>,
     pub enabled: Option<bool>,
 }
@@ -121,6 +126,38 @@ fn due(routine: &RoutineRow, schedule: &Schedule, zone: &Zone, now: i64) -> Opti
     }
     let from = routine.since.max(routine.last_run_at.unwrap_or(0)).max(now - LATE);
     schedule.next_after(from, zone).filter(|run| *run <= now)
+}
+
+/// A choice, or none: the owner's default.
+fn chosen(value: &str) -> Option<String> {
+    Some(value.to_owned()).filter(|v| !v.is_empty())
+}
+
+/// Change what the runs of a routine work with. A model is an agent's, and
+/// levels and windows are a model's: what belonged to the one before goes,
+/// unless it is chosen anew. They are nothing without a project to run in.
+fn choose(row: &mut RoutineRow, agent: Option<String>, model: Option<String>, effort: Option<String>, context_tier: Option<String>) {
+    let tidy = |value: String| value.trim().to_owned();
+    let (agent, model) = (agent.map(tidy), model.map(tidy));
+    let other_agent = agent.as_ref().is_some_and(|a| *a != row.agent);
+    let other_model = other_agent || model.as_ref().is_some_and(|m| *m != row.model);
+    let kept = |before: &str, changed: bool| if changed { String::new() } else { before.to_owned() };
+    row.model = model.unwrap_or_else(|| kept(&row.model, other_agent));
+    row.effort = effort.map(tidy).unwrap_or_else(|| kept(&row.effort, other_model));
+    row.context_tier = context_tier.map(tidy).unwrap_or_else(|| kept(&row.context_tier, other_model));
+    row.agent = agent.unwrap_or_else(|| row.agent.clone());
+    if row.project_id.is_empty() {
+        for value in [&mut row.agent, &mut row.model, &mut row.effort, &mut row.context_tier] {
+            value.clear();
+        }
+    }
+}
+
+/// What the runs of a routine work with, for people; empty when all of it
+/// is the owner's default.
+fn works_with(row: &RoutineRow) -> String {
+    let said = [("agent", &row.agent), ("model", &row.model), ("effort", &row.effort), ("context tier", &row.context_tier)];
+    said.iter().filter(|(_, value)| !value.is_empty()).map(|(what, value)| format!(", {what} {value}")).collect()
 }
 
 /// A name on one line, without control characters.
@@ -222,6 +259,10 @@ impl Routines {
             prompt: String::new(),
             schedule: String::new(),
             project_id: String::new(),
+            agent: String::new(),
+            model: String::new(),
+            effort: String::new(),
+            context_tier: String::new(),
             worktree: false,
             enabled: true,
             created_at: now,
@@ -267,6 +308,18 @@ impl Routines {
             return Err(format!(
                 "this prompt has a place for what you type after its name ({ARGUMENTS}), so it cannot run by itself: take the schedule off, or that place out"
             ));
+        }
+        choose(&mut row, change.agent, change.model, change.effort, change.context_tier);
+        check_choice([&chosen(&row.model), &chosen(&row.effort), &chosen(&row.context_tier)])?;
+        check_choice([&chosen(&row.agent), &None, &None])?;
+        // What cannot run is better said now than at three at night. Only of
+        // what is changed: a routine whose model is gone can still be renamed.
+        let work = |r: &RoutineRow| [&r.project_id, &r.agent, &r.model, &r.effort, &r.context_tier].map(String::clone);
+        if existing.as_ref().is_none_or(|before| work(before) != work(&row))
+            && let Some(project) = app().hub.project(&row.project_id)
+            && app().hub.worker(&project.worker_id).is_some_and(|w| w.online)
+        {
+            self.spec(&row, &project.worker_id)?;
         }
         row.worktree = change.worktree.unwrap_or(row.worktree);
         row.enabled = change.enabled.unwrap_or(row.enabled);
@@ -314,12 +367,50 @@ impl Routines {
         for mut routine in there {
             if routine.schedule.is_empty() {
                 routine.project_id.clear();
+                choose(&mut routine, None, None, None, None);
                 self.put(routine);
             } else if self.remove(&routine.id).await.is_ok() {
                 removed += 1;
             }
         }
         removed
+    }
+
+    /// What a run of `routine` on this worker works with: what was chosen
+    /// for it, and the owner's defaults for the rest. An error when the
+    /// worker's agent does not offer what was chosen: nobody is there to see
+    /// that something else, and maybe something dearer, ran instead.
+    fn spec(&self, routine: &RoutineRow, worker_id: &str) -> Result<SessionSpec, String> {
+        let app = app();
+        let settings = app.settings.get();
+        let backend = chosen(&routine.agent).unwrap_or_else(|| app.hub.default_backend(worker_id, settings.agent(SessionKind::Coding)));
+        let mut spec = SessionSpec {
+            kind: SessionKind::Coding,
+            backend,
+            // Where the project is: filled in by the hub.
+            cwd: String::new(),
+            model: chosen(&routine.model),
+            effort: chosen(&routine.effort),
+            context_tier: chosen(&routine.context_tier),
+            // Nobody is there to approve: a routine works unattended.
+            permission_mode: PermissionMode::Auto,
+            worktree: routine.worktree.then(WorktreeSpec::default),
+            system_prompt: None,
+            // Runs are told apart by when they ran.
+            title: Some(routine.name.clone()),
+            resume: None,
+        };
+        let worker = app.hub.worker(worker_id);
+        let offered = worker.as_ref().and_then(|w| w.info.backends.iter().find(|b| b.name == spec.backend));
+        if let (Some(worker), None, false) = (&worker, offered, routine.agent.is_empty()) {
+            return Err(format!("worker \"{}\" has no \"{}\" agent", worker.name, routine.agent));
+        }
+        settings.apply_defaults(&mut spec, offered);
+        if let Some(offered) = offered {
+            let asked = [&routine.model, &routine.effort, &routine.context_tier].map(|v| Some(v.as_str()).filter(|v| !v.is_empty()));
+            check_offered(offered, asked[0], asked[1], asked[2], spec.model.as_deref())?;
+        }
+        Ok(spec)
     }
 
     /// Start a run: a session in the routine's project, with its prompt.
@@ -335,36 +426,16 @@ impl Routines {
             return Err(format!("its prompt has a place to fill in ({ARGUMENTS}): use it from a message box"));
         }
         let project = app.hub.project(&routine.project_id).ok_or("its project was removed")?;
-        let settings = app.settings.get();
-        let backend = app.hub.default_backend(&project.worker_id, settings.agent(SessionKind::Coding));
-        let mut new = NewSession {
+        app.hub.create_session(NewSession {
+            spec: self.spec(routine, &project.worker_id)?,
             project_id: Some(project.id),
             worker_id: project.worker_id,
-            spec: SessionSpec {
-                kind: SessionKind::Coding,
-                backend,
-                // Where the project is: filled in by the hub.
-                cwd: String::new(),
-                model: None,
-                effort: None,
-                context_tier: None,
-                // Nobody is there to approve: a routine works unattended.
-                permission_mode: PermissionMode::Auto,
-                worktree: routine.worktree.then(WorktreeSpec::default),
-                system_prompt: None,
-                // Runs are told apart by when they ran.
-                title: Some(routine.name.clone()),
-                resume: None,
-            },
             prompt: Some(routine.prompt.clone()),
             parent_id: None,
             source: "routine".into(),
             fresh: false,
             routine_id: Some(routine.id.clone()),
-        };
-        let offered = app.hub.worker(&new.worker_id).and_then(|w| w.info.backends.into_iter().find(|b| b.name == new.spec.backend));
-        settings.apply_defaults(&mut new.spec, offered.as_ref());
-        app.hub.create_session(new)
+        })
     }
 
     /// Run a routine and record what came of it. `scheduled`: because its
@@ -443,7 +514,8 @@ impl Routines {
                     (Some(at), Some(result)) => format!("; last {} ({result})", local_time(at, &zone)),
                     _ => String::new(),
                 };
-                format!("- \"{}\" — {} in {project}{}, {when}{last}", r.name, r.schedule, if r.worktree { ", own worktree" } else { "" })
+                let (works_with, own) = (works_with(r), if r.worktree { ", own worktree" } else { "" });
+                format!("- \"{}\" — {} in {project}{works_with}{own}, {when}{last}", r.name, r.schedule)
             })
             .collect();
         if lines.is_empty() {
@@ -538,6 +610,10 @@ mod tests {
             prompt: "Update the dependencies".into(),
             schedule: "0 9 * * *".into(),
             project_id: "prj_1".into(),
+            agent: String::new(),
+            model: String::new(),
+            effort: String::new(),
+            context_tier: String::new(),
             worktree: false,
             enabled: true,
             created_at: since,
@@ -594,6 +670,32 @@ mod tests {
         assert!(long.len() <= MAX_SLASH && !long.ends_with('-') && long.starts_with("word-word"), "{long}");
         // What the page takes for a command is what this makes: a letter, then letters, digits, - and _.
         assert!(long.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'));
+    }
+
+    #[test]
+    fn what_a_routine_works_with_goes_together() {
+        let mut row = routine(0, None);
+        let now = |r: &RoutineRow| [&r.agent, &r.model, &r.effort, &r.context_tier].map(|v| v.clone()).join("/");
+        let some = |v: &str| Some(v.to_owned());
+        assert_eq!(works_with(&row), "");
+        choose(&mut row, some("claude"), some(" large "), some("high"), some("long_context"));
+        assert_eq!(now(&row), "claude/large/high/long_context");
+        assert_eq!(works_with(&row), ", agent claude, model large, effort high, context tier long_context");
+        // What is not mentioned, or is the same, changes nothing.
+        choose(&mut row, None, some("large"), None, None);
+        assert_eq!(now(&row), "claude/large/high/long_context");
+        choose(&mut row, None, None, some("low"), None);
+        assert_eq!(now(&row), "claude/large/low/long_context");
+        // Another model has its own levels and windows, another agent its own models.
+        choose(&mut row, None, some("small"), None, some("default"));
+        assert_eq!(now(&row), "claude/small//default");
+        choose(&mut row, some("copilot"), None, None, None);
+        assert_eq!(now(&row), "copilot///");
+        // Without a project nothing runs.
+        choose(&mut row, None, some("large"), None, None);
+        row.project_id.clear();
+        choose(&mut row, None, None, None, None);
+        assert_eq!(now(&row), "///");
     }
 
     #[test]

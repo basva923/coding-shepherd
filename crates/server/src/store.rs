@@ -514,6 +514,12 @@ pub struct RoutineRow {
     /// The project its runs work in. Empty: none, which a routine without a
     /// schedule may be.
     pub project_id: String,
+    /// What its runs work with. Each of them empty: the owner's default, as
+    /// it is when the routine runs. Only one with a project has any.
+    pub agent: String,
+    pub model: String,
+    pub effort: String,
+    pub context_tier: String,
     /// Each run works in a git worktree of its own.
     pub worktree: bool,
     pub enabled: bool,
@@ -529,7 +535,8 @@ pub struct RoutineRow {
 
 pub fn routine_all(conn: &Connection) -> Sql<Vec<RoutineRow>> {
     conn.prepare(
-        "SELECT id, name, prompt, schedule, project_id, worktree, enabled, created_at, since, last_run_at, last_result, last_session_id FROM routines",
+        "SELECT id, name, prompt, schedule, project_id, worktree, enabled, created_at, since, last_run_at, last_result, last_session_id,
+                agent, model, effort, context_tier FROM routines",
     )?
     .query_map([], |row| {
         Ok(RoutineRow {
@@ -545,6 +552,10 @@ pub fn routine_all(conn: &Connection) -> Sql<Vec<RoutineRow>> {
             last_run_at: row.get(9)?,
             last_result: row.get(10)?,
             last_session_id: row.get(11)?,
+            agent: row.get(12)?,
+            model: row.get(13)?,
+            effort: row.get(14)?,
+            context_tier: row.get(15)?,
         })
     })?
     .collect()
@@ -552,12 +563,14 @@ pub fn routine_all(conn: &Connection) -> Sql<Vec<RoutineRow>> {
 
 pub fn routine_upsert(conn: &Connection, r: &RoutineRow) -> Sql<()> {
     conn.prepare_cached(
-        "INSERT INTO routines (id, name, prompt, schedule, project_id, worktree, enabled, created_at, since, last_run_at, last_result, last_session_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+        "INSERT INTO routines (id, name, prompt, schedule, project_id, worktree, enabled, created_at, since, last_run_at, last_result, last_session_id,
+                               agent, model, effort, context_tier)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
          ON CONFLICT(id) DO UPDATE SET
             name = excluded.name, prompt = excluded.prompt, schedule = excluded.schedule, project_id = excluded.project_id,
             worktree = excluded.worktree, enabled = excluded.enabled, since = excluded.since, last_run_at = excluded.last_run_at,
-            last_result = excluded.last_result, last_session_id = excluded.last_session_id",
+            last_result = excluded.last_result, last_session_id = excluded.last_session_id,
+            agent = excluded.agent, model = excluded.model, effort = excluded.effort, context_tier = excluded.context_tier",
     )?
     .execute(params![
         r.id,
@@ -571,7 +584,11 @@ pub fn routine_upsert(conn: &Connection, r: &RoutineRow) -> Sql<()> {
         r.since,
         r.last_run_at,
         r.last_result,
-        r.last_session_id
+        r.last_session_id,
+        r.agent,
+        r.model,
+        r.effort,
+        r.context_tier
     ])
     .map(drop)
 }

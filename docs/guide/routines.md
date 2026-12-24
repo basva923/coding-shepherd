@@ -23,8 +23,10 @@ prompt to use by hand; with one it starts a coding session in a
 - Times are in the user's time zone (Settings → Routines; it starts as the
   browser's). Nine o'clock stays nine o'clock when the clocks change.
 - Each run is an ordinary session named after the routine, optionally in a
-  git worktree of its own, working unattended with the default agent and
-  model. Its first message says it came from a routine.
+  git worktree of its own, working unattended. Its first message says it came from a routine.
+- **Runs with** sets the agent, model, reasoning effort and context window
+  of its runs. What is left at the default follows Settings. A run does not
+  start when the project's worker no longer offers what was chosen.
 - A run is skipped while the previous run is still at work or when the
   worker is offline; the routine says why. A run the server missed is made
   up for within a quarter of an hour, and skipped after that.

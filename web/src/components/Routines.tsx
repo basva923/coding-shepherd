@@ -8,11 +8,12 @@
 import { useEffect, useMemo, useState } from 'react';
 import { api, errorMessage } from '../api';
 import { RESERVED_NAMES } from '../commands';
-import { navigate, sessionPath, timeAgo, useNow } from '../lib';
+import { agentLabel, defaultAgent, navigate, sessionPath, tierLabel, timeAgo, useNow } from '../lib';
 import { ARGUMENTS, takesInput } from '../prompts';
 import { attempt, notify, removeRoutine, runRoutine, saveRoutine, setTimezone, useStore } from '../store';
-import type { Routine, ServerSettings, Session } from '../types';
+import type { Routine, ServerSettings, Session, Worker } from '../types';
 import { Banner, Button, Dialog, Empty, Field, FieldGroup, Icon, IconButton, StateDot, Switch } from '../ui';
+import { AgentChoice, agentsOf, type Choice } from './AgentChoice';
 
 /** Schedules people ask for most, so that cron need not be remembered. */
 const PRESETS: { label: string; schedule: string }[] = [
@@ -32,6 +33,21 @@ function when(ts: number, timezone: string): string {
     // A zone this browser does not know: its own will have to do.
     return format();
   }
+}
+
+/** What the runs of a routine work with, where that is not your default: "Mock 2 · high reasoning". */
+function worksWith(routine: Routine, worker?: Worker): string {
+  const models = (worker?.info.backends ?? []).filter((b) => !routine.agent || b.name === routine.agent).flatMap((b) => b.models);
+  const model = models.find((m) => m.id === routine.model);
+  const tier = routine.context_tier && (model?.tiers?.find((t) => t.id === routine.context_tier) ?? { id: routine.context_tier });
+  return [
+    routine.agent && agentLabel(routine.agent),
+    routine.model && (model?.name ?? routine.model),
+    routine.effort && `${routine.effort} reasoning`,
+    tier && `${tierLabel(tier)} context window`,
+  ]
+    .filter(Boolean)
+    .join(' · ');
 }
 
 /** Ask the server whether a schedule is one, and when it would run. */
@@ -69,6 +85,7 @@ const USUAL = '0 9 * * 1-5';
 export function EditRoutine({ routine, prompt: kept, onClose }: { routine?: Routine; prompt?: string; onClose: () => void }) {
   const projects = useStore((s) => s.projects);
   const workers = useStore((s) => s.workers);
+  const defaults = useStore((s) => s.defaults);
   const timezone = useStore((s) => s.timezone);
   const list = useMemo(() => Object.values(projects).sort((a, b) => a.name.localeCompare(b.name)), [projects]);
   const [name, setName] = useState(routine?.name ?? '');
@@ -77,17 +94,18 @@ export function EditRoutine({ routine, prompt: kept, onClose }: { routine?: Rout
   const [project, setProject] = useState(routine?.project_id ?? (kept === undefined ? (list[0]?.id ?? '') : ''));
   const scheduled = schedule.trim() !== '';
   const [worktree, setWorktree] = useState(routine?.worktree ?? false);
+  const [work, setWork] = useState<Choice>({ agent: routine?.agent ?? '', model: routine?.model ?? '', effort: routine?.effort ?? '', tier: routine?.context_tier ?? '' });
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const preview = useSchedulePreview(schedule);
   // What the server refused is no longer what is in the form.
-  useEffect(() => setError(''), [schedule, prompt, project, name]);
+  useEffect(() => setError(''), [schedule, prompt, project, name, work]);
 
   const save = async () => {
     setBusy(true);
     setError('');
     try {
-      const saved = await saveRoutine(routine?.id ?? '', { name: name.trim(), prompt, schedule, project_id: project, worktree });
+      const saved = await saveRoutine(routine?.id ?? '', { name: name.trim(), prompt, schedule, project_id: project, agent: work.agent, model: work.model, effort: work.effort, context_tier: work.tier, worktree });
       // What to type to have it: the server made the word of its name.
       if (saved.slash && !RESERVED_NAMES.includes(saved.slash)) notify('info', `Saved. Type /${saved.slash} in a message box to use it.`);
       onClose();
@@ -98,6 +116,8 @@ export function EditRoutine({ routine, prompt: kept, onClose }: { routine?: Rout
   };
 
   const chosen = projects[project];
+  const worker = chosen && workers[chosen.worker_id];
+  const machine = useMemo(() => (worker ? [worker] : []), [worker]);
   const fills = takesInput({ text: prompt });
   return (
     <Dialog title={routine ? 'Change the routine' : 'New routine'} onClose={onClose} wide>
@@ -115,7 +135,7 @@ export function EditRoutine({ routine, prompt: kept, onClose }: { routine?: Rout
           <Field
             label="Project"
             hint={
-              chosen && !workers[chosen.worker_id]?.online
+              chosen && !worker?.online
                 ? 'Its worker is offline now: a run only starts while the worker is there.'
                 : !chosen && !scheduled
                   ? 'Not needed to use it in a message box; with one, it can be run from here.'
@@ -162,6 +182,19 @@ export function EditRoutine({ routine, prompt: kept, onClose }: { routine?: Rout
                     : `Runs next: ${preview.next.map((ts) => when(ts, timezone)).join(' · ')}`}
           </span>
         </FieldGroup>
+        {/* What there is to choose is what the project's machine has; without a project nothing runs. */}
+        {chosen && (
+          <AgentChoice
+            label="Runs with"
+            hint="What is left at your default follows Settings. A run does not start when the worker no longer offers what is chosen here."
+            agents={agentsOf(machine)}
+            absent="not on this worker"
+            workers={machine}
+            choice={work}
+            fallback={{ agent: defaultAgent(worker?.info.backends ?? [], defaults.session_agent)?.name ?? '', model: defaults.session_model }}
+            onChange={setWork}
+          />
+        )}
         <Switch
           checked={worktree}
           onChange={setWorktree}
@@ -203,6 +236,7 @@ function RoutineCard({ routine, runs, now, onEdit }: { routine: Routine; runs: S
   const failed = routine.last_result?.startsWith('not started');
   const scheduled = routine.schedule !== '';
   const fills = takesInput({ text: routine.prompt });
+  const runsWith = worksWith(routine, worker);
   // The word of its name is the app's own command: that one answers to it.
   const shadowed = !!routine.slash && RESERVED_NAMES.includes(routine.slash);
   const cannotRun = !routine.project_id
@@ -248,6 +282,7 @@ function RoutineCard({ routine, runs, now, onEdit }: { routine: Routine; runs: S
         )}
         {routine.project_id ? ` · in ${project?.name ?? 'a removed project'}` : ''}
         {worker && !worker.online ? ' (worker offline)' : ''}
+        {runsWith && ` · ${runsWith}`}
         {routine.worktree ? ' · own worktree' : ''}
         {fills ? ' · takes what you type after its name' : ''}
       </div>

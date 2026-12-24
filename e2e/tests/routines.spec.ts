@@ -14,6 +14,10 @@ interface Routine {
   prompt: string;
   schedule: string;
   project_id: string;
+  agent: string;
+  model: string;
+  effort: string;
+  context_tier: string;
   worktree: boolean;
   enabled: boolean;
   next_run_at: number | null;
@@ -149,6 +153,56 @@ test.describe('routines', () => {
     await page.goto(`/#/s/${run}`);
     await expect(sessionPanel(page).locator('dl.props')).toContainText('Routineremoved');
     await api(request, 'delete', `/api/sessions/${run}`);
+  });
+
+  test('its runs work with the model, reasoning and context window chosen for it', async ({ page, request }) => {
+    await page.goto('/#/routines');
+    await page.getByRole('button', { name: 'New routine' }).click();
+    const dialog = page.getByRole('dialog', { name: /routine/ });
+    await dialog.getByLabel('What should the agent do?').fill('look closely');
+    await dialog.getByLabel('Name').fill('Look closely');
+    await dialog.getByRole('button', { name: 'No schedule' }).click();
+    const pick = (what: string) => dialog.getByRole('combobox', { name: `Runs with: ${what}` });
+    // Without a project there is no machine to run on, and nothing to choose.
+    await dialog.getByLabel('Project', { exact: true }).selectOption({ label: 'No project' });
+    await expect(pick('model')).toHaveCount(0);
+    await dialog.getByLabel('Project', { exact: true }).selectOption({ label: chores });
+    // Left alone, it says what your defaults come to.
+    await expect(pick('agent').locator('option:checked')).toHaveText('Your default agent (Test agent)');
+    await expect(pick('model').locator('option:checked')).toHaveText('Your default model (mock-1)');
+    // The first model has one window: nothing to choose.
+    await expect(pick('context window')).toHaveCount(0);
+    await pick('model').selectOption('mock-2');
+    await pick('reasoning').selectOption('high');
+    await pick('context window').selectOption('long_context');
+    await dialog.getByRole('button', { name: 'Add routine' }).click();
+    await expect(dialog).toHaveCount(0);
+
+    const card = page.getByRole('article', { name: 'Look closely', exact: true });
+    await expect(card).toContainText('mock-2 · high reasoning · 1M tokens context window');
+    const made = (await routines(request)).find((r) => r.name === 'Look closely')!;
+    expect(made).toMatchObject({ agent: '', model: 'mock-2', effort: 'high', context_tier: 'long_context' });
+    await card.getByRole('button', { name: 'Run now' }).click();
+    await page.locator('.snackbar').getByRole('button', { name: 'Open' }).click();
+    const panel = sessionPanel(page);
+    await expect(panel.getByRole('combobox', { name: 'Reasoning effort' })).toHaveValue('high');
+    await expect(panel.getByRole('combobox', { name: 'Context window' })).toHaveValue('long_context');
+    const run = /ses_[a-z0-9]+/.exec(page.url())![0];
+    await waitForState(request, run, 'idle');
+    await api(request, 'delete', `/api/sessions/${run}`);
+
+    // Changing it shows what was chosen, and all of it can go back to the default.
+    await page.goto('/#/routines');
+    await card.getByRole('button', { name: 'Change this routine' }).click();
+    await expect(pick('model')).toHaveValue('mock-2');
+    await expect(pick('reasoning')).toHaveValue('high');
+    await expect(pick('context window')).toHaveValue('long_context');
+    await pick('model').selectOption('');
+    await expect(pick('reasoning')).toHaveValue('');
+    await dialog.getByRole('button', { name: 'Save' }).click();
+    await expect(dialog).toHaveCount(0);
+    await expect(card).not.toContainText('mock-2');
+    expect((await routines(request)).find((r) => r.id === made.id)).toMatchObject({ agent: '', model: '', effort: '', context_tier: '' });
   });
 
   test('the time zone of schedules is a setting', async ({ page, request }) => {

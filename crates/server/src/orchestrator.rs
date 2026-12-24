@@ -316,12 +316,16 @@ fn tool_list() -> Vec<ToolDef> {
         tool(
             "save_routine",
             false,
-            "Make a routine, or change the one with that name. `delete` removes it.",
+            "Make a routine, or change the one with that name. `delete` removes it. `agent`, `model`, `effort`, `context_tier`: as for start_session; \"default\" undoes the first three.",
             json!({
                 "name": {"type": "string"},
                 "prompt": {"type": "string", "description": "What each run is asked to do, as for start_session."},
                 "schedule": {"type": "string", "description": "Cron: minute hour day month weekday, in the user's time zone. \"0 9 * * 1-5\" is weekdays at nine."},
                 "project": project,
+                "agent": {"type": "string"},
+                "model": {"type": "string"},
+                "effort": {"type": "string"},
+                "context_tier": {"type": "string"},
                 "isolate_worktree": {"type": "boolean"},
                 "enabled": {"type": "boolean"},
                 "delete": {"type": "boolean"},
@@ -700,15 +704,7 @@ async fn run_tool(hub: &Arc<Hub>, caller: &str, name: &str, args: &Value) -> Res
             let backend =
                 text_arg(args, "agent").map(str::to_owned).unwrap_or_else(|| hub.default_backend(&worker.id, app().settings.get().agent(SessionKind::Coding)));
             let offered = worker.info.backends.iter().find(|b| b.name == backend);
-            // A model or effort the agent does not have would only fail later, inside the session.
             let model = text_arg(args, "model").filter(|m| !m.eq_ignore_ascii_case("default"));
-            if let (Some(model), Some(offered)) = (model, offered)
-                && !offered.models.is_empty()
-                && !offered.models.iter().any(|m| m.id == model)
-            {
-                let ids: Vec<&str> = offered.models.iter().map(|m| m.id.as_str()).collect();
-                return Err(format!("\"{}\" has no model \"{model}\"; it offers: {}", worker.name, ids.join(", ")));
-            }
             let effort = text_arg(args, "effort").filter(|e| !e.eq_ignore_ascii_case("default"));
             let tier = text_arg(args, "context_tier");
             let mut new = NewSession {
@@ -735,21 +731,8 @@ async fn run_tool(hub: &Arc<Hub>, caller: &str, name: &str, args: &Value) -> Res
                 routine_id: None,
             };
             app().settings.get().apply_defaults(&mut new.spec, offered);
-            // The model the session will run on, as far as the agent says.
-            let serving = offered.and_then(|o| new.spec.model.as_deref().and_then(|id| o.models.iter().find(|m| m.id == id)).or(o.models.first()));
-            if let (Some(effort), Some(serving)) = (effort, serving)
-                && !serving.efforts.iter().any(|e| e == effort)
-            {
-                let levels =
-                    if serving.efforts.is_empty() { "no reasoning effort levels".to_owned() } else { format!("the levels {}", serving.efforts.join(", ")) };
-                return Err(format!("the model {} has {levels}, not \"{effort}\"", serving.id));
-            }
-            if let (Some(tier), Some(serving)) = (tier, serving)
-                && !serving.tiers.iter().any(|t| t.id == tier)
-            {
-                let tiers: Vec<&str> = serving.tiers.iter().map(|t| t.id.as_str()).collect();
-                let offers = if tiers.is_empty() { "one context window only".to_owned() } else { format!("the context tiers {}", tiers.join(", ")) };
-                return Err(format!("the model {} has {offers}, not \"{tier}\"", serving.id));
+            if let Some(offered) = offered {
+                crate::hub::check_offered(offered, model, effort, tier, new.spec.model.as_deref()).map_err(|e| format!("on \"{}\", {e}", worker.name))?;
             }
             let session = hub.create_session(new)?;
             Ok(format!("Started \"{}\" ({}) in {}.", session.title, session.id, project.name))
@@ -1034,11 +1017,18 @@ async fn run_tool(hub: &Arc<Hub>, caller: &str, name: &str, args: &Value) -> Res
                 Some(reference) => Some(hub.resolve_project(reference)?.id),
                 None => None,
             };
+            // "default" is the way back to the owner's default. For the context
+            // window it is not: that is what agents call the smaller one.
+            let chosen = |name: &str| text_arg(args, name).map(|v| if v.eq_ignore_ascii_case("default") { String::new() } else { v.to_owned() });
             let change = crate::routines::Change {
                 name: existing.is_none().then(|| name.to_owned()),
                 prompt: text_arg(args, "prompt").map(passed_on),
                 schedule: text_arg(args, "schedule").map(str::to_owned),
                 project_id,
+                agent: chosen("agent"),
+                model: chosen("model"),
+                effort: chosen("effort"),
+                context_tier: text_arg(args, "context_tier").map(str::to_owned),
                 worktree: args.get("isolate_worktree").and_then(Value::as_bool),
                 enabled: args.get("enabled").and_then(Value::as_bool),
             };
@@ -1136,7 +1126,7 @@ mod tests {
         );
         // The definitions travel with every model call: keep them lean.
         let size: usize = tools.iter().map(|t| t.description.len() + t.parameters.to_string().len()).sum();
-        assert!(size < 7400, "the tool definitions grew to {size} bytes");
+        assert!(size < 7700, "the tool definitions grew to {size} bytes");
         assert!(PROMPT.len() < 4200, "the instructions grew to {} bytes", PROMPT.len());
     }
 

@@ -37,7 +37,8 @@ UI.
   Sessions start in a project, and the lists show every project or one.
 - **Routines.** A prompt you keep. A slash and its name puts it in any
   message box (`/review-pr`); with a schedule it also starts a session in a
-  project by itself — every weekday at nine, every hour — in your time zone.
+  project by itself — every weekday at nine, every hour — in your time zone,
+  with a model of its own if you like.
 - **Full trace, live.** Every message, reasoning block, tool call, approval,
   model switch and usage record is stored in SQLite and streamed live.
   The pictures an agent looks at — an image it reads, a screenshot a tool

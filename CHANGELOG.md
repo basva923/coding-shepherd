@@ -6,8 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-24
+
 ### Added
 
+- **A routine can have its own model, reasoning effort and context window**,
+  and its own agent. What you leave alone follows your defaults, as before. A
+  run does not start, and says why, when its worker no longer offers what you
+  chose. Shepherd can set them too.
 - **The file editor saves by itself**: a second after you stop typing, and at
   once when you go to another file or view. When the agent changed or deleted
   the file meanwhile, nothing is overwritten and you choose, as before. A

@@ -295,7 +295,7 @@ function dropRoutine(id: string) {
 }
 
 /** What a routine is made of; all of it when one is made, any of it when one is changed. */
-export type RoutineInput = Partial<Pick<Routine, 'name' | 'prompt' | 'schedule' | 'project_id' | 'worktree' | 'enabled'>>;
+export type RoutineInput = Partial<Pick<Routine, 'name' | 'prompt' | 'schedule' | 'project_id' | 'agent' | 'model' | 'effort' | 'context_tier' | 'worktree' | 'enabled'>>;
 
 /** Make a routine (`id` empty) or change one. */
 export async function saveRoutine(id: string, input: RoutineInput): Promise<Routine> {

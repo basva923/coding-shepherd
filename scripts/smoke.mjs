@@ -431,6 +431,27 @@ res = await api('PATCH', `/api/routines/${yearly.id}`, { enabled: false, name: '
 check(res.status === 200 && res.json.enabled === false && res.json.next_run_at === null && res.json.name === 'Slow work, renamed' && res.json.prompt === 'slow work for the routine', 'a routine is changed and switched off', res.text);
 check((await api('GET', '/api/bootstrap')).json.routines.length === 2, 'the first frame of the UI has the routines');
 {
+  // What its runs work with.
+  const wanted = { agent: 'mock', model: 'mock-2', effort: 'high', context_tier: 'long_context' };
+  const base = { name: 'Thorough', prompt: 'think it through', project_id: routineProject.id };
+  res = await api('POST', '/api/routines', { ...base, ...wanted, model: 'gpt-none' });
+  check(res.status === 400 && /no model "gpt-none"; it offers: mock-1, mock-2/.test(res.json.error), 'a routine is refused a model its worker does not offer', res.text);
+  res = await api('POST', '/api/routines', { ...base, ...wanted, model: 'mock-1' });
+  check(res.status === 400 && /one context window only/.test(res.json.error), 'and a context window its model does not have', res.text);
+  res = await api('POST', '/api/routines', { ...base, agent: 'nobody' });
+  check(res.status === 400 && /has no "nobody" agent/.test(res.json.error), 'and an agent that is not there', res.text);
+  res = await api('POST', '/api/routines', { ...base, ...wanted });
+  const thorough = res.json;
+  check(res.status === 200 && Object.entries(wanted).every(([key, value]) => thorough[key] === value), 'a routine has a model, reasoning effort and context window of its own', res.text);
+  const { spec, id } = (await api('POST', `/api/routines/${thorough.id}/run`)).json;
+  check(spec.backend === 'mock' && spec.model === 'mock-2' && spec.effort === 'high' && spec.context_tier === 'long_context', 'and its runs work with them', JSON.stringify(spec));
+  await eventsUntil(id, reached('idle'));
+  await api('DELETE', `/api/sessions/${id}`);
+  res = await api('PATCH', `/api/routines/${thorough.id}`, { model: 'mock-1' });
+  check(res.status === 200 && res.json.model === 'mock-1' && res.json.effort === '' && res.json.context_tier === '', 'another model does not keep the levels of the one before', res.text);
+  await api('DELETE', `/api/routines/${thorough.id}`);
+}
+{
   // A project that goes takes its routines with it.
   const scratch = await projectFor(tempRepo());
   res = await api('POST', '/api/routines', { prompt: 'in a project that goes away', schedule: '0 9 * * *', project_id: scratch.id });
@@ -1003,6 +1024,11 @@ said = await tell('list routines');
 check(/- "Nightly" — 0 3 \* \* \* in Smoke project, next run/.test(said), 'and lists them', said);
 said = await tell(`routine Nightly in ${project.id} at * * * * *: update the dependencies`);
 check(/more often than every/.test(said) === false && /Saved the routine "Nightly": \* \* \* \* \*/.test(said), 'changing one by its name', said);
+said = await tell(`routine Nightly in ${project.id} with gpt-none at 0 3 * * *: update the dependencies`);
+check(/has no model "gpt-none"/.test(said), 'the model it names has to be one there is', said);
+await tell(`routine Nightly in ${project.id} with mock-2 at 0 3 * * *: update the dependencies`);
+said = await tell('list routines');
+check(/- "Nightly" — 0 3 \* \* \* in Smoke project, model mock-2, next run/.test(said), 'and is what its runs work with', said);
 said = await tell('remove routine Nightly');
 check(/Removed the routine "Nightly"/.test(said) && (await api('GET', '/api/routines')).json.routines.every((r) => r.name !== 'Nightly'), 'and removes it', said);
 

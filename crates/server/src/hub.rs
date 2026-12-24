@@ -2074,9 +2074,44 @@ async fn notifier(hub: std::sync::Weak<Hub>, mut updates: mpsc::UnboundedReceive
 
 /// A model, reasoning effort or context tier is a short plain name; it is
 /// passed on to the agent.
-fn check_choice(values: [&Option<String>; 3]) -> Result<(), String> {
+pub fn check_choice(values: [&Option<String>; 3]) -> Result<(), String> {
     if values.iter().any(|value| value.as_ref().is_some_and(|v| v.len() > 100 || v.chars().any(char::is_control))) {
         return Err("that is not a model, reasoning effort or context window".into());
+    }
+    Ok(())
+}
+
+/// Whether the agent `offered` has the model, reasoning effort and context
+/// tier that were asked for; one it lacks would only fail later, inside the
+/// session. `serving` is the model the session will run on (`None`: the
+/// agent's own default). What the agent does not say is not refused.
+pub fn check_offered(
+    offered: &shepherd_protocol::BackendInfo,
+    model: Option<&str>,
+    effort: Option<&str>,
+    tier: Option<&str>,
+    serving: Option<&str>,
+) -> Result<(), String> {
+    if let Some(model) = model
+        && !offered.models.is_empty()
+        && !offered.models.iter().any(|m| m.id == model)
+    {
+        let ids: Vec<&str> = offered.models.iter().map(|m| m.id.as_str()).collect();
+        return Err(format!("the {} agent has no model \"{model}\"; it offers: {}", offered.name, ids.join(", ")));
+    }
+    let Some(serving) = serving.and_then(|id| offered.models.iter().find(|m| m.id == id)).or(offered.models.first()) else { return Ok(()) };
+    if let Some(effort) = effort
+        && !serving.efforts.iter().any(|e| e == effort)
+    {
+        let levels = if serving.efforts.is_empty() { "no reasoning effort levels".to_owned() } else { format!("the levels {}", serving.efforts.join(", ")) };
+        return Err(format!("the model {} has {levels}, not \"{effort}\"", serving.id));
+    }
+    if let Some(tier) = tier
+        && !serving.tiers.iter().any(|t| t.id == tier)
+    {
+        let tiers: Vec<&str> = serving.tiers.iter().map(|t| t.id.as_str()).collect();
+        let offers = if tiers.is_empty() { "one context window only".to_owned() } else { format!("the context tiers {}", tiers.join(", ")) };
+        return Err(format!("the model {} has {offers}, not \"{tier}\"", serving.id));
     }
     Ok(())
 }
