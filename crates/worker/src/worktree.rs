@@ -8,13 +8,23 @@
 
 use crate::git;
 use crate::proc::{self, Output};
-use std::collections::HashMap;
+use shepherd_protocol::now_ms;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot};
 
 /// What is kept of the output for the trace: its end, where errors are.
 pub const MAX_OUTPUT: usize = 64 * 1024;
+
+/// A worktree that something else than its own sessions changed is left
+/// alone until nothing has changed in it for this long: the agent of another
+/// session, or a person, that works there may well pause for hours.
+const QUIET: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// What is written this soon after a session's work ended is still its own.
+const SLACK: Duration = Duration::from_secs(2);
 
 /// The worktree to make.
 #[derive(Debug, Clone)]
@@ -48,6 +58,12 @@ pub struct Sharing {
     dir: PathBuf,
     /// Where it is noted on which branch a cleared worktree was.
     notes: PathBuf,
+    /// The worktrees whose last session was deleted while something else
+    /// used them: a file for each, with its repository.
+    left: PathBuf,
+    /// The sessions that are put away and whose worktree had to stay because
+    /// something else used it: to be looked at again.
+    later: Mutex<HashSet<String>>,
     shares: Mutex<HashMap<String, Shares>>,
     /// Clearing is disk work, and after an update there can be hundreds to
     /// clear: one at a time.
@@ -60,13 +76,22 @@ struct Shares {
     sessions: usize,
     /// Those of them that are not put away.
     open: usize,
+    /// When one of them last worked in it, in Unix milliseconds.
+    worked: i64,
     /// Held while it is cleared away or made again.
     lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Sharing {
     pub fn new(state_dir: &Path) -> Sharing {
-        Sharing { dir: state_dir.join("worktrees"), notes: state_dir.join("worktrees-cleared"), shares: Mutex::default(), queue: Default::default() }
+        Sharing {
+            dir: state_dir.join("worktrees"),
+            notes: state_dir.join("worktrees-cleared"),
+            left: state_dir.join("worktrees-left"),
+            later: Mutex::default(),
+            shares: Mutex::default(),
+            queue: Default::default(),
+        }
     }
 
     /// One more session works in the worktree at `path`; `open` unless it is
@@ -105,6 +130,29 @@ impl Sharing {
         self.shares.lock().unwrap().entry(path.to_owned()).or_default().open += 1;
     }
 
+    /// A session of the worktree at `path` worked in it until `at`: what
+    /// changed up to then is the work of its own sessions.
+    pub fn worked(&self, path: &str, at: i64) {
+        if let Some(shares) = self.shares.lock().unwrap().get_mut(path) {
+            shares.worked = shares.worked.max(at);
+        }
+    }
+
+    fn last_worked(&self, path: &str) -> i64 {
+        self.shares.lock().unwrap().get(path).map_or(0, |shares| shares.worked)
+    }
+
+    /// The worktree of this session, which is put away, has to be looked at
+    /// again later.
+    pub fn look_later(&self, session_id: &str) {
+        self.later.lock().unwrap().insert(session_id.to_owned());
+    }
+
+    /// The sessions to look at again; they are asked for once.
+    pub fn take_later(&self) -> Vec<String> {
+        self.later.lock().unwrap().drain().collect()
+    }
+
     /// Whether every session of the worktree at `path` is put away.
     fn unused(&self, path: &str) -> bool {
         self.shares.lock().unwrap().get(path).is_none_or(|shares| shares.open == 0)
@@ -124,10 +172,11 @@ impl Sharing {
 
     /// A session that worked in the worktree `target` of the repository
     /// `root` is deleted (`open`: it was not put away). With the last of
-    /// them the worktree goes, whatever is in it; its branch stays.
+    /// them the worktree goes, whatever is in it; its branch stays. One that
+    /// something else still uses is left to [`Sharing::clear_left`].
     pub async fn left(&self, root: &Path, target: &Path, open: bool) {
         let path = target.to_string_lossy();
-        let lock = self.lock(&path);
+        let (lock, worked) = (self.lock(&path), self.last_worked(&path));
         if !self.leave(&path, open) {
             return;
         }
@@ -136,13 +185,49 @@ impl Sharing {
             Some(lock) => Some(lock.lock().await),
             None => None,
         };
-        if tokio::fs::try_exists(target).await.unwrap_or(true)
-            && let Err(e) = git::remove_worktree(root, target).await
-        {
-            shepherd_protocol::warn!("could not remove worktree {path}: {e}");
+        if tokio::fs::try_exists(target).await.unwrap_or(true) {
+            if let Some(name) = self.note(target).as_deref().and_then(Path::file_name)
+                && in_use(target, worked).await
+            {
+                shepherd_protocol::info!("worktree {path} stays for now: something else than its deleted session changed it lately");
+                let noted = async {
+                    tokio::fs::create_dir_all(&self.left).await?;
+                    tokio::fs::write(self.left.join(name), root.to_string_lossy().as_bytes()).await
+                };
+                if let Err(e) = noted.await {
+                    shepherd_protocol::warn!("worktree {path} has to be removed by hand: it could not be noted ({e})");
+                }
+                return;
+            }
+            if let Err(e) = git::remove_worktree(root, target).await {
+                shepherd_protocol::warn!("could not remove worktree {path}: {e}");
+            }
         }
         if let Some(note) = self.note(target) {
             let _ = tokio::fs::remove_file(note).await;
+        }
+    }
+
+    /// Look again at the worktrees that outlived their last session because
+    /// something else used them. They go as those of archived sessions do:
+    /// what is not committed in them by now may be another's work.
+    pub async fn clear_left(&self) {
+        let Ok(mut entries) = tokio::fs::read_dir(&self.left).await else { return };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let target = self.dir.join(entry.file_name());
+            let Some(note) = self.note(&target) else { continue };
+            let _turn = self.queue.lock().await;
+            if !self.unused(&target.to_string_lossy()) {
+                continue;
+            }
+            if tokio::fs::try_exists(&target).await.unwrap_or(true) {
+                let Ok(root) = tokio::fs::read_to_string(entry.path()).await else { continue };
+                if !matches!(take_away(Path::new(&root), &target, &note, 0).await, Cleared::Removed { .. }) {
+                    continue;
+                }
+            }
+            let _ = tokio::fs::remove_file(&note).await;
+            let _ = tokio::fs::remove_file(entry.path()).await;
         }
     }
 }
@@ -155,6 +240,8 @@ pub enum Cleared {
     Removed { branch: String },
     /// It stays, and why.
     Kept(String),
+    /// It stays for now: something else than its sessions changed it lately.
+    InUse,
     /// There was nothing to do: a session works in it, or it is not there.
     Nothing,
 }
@@ -166,6 +253,44 @@ async fn is_worktree(target: &Path) -> bool {
         Some(root) => tokio::fs::canonicalize(root).await.is_ok_and(|root| root == target),
         None => false,
     }
+}
+
+/// Whether something else than its own sessions, which last worked in it at
+/// `worked`, changed the worktree `target` within [`QUIET`]: a file or folder
+/// in it, also one that git ignores (a build), or what is checked out there.
+async fn in_use(target: &Path, worked: i64) -> bool {
+    // A commit changes no file of the worktree, but it is in its log.
+    let log = git::git_line(target, &["rev-parse", "--git-path", "logs/HEAD"]).await.map(|path| target.join(path));
+    let target = target.to_path_buf();
+    let since = (UNIX_EPOCH + Duration::from_millis(worked.max(0) as u64) + SLACK).max(UNIX_EPOCH + Duration::from_millis(now_ms().max(0) as u64) - QUIET);
+    // When it cannot be told, it is.
+    tokio::task::spawn_blocking(move || log.is_some_and(|log| changed(&log, since)) || changed_within(target, since)).await.unwrap_or(true)
+}
+
+/// Whether what is at `path` (a link itself, not what it leads to) was
+/// changed after `since`. A time in the future says nothing.
+fn changed(path: &Path, since: SystemTime) -> bool {
+    std::fs::symlink_metadata(path).and_then(|meta| meta.modified()).is_ok_and(|at| at > since && at <= SystemTime::now())
+}
+
+/// Whether the folder `dir` or anything in it was changed after `since`.
+/// Stops at the first such thing; links are not followed.
+fn changed_within(dir: PathBuf, since: SystemTime) -> bool {
+    let mut folders = vec![dir];
+    while let Some(folder) = folders.pop() {
+        // (Its own time is when something was last added to it or removed.)
+        if changed(&folder, since) {
+            return true;
+        }
+        for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                folders.push(entry.path());
+            } else if changed(&entry.path(), since) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Clear away the worktree `target` of the repository `root`, whose
@@ -186,7 +311,17 @@ async fn clear_now(sharing: &Sharing, root: &Path, target: &Path) -> Cleared {
     let Some(lock) = sharing.lock(&path) else { return Cleared::Nothing };
     let _held = lock.lock().await;
     // Asked now that it is its turn: a session may have been taken up meanwhile.
-    if !sharing.unused(&path) || !is_worktree(target).await {
+    if !sharing.unused(&path) {
+        return Cleared::Nothing;
+    }
+    take_away(root, target, &note, sharing.last_worked(&path)).await
+}
+
+/// Remove the worktree `target`, which no session works in since `worked`,
+/// when nothing is lost by it and nothing else uses it; `note` is where its
+/// branch is noted.
+async fn take_away(root: &Path, target: &Path, note: &Path, worked: i64) -> Cleared {
+    if !is_worktree(target).await {
         return Cleared::Nothing;
     }
     // Commits that no branch names would be lost with the folder.
@@ -199,9 +334,15 @@ async fn clear_now(sharing: &Sharing, root: &Path, target: &Path) -> Cleared {
         Err(e) => return Cleared::Kept(e),
     }
     let Some(commit) = git::head_commit(target).await else { return Cleared::Kept("its branch has no commit yet".into()) };
+    // Looked at last, right before it goes.
+    if in_use(target, worked).await {
+        return Cleared::InUse;
+    }
     let noted = async {
-        tokio::fs::create_dir_all(&sharing.notes).await?;
-        tokio::fs::write(&note, format!("{branch}\n{commit}\n")).await
+        if let Some(notes) = note.parent() {
+            tokio::fs::create_dir_all(notes).await?;
+        }
+        tokio::fs::write(note, format!("{branch}\n{commit}\n")).await
     };
     if let Err(e) = noted.await {
         return Cleared::Kept(format!("its branch could not be noted ({e})"));
@@ -209,10 +350,10 @@ async fn clear_now(sharing: &Sharing, root: &Path, target: &Path) -> Cleared {
     // Without `--force`: git itself refuses to remove a worktree that holds
     // a change or a file it does not have, whatever happened since the look
     // above. What it ignores (build output, installed packages) goes.
-    match git::git(root, &["worktree", "remove", &path], &[0]).await {
+    match git::git(root, &["worktree", "remove", &target.to_string_lossy()], &[0]).await {
         Ok(_) => Cleared::Removed { branch },
         Err(e) => {
-            let _ = tokio::fs::remove_file(&note).await;
+            let _ = tokio::fs::remove_file(note).await;
             Cleared::Kept(e)
         }
     }
@@ -356,7 +497,6 @@ async fn run(root: &Path, args: &[&str], steps: &mpsc::Sender<Step>, stop: onesh
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     /// A repository whose `post-checkout` hook is `hook`.
     fn repo(hook: &str) -> (PathBuf, Order) {
@@ -465,6 +605,7 @@ mod tests {
         std::fs::write(order.target.join("build/out.bin"), "built\n").unwrap();
         let path = order.target.to_string_lossy().into_owned();
         sharing.join(&path, true);
+        sharing.worked(&path, now_ms());
         sharing.rest(&path);
         (dir, sharing, order)
     }
@@ -561,6 +702,74 @@ mod tests {
         assert!(dir.join("state/worktrees-cleared/wt").exists());
         sharing.left(&order.root, &order.target, false).await;
         assert!(!dir.join("state/worktrees-cleared/wt").exists() && has_branch(&order.root));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// As if nothing had happened in the worktree for two days.
+    fn age(target: &Path) {
+        let log = target.join(git_in(target, &["rev-parse", "--git-path", "logs/HEAD"]));
+        let touched = std::process::Command::new("find").args([target, &log]).args(["-exec", "touch", "-h", "-d", "2 days ago", "{}", "+"]).status();
+        assert!(touched.unwrap().success());
+    }
+
+    #[tokio::test]
+    async fn a_worktree_that_something_else_still_changes_stays_until_that_is_over() {
+        let (dir, sharing, order) = put_away().await;
+        let path = order.target.to_string_lossy().into_owned();
+        // Its own session last worked in it an hour ago: what is newer is another's.
+        let hour_ago = now_ms() - 60 * 60 * 1000;
+        sharing.shares.lock().unwrap().get_mut(&path).unwrap().worked = hour_ago;
+        assert_eq!(cleared(&sharing, &order).await, Cleared::InUse);
+        assert!(order.target.join("build/out.bin").exists() && !dir.join("state/worktrees-cleared/wt").exists());
+
+        // Nothing but a commit is enough, and so is a file deep in what git ignores.
+        age(&order.target);
+        assert!(!in_use(&order.target, hour_ago).await);
+        git_in(&order.target, &["-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "elsewhere"]);
+        assert_eq!(cleared(&sharing, &order).await, Cleared::InUse);
+        std::fs::create_dir_all(order.target.join("build/deep/er")).unwrap();
+        std::fs::write(order.target.join("build/deep/er/out"), "1").unwrap();
+        age(&order.target);
+        std::fs::write(order.target.join("build/deep/er/out"), "2").unwrap();
+        assert_eq!(cleared(&sharing, &order).await, Cleared::InUse);
+        // A time that is still to come says nothing, nor does what a link leads to.
+        age(&order.target);
+        let future = std::fs::File::options().write(true).open(order.target.join("build/out.bin")).unwrap();
+        future.set_modified(SystemTime::now() + QUIET).unwrap();
+        std::os::unix::fs::symlink(&dir, order.target.join("build/link")).unwrap();
+        std::process::Command::new("touch")
+            .args(["-h", "-d", "2 days ago"])
+            .args([order.target.join("build/link"), order.target.join("build")])
+            .status()
+            .unwrap();
+        // Nothing for a day: it goes.
+        assert_eq!(cleared(&sharing, &order).await, Cleared::Removed { branch: "shepherd/test".into() });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_worktree_that_something_else_uses_outlives_its_deleted_session() {
+        let (dir, sharing, order) = put_away().await;
+        let path = order.target.to_string_lossy().into_owned();
+        sharing.shares.lock().unwrap().get_mut(&path).unwrap().worked = 0;
+        std::fs::write(order.target.join("half.txt"), "another's\n").unwrap();
+        sharing.left(&order.root, &order.target, false).await;
+        assert!(order.target.join("half.txt").exists());
+        // Not while it is used, and then not while it holds what is not committed.
+        // (What is to be looked at again is on the disk: the worker may have restarted.)
+        let sharing = Sharing::new(&dir.join("state"));
+        sharing.clear_left().await;
+        age(&order.target);
+        sharing.clear_left().await;
+        assert!(order.target.join("half.txt").exists());
+        git_in(&order.target, &["add", "-A"]);
+        git_in(&order.target, &["-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-qm", "half"]);
+        sharing.clear_left().await;
+        assert!(order.target.exists());
+        age(&order.target);
+        sharing.clear_left().await;
+        assert!(!order.target.exists() && has_branch(&order.root));
+        assert!(!dir.join("state/worktrees-left/wt").exists() && !dir.join("state/worktrees-cleared/wt").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

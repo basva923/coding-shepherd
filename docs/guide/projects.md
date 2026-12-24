@@ -21,8 +21,9 @@ folder of many.
 - Every session runs in a project. A session can work in a
   git worktree of its own, so several sessions can change one repository at
   the same time. Archiving such a session removes its worktree to free the
-  room it took, unless it still holds work that is not committed; its
-  branch stays, and restoring the session makes the worktree again.
+  room it took, unless it still holds work that is not committed or
+  something else changed files in it within the last day; its branch stays,
+  and restoring the session makes the worktree again.
 - The navigation and the board show the sessions of every project, or of
   the one you choose.
 - Conversations held in the folder with the agent's own CLI (`claude`,

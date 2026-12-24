@@ -8,7 +8,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { expect, test, type APIRequestContext } from '@playwright/test';
-import { api, fork, idleSession, lastReply, makeRepo, openSession, replies, said, startSession, tell, waitForState } from '../support';
+import { api, fork, idleSession, lastReply, makeRepo, openSession, replies, said, startSession, tell, trace, waitForState } from '../support';
 
 /** A repository whose `post-checkout` hook is `script`; `$0.go` is a file next to it. */
 function repoWithHook(name: string, script: string): { repo: string; go: () => void } {
@@ -130,6 +130,8 @@ test.describe('the worktree of an archived session', () => {
     commit(tree, 'the work');
     fs.mkdirSync(path.join(tree, 'build'));
     fs.writeFileSync(path.join(tree, 'build/out.bin'), 'megabytes\n');
+    // It was the session that did this: what changes after its last turn is another's work.
+    await tell(request, session.id, 'that was it');
     return { repo, session, tree };
   }
 
@@ -195,10 +197,35 @@ test.describe('the worktree of an archived session', () => {
 
     // Committed, and archived once more: now it goes.
     commit(tree, 'the other half');
-    await waitForState(request, session.id, 'idle');
+    await tell(request, session.id, 'and the other half');
     await archive(request, session.id);
     await expect.poll(() => worktrees(repo)).toBe(1);
     await expect(page.getByText(/Its worktree was removed to free the room it took/)).toBeVisible();
+  });
+
+  test('stays while another session changes files in it', async ({ page, request }) => {
+    const { repo, session, tree } = await worked(request, 'borrowed');
+    // A session in the main checkout goes on in this older worktree, and commits there:
+    // nothing would be lost by removing it, except the folder it works in.
+    const other = await startSession(request, { cwd: repo, prompt: 'hello', title: 'Borrows a worktree' });
+    await waitForState(request, other.id, 'idle');
+    const run = async (command: string, output: string) => {
+      await api(request, 'post', `/api/sessions/${other.id}/shell`, { command });
+      await expect.poll(async () => JSON.stringify((await trace(request, other.id)).filter((event) => event.kind === 'tool_end'))).toContain(output);
+    };
+    await run(`sleep 3; cd '${tree}' && echo more > more.txt && git add -A && git -c user.email=t@example.com -c user.name=t commit -qm more && echo it is committed`, 'it is committed');
+
+    await archive(request, session.id);
+    await openSession(page, session.id);
+    await expect(page.getByText(/Its worktree stays for now: something else than this session changed it lately/)).toBeVisible();
+    expect(worktrees(repo)).toBe(2);
+    await run(`cat '${tree}/more.txt' && echo it is still here`, 'it is still here');
+
+    // Used by the session itself again, and archived with nobody else in it: it goes.
+    await archive(request, session.id, false);
+    await tell(request, session.id, 'mine again');
+    await archive(request, session.id);
+    await expect.poll(() => worktrees(repo)).toBe(1);
   });
 
   test('stays while a fork of the session works in it', async ({ request }) => {

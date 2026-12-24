@@ -94,6 +94,8 @@ const UPDATE_LIMIT: std::time::Duration = std::time::Duration::from_secs(20 * 60
 /// Folders of projects a server may name to one worker; more is not a list
 /// of projects any more.
 const MAX_PROJECTS: usize = 2000;
+/// How often worktrees that something else still used are looked at again.
+const TIDY: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
 /// Whether sessions may run in `dir`, a resolved path: it has to be inside
 /// the folders the machine's owner limited the worker to (`roots`, when
@@ -299,6 +301,7 @@ impl Shared {
                 let Some(meta) = Meta::load(&entry.path()) else { continue };
                 if let Some(worktree) = &meta.worktree {
                     self.worktrees.join(worktree, !meta.put_away);
+                    self.worktrees.worked(worktree, meta.worked_at.unwrap_or(0));
                 }
                 let Some(native_id) = meta.native_id.or(meta.spec.resume) else { continue };
                 natives.insert(native_id, Known { session_id, backend: meta.spec.backend, cwd: meta.cwd, offset: meta.transcript_offset });
@@ -517,6 +520,7 @@ impl Worker {
         self.shared.announced.lock().unwrap().clear();
         if !self.shared.watching.swap(true, Ordering::SeqCst) {
             tokio::spawn(watch(Arc::downgrade(self)));
+            tokio::spawn(tidy(Arc::downgrade(self)));
         }
         // One that has had no event yet may be on its way here.
         self.report_missing(resume.iter().filter(|(_, seq)| **seq > 0).map(|(id, _)| id.clone()).collect());
@@ -701,7 +705,10 @@ impl Worker {
     /// again. The others are not woken for it. After an update there can be
     /// hundreds, and a session that is awake holds its files open: they are
     /// woken one after another, each when the one before it is done.
-    fn put_away(self: &Arc<Self>, sessions: Vec<String>) {
+    ///
+    /// `command` is what each is told: that it is closed, or
+    /// ([`Cmd::LookAgain`]) to look again if it is still put away.
+    fn put_away(self: &Arc<Self>, sessions: Vec<String>, command: fn() -> Cmd) {
         /// A session that was taken up meanwhile does not end: go on.
         const WAIT: std::time::Duration = std::time::Duration::from_secs(300);
         let worker = self.clone();
@@ -717,7 +724,7 @@ impl Worker {
                     }
                 }
                 let Some(mailbox) = worker.mailbox(session_id) else { continue };
-                if mailbox.send(Cmd::Close { delete: false }).is_ok() && !live {
+                if mailbox.send(command()).is_ok() && !live {
                     let _ = tokio::time::timeout(WAIT, mailbox.closed()).await;
                 }
             }
@@ -782,7 +789,7 @@ impl Worker {
                     let _ = mailbox.send(Cmd::Close { delete });
                 }
             }
-            ToWorker::Archived { sessions } => self.put_away(sessions),
+            ToWorker::Archived { sessions } => self.put_away(sessions, || Cmd::Close { delete: false }),
             // Only for a session there is: one this worker lost begins again
             // with its next message.
             ToWorker::Restore { session_id } => {
@@ -1073,6 +1080,18 @@ async fn watch(worker: std::sync::Weak<Worker>) {
         for batch in found.chunks(external::FOUND_BATCH) {
             worker.shared.send(ToServer::Found { conversations: batch.to_vec() });
         }
+    }
+}
+
+/// Look again, every [`TIDY`], at the worktrees that had to stay because
+/// something else than their sessions used them.
+async fn tidy(worker: std::sync::Weak<Worker>) {
+    loop {
+        let Some(worktrees) = worker.upgrade().map(|w| w.shared.worktrees.clone()) else { return };
+        worktrees.clear_left().await;
+        tokio::time::sleep(TIDY).await;
+        let Some(worker) = worker.upgrade() else { return };
+        worker.put_away(worktrees.take_later(), || Cmd::LookAgain);
     }
 }
 
@@ -1743,6 +1762,45 @@ mod tests {
         })
         .await
         .expect("the worktree goes with its session");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_worktree_that_had_to_stay_is_looked_at_again_unless_its_session_was_taken_up() {
+        let dir = std::env::temp_dir().join(format!("shepherd-worker-test-{}", shepherd_protocol::enc::random_b32(8)));
+        let (root, state) = (dir.join("repo"), dir.join("state"));
+        std::fs::create_dir_all(&root).unwrap();
+        let git = |args: &[&str]| assert!(std::process::Command::new("git").args(args).current_dir(&root).output().unwrap().status.success(), "git {args:?}");
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(root.join(".gitignore"), "build/\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-qm", "init"]);
+        let tree = state.join("worktrees/repo-u");
+        let (worker, mut rx) = test_worker(&state);
+        worker.connected(HashMap::new());
+        let spec = SessionSpec { worktree: Some(Default::default()), ..spec(&root) };
+        worker.handle(ToWorker::Start { session_id: "ses_u".into(), spec, prompt: None, source: String::new(), after: 0 }).await;
+        drain(&mut rx, SessionState::Idle).await;
+        // Something else builds in it, later than the session worked there.
+        tokio::time::sleep(std::time::Duration::from_millis(2200)).await;
+        std::fs::create_dir(tree.join("build")).unwrap();
+        worker.handle(ToWorker::Close { session_id: "ses_u".into(), delete: false }).await;
+        until_told(&mut rx, "Its worktree stays for now").await;
+        assert!(tree.join("build").exists());
+        let later = worker.shared.worktrees.take_later();
+        assert_eq!(later, ["ses_u"]);
+
+        // Taken up before it is looked at again: the session goes on.
+        worker.handle(ToWorker::Restore { session_id: "ses_u".into() }).await;
+        worker.put_away(later.clone(), || Cmd::LookAgain);
+        worker.handle(say("ses_u", "still here")).await;
+        drain(&mut rx, SessionState::Idle).await;
+        assert!(tree.join("build").exists() && !Meta::load(&worker.shared.session_dir("ses_u")).unwrap().put_away);
+
+        // Archived again. That turn is newer than the build: nothing else uses it.
+        worker.handle(ToWorker::Close { session_id: "ses_u".into(), delete: false }).await;
+        until_told(&mut rx, "Its worktree was removed").await;
+        assert!(!tree.exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

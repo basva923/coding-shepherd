@@ -199,6 +199,9 @@ pub enum Cmd {
     Again,
     /// The session was restored from the archive (see [`Actor::take_up`]).
     Restore,
+    /// The worktree of a session that is put away had to stay because
+    /// something else used it: look again (see [`Actor::put_away`]).
+    LookAgain,
 }
 
 impl Cmd {
@@ -257,6 +260,11 @@ pub struct Meta {
     /// [`worktree::clear`]): it gets no agent until that is there again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub put_away: bool,
+    /// When the session last worked: the end of its last turn, or of the
+    /// last command the user ran in it, in Unix milliseconds. What changes
+    /// in its worktree after that is not its doing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worked_at: Option<i64>,
     /// The session was here before and its state was lost: it begins again
     /// (see [`Cmd::Again`]), in the worktree it had when that is still there.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -353,6 +361,11 @@ impl Meta {
                 let native_id = meta.native_id.as_deref()?;
                 external::transcript(&meta.spec.backend, native_id, &meta.cwd, true)
             });
+        }
+        // From before this was noted: its record was last written about then.
+        if meta.worked_at.is_none() {
+            let written = std::fs::metadata(dir.join("meta.json")).and_then(|file| file.modified()).ok();
+            meta.worked_at = written.and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok()).map(|at| at.as_millis() as i64);
         }
         Some(meta)
     }
@@ -794,10 +807,24 @@ impl Actor {
         if self.state == Some(state) {
             return;
         }
+        // Closing a session that was at rest is not work.
+        if state != SessionState::Closed || self.state.is_some_and(SessionState::is_active) {
+            self.worked();
+        }
         self.state = Some(state);
         self.shared.mark_active(&self.id, state.is_active());
         self.persist_at(kind::STATE, json!({"state": state, "reason": reason}), ts);
         self.save_meta();
+    }
+
+    /// The session worked until now (see [`Meta::worked_at`]). Saved by
+    /// whoever says so.
+    fn worked(&mut self) {
+        let now = now_ms();
+        self.meta.worked_at = Some(now);
+        if let Some(worktree) = &self.meta.worktree {
+            self.shared.worktrees.worked(worktree, now);
+        }
     }
 
     fn save_meta(&mut self) {
@@ -997,6 +1024,8 @@ impl Actor {
             }
             // Taken up above, when it was put away.
             Cmd::Restore => {}
+            // One that was taken up meanwhile keeps its worktree.
+            Cmd::LookAgain => return !self.meta.put_away || self.put_away(),
             Cmd::Ack(seq) => self.spool.ack(seq),
             Cmd::Resync(seq) => {
                 self.spool.ack(seq);
@@ -1168,6 +1197,13 @@ impl Actor {
                 "Its worktree was removed to free the room it took. Branch {branch} keeps what was committed, and the worktree is made again when the session is restored."
             ),
             worktree::Cleared::Kept(why) if say => format!("Its worktree stays where it is: {why}. Deleting the session removes it."),
+            worktree::Cleared::InUse => {
+                self.shared.worktrees.look_later(&self.id);
+                if !say {
+                    return;
+                }
+                "Its worktree stays for now: something else than this session changed it lately, and may still be using it. It is removed once nothing has changed in it for a day.".to_owned()
+            }
             _ => return,
         };
         self.persist(kind::INFO, json!({"sub": "worktree", "text": text}));
@@ -1375,6 +1411,7 @@ impl Actor {
 
     fn shell_ended(&mut self, id: &str, ok: bool, exit_code: Option<i32>, output: String) {
         self.meta.shells.retain(|open| open != id);
+        self.worked();
         self.persist(kind::TOOL_END, json!({"id": id, "ok": ok, "output": output, "exit_code": exit_code}));
         self.save_meta();
     }

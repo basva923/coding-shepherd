@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **A worktree that is still being used is no longer removed.** Archiving or
+  deleting a session removed its worktree also when another session (or you)
+  was working in that folder. It now stays when anything in it changed after
+  its own session last worked there, and goes once nothing has changed in it
+  for a day.
+
 ## [0.19.0] - 2026-12-22
 
 ### Added

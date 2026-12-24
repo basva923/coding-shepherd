@@ -350,7 +350,10 @@ here has an end-to-end test (named in brackets; `smoke` is
   deleted meanwhile is made again where it was. A worktree that forks
   share stays while one of them is not archived. Sessions archived earlier,
   or while their worker was offline, are cleared when the worker next
-  connects. Deleting a session removes its worktree whatever is in it
+  connects. Deleting a session removes its worktree whatever is in it.
+  A worktree that something else than its own session changed within the
+  last day — the agent of another session, a person, a build — stays in both
+  cases, and is removed once nothing has changed in it for a day
   [worktree, unit tests in `worktree.rs` and `lib.rs` of the worker].
 - A running tool call shows how long it has been at it [worktree].
 - **Review**: comment on lines of the diff (added, unchanged and removed

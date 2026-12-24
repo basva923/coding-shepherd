@@ -1929,7 +1929,24 @@ worktree whose sessions are all put away is **cleared away**
   output, installed packages, the bulk of it — goes: that is the point, and
   it is what the repository's hook makes again. The branch stays, and the
   session says what happened (`info`, `sub: "worktree"`): removed, or kept
-  and why. Deleting a session still removes its worktree whatever is in it.
+  and why. Deleting a session still removes its worktree whatever is in it,
+  unless something else uses it:
+- **Nor is a folder something else works in.** An agent goes where it is
+  told, and that can be the older worktree of another session; so can a
+  person in a terminal. All is committed there, and removing it still breaks
+  their work. The worker notes when a worktree's own sessions last worked in
+  it (`Meta::worked_at`: the end of a turn, or of a command of the user's).
+  A file or folder in it that changed later, or a later entry in its git log,
+  is something else's doing, and when that is less than a day ago the
+  worktree stays (`worktree::in_use`). What git ignores counts: a build that
+  runs there is use. It is the last thing looked at before the worktree goes,
+  and it stops at the first change it finds. The worker looks again every
+  hour (`tidy` in `lib.rs`), so the worktree goes by itself in the end. One
+  whose last session was *deleted* has no session left to look for it: it is
+  noted in `worktrees-left/<name>`, and from then on goes by the rule of
+  archived ones, because what is not committed there may be another's. What
+  this does not see: a session that only reads there, and changes made
+  before the worktree's own session last worked.
 - **Restoring brings it back, and so does writing to the session.** The
   server says `ToWorker::Restore` when a session leaves the archive; a
   message, a command or a side question for a session that is put away
@@ -2222,6 +2239,11 @@ worktree whose sessions are all put away is **cleared away**
   owner's repository, of adding files to git that were never meant to be in
   it, and of a restore that has to put a working tree and an index back as
   they were. Committing is the owner's (or the agent's) to do.
+- **Finding out who uses a worktree from what agents say they do.** The
+  paths in tool calls would name the session, but not what a script it runs
+  does, a relative path, a terminal or an editor; and an open session that
+  once looked into a worktree would hold on to it for weeks. The files
+  themselves tell whether something is going on there.
 - **Emptying the worktree but leaving it registered.** The branch would stay
   "checked out" in a folder that holds nothing: it could not be checked out
   elsewhere or deleted after a merge, and `git worktree list` would keep
