@@ -20,8 +20,8 @@ Only the latest release receives security fixes.
 
 ## Scope
 
-The security model is described in the
-[README](README.md#security-model). Of particular interest:
+The security model is described in
+[docs/SECURITY-MODEL.md](docs/SECURITY-MODEL.md). Of particular interest:
 
 - authentication bypasses (passkeys, registration tokens, session cookies);
 - a worker reaching data or sessions of another worker, or acting after it
