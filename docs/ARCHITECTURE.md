@@ -349,6 +349,69 @@ command the user runs themselves in the session's folder (`worker/shell.rs`).
 - **Only where there is a folder.** Coding sessions; Shepherd's
   conversations have none, and say so.
 
+## A terminal
+
+A session's fourth view is the owner's own shell in its folder, on the
+machine of its worker (`worker/src/terminal.rs`, `server/src/terminal.rs`,
+`web/src/{screen,terminal}.ts`). `!command` stays the way to run something
+that the agent should know about; the terminal is for what needs one.
+
+It gives a signed-in owner no power they did not have — an agent or a `!`
+runs anything too. So the design is about not giving any to somebody else:
+
+- **It belongs to the sign-in that opened it.** Another sign-in of the same
+  owner is told there is none (404). It ends with the sign-in, however that
+  ends, and what runs in it is ended as well: a stolen or forgotten browser
+  leaves no shell behind.
+- **Requests, not a WebSocket.** Browsers let any site open a WebSocket to
+  any other, which has made more than one local terminal server run commands
+  for strangers. Typing is a `POST` with the checks every change has
+  (`Origin`, `SameSite=Strict`), and what is printed is the body of one `GET`
+  that does not end. The page sends one request at a time, with all that was
+  typed meanwhile in the next, so order is kept and a round trip is the only
+  delay. After a failure nothing is sent again: a command must not run twice.
+- **Only a button opens one.** Not the address, not `/terminal`, not a tool
+  of Shepherd's, a routine or a spoken word.
+- **What it prints is hostile.** `cat` of a file from a repository is enough.
+  The emulator can put characters on a grid and nothing else: titles, links
+  and the clipboard are read to their end and dropped, marks that turn text
+  around are dropped, every number is bounded. It answers two questions —
+  where the cursor is, what kind of terminal this is — with numbers of ours,
+  never with text a program chose, because an answer is typed into the
+  shell. The page draws text nodes, no HTML. Our own emulator, some 800
+  lines, rather than a dependency many times that size.
+- **Pasted text is stripped of control characters**, so that it cannot end
+  the marks a shell puts around a paste; where a program does not mark
+  pastes, several lines are asked about first.
+- **Recorded: that there was one.** Opening and ending are in the security
+  log, and one that cannot be recorded is not opened. Nothing of what was
+  typed or printed is stored: passwords are typed in terminals. The last
+  512 kB are in the server's memory for a page that comes back, and go with
+  the terminal.
+- **Both ways are bounded.** The worker sends a window of bytes and waits
+  until they were read (the same scheme as port forwarding); one that sends
+  more, or speaks for a terminal of another worker, is cut off. A program
+  that prints without end waits for the page, or runs on when there is none.
+- **It does not linger.** It ends when it is closed, when its session is
+  archived or deleted, when the link to the worker drops, and after half an
+  hour that no page showed it. A worker does not restart into an update
+  under one.
+
+What this does not do: the shell runs as the user the worker runs as, and so
+do the agents. A program of the same user can read and write that user's
+terminals on most systems. An agent on code you do not trust belongs on a
+worker of its own, terminal or not; do not type a password there that this
+code must not have.
+
+A connected page holds one connection, and only while the view is shown: over
+HTTP/1.1 a browser has six for one server. It counts the bytes it read and
+goes on at that one, so another view, a lost connection or a reload is not a
+gap. What was printed before a page came is drawn without answering what
+programs asked in it — it was answered then.
+
+The screen is drawn outside React, once per frame, and only the lines that
+changed. 2000 lines that scrolled off are kept.
+
 ## Copilot as in a terminal
 
 A coding session has what the Copilot CLI has in a terminal in the same
@@ -1559,7 +1622,27 @@ worktree of its repository, see below —
   another failure the next edit, the worker's return or "Try again" does it.
   A page that is closed with something unsaved asks first.
 - When a turn ends the open file is read again, and replaced only if it is
-  another version and nothing was typed: the cursor stays where it was.
+  another version and nothing was typed: the cursor stays where it was. A
+  read that fails for a passing reason (the worker does not answer) replaces
+  nothing, and a file that was gone is looked for again.
+- Whether a file is shown rendered belongs to the open file too, not to the
+  component: a new version, or a look at the conversation, leaves the preview
+  as it is. Only another file, or a link to a line, goes to the editor. A link
+  is followed once, not again whenever the worker reconnects.
+- Making, moving, copying and deleting are orders to the worker like the
+  rest, held to the folder the same way, and none of them replaces anything:
+  a name that is taken is refused, so that a rename or a new file cannot
+  cost another one. A folder is only deleted when the request says
+  `recursive`, never the top one, and links in it are removed, not followed.
+  A name can still be taken between the look and the move by another program
+  of the same user; that is not a boundary.
+- A move and a delete wait for the save that is under way and hold up the
+  next (`OpenFile.alone`): one that crossed them would bring the old name
+  back. The open file goes along with what is not saved yet, and so do its
+  review comments.
+- The rows of the tree (`FileTree.tsx`) are a component of their own that is
+  drawn again only when a listing changes, with one set of handlers for all
+  rows: typing next to a tree of thousands of files costs nothing in it.
 - Downloads are always `application/octet-stream` attachments under a
   `sandbox` policy; previews are built in the page from the bytes. A file
   from a repository can therefore never run as a page of this origin.
@@ -1575,6 +1658,13 @@ browser breaks them, with the same rules in the textarea and in the copy, so
 the heights come from the browser as well. Most lines certainly fit; the others
 are measured once, together, in a hidden element (`Ruler` in `web/src/wrap.ts`),
 and remembered until the width changes. A keystroke measures one line at most.
+
+What the keys do to whole lines (`edits.ts`) and finding text (`find.ts`) are
+functions of the text without a page. Each results in one replacement that is
+made as if it were typed, so that the browser's own undo takes it back. The
+browser's time for that grows with the square of the number of lines, though —
+8000 lines take it most of a minute — so a change of more than a few hundred
+lines sets the text directly, and the editor remembers how to undo that one.
 
 ## The other worktrees of a repository
 
@@ -2111,13 +2201,15 @@ worktree whose sessions are all put away is **cleared away**
   repository it works on; what gets a listener on the owner's laptop is
   the owner's decision, made on a page or said to Shepherd.
 
-- **A terminal in the browser.** The obvious way to "run something in the
-  session's folder": a pseudo-terminal on the worker and a terminal emulator
-  in the page. It is a second product — escape sequences, resizing, a
-  stream that must never lag, a session that outlives the page — and what
-  it shows is not a trace: it cannot be stored as what happened, searched,
-  or told to the agent. A command that runs to its end and prints lines is
-  all of that for free. What needs a terminal has one: the machine's.
+- **A terminal instead of `!`.** We said no to a terminal in the browser
+  for a long time, because what it shows is not a trace: it cannot be stored
+  as what happened, searched, or told to the agent. That is still so, and why
+  `!` stayed when the terminal came (see "A terminal"). Telling the agent
+  what happens in the terminal was not added: it would send along what is
+  typed at a password prompt.
+- **A terminal for Shepherd's tools.** Letting Shepherd or an agent open or
+  read one would make what a repository prints a way to the keyboard. They
+  run commands of their own.
 - **Running `!` through the agent.** Asking the agent to run the command
   would need no new path at all. It costs a turn and a model call for
   something that needs neither, waits for the turn that is running, and the

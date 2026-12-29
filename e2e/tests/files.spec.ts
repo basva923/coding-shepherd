@@ -2,7 +2,7 @@
 import { expect, test, type Page } from '@playwright/test';
 import fs from 'node:fs';
 import path from 'node:path';
-import { makeRepo, notice, openSession, startSession, waitForState } from '../support';
+import { api, makeRepo, notice, openSession, replies, startSession, tell, waitForState } from '../support';
 
 /** A valid 2×2 PNG. */
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAFElEQVR4nGP8z8Dwn4GBgYGJAQoAHxcCAr7cO2QAAAAASUVORK5CYII=', 'base64');
@@ -242,6 +242,91 @@ test.describe('files', () => {
     await expect(editor(page)).toBeVisible();
   });
 
+  test('a preview stays while the conversation goes on, and after a look at it', async ({ page, request }) => {
+    const preview = page.locator('.viewer-scroll .md');
+    await openFile(page, 'notes.md');
+    await page.getByRole('button', { name: 'Preview' }).click();
+    await expect(preview).toBeVisible();
+    // A turn ends: the file is looked at again.
+    const again = page.waitForResponse((response) => response.url().includes('/files/text?path=notes.md'));
+    await tell(request, sessionId, 'parrot spoken');
+    await again;
+    await expect(preview).toBeVisible();
+    await page.getByRole('tab', { name: 'Chat' }).click();
+    await expect(replies(page).last()).toContainText('spoken');
+    await page.getByRole('tab', { name: 'Files' }).click();
+    await expect(preview).toBeVisible();
+    // A link to a line is about the source.
+    await page.goto(`/#/s/${sessionId}/files/notes.md/3`);
+    await expect(editor(page)).toBeVisible();
+    // Another file starts in the editor.
+    await page.getByRole('button', { name: 'Preview' }).click();
+    await openFile(page, 'diagram.md');
+    await expect(editor(page)).toHaveValue(/^# Flow/);
+  });
+
+  test('a preview stays when the file cannot be read for a moment', async ({ page, request }) => {
+    const preview = page.locator('.viewer-scroll .md');
+    await openFile(page, 'notes.md');
+    await page.getByRole('button', { name: 'Preview' }).click();
+    await expect(preview).toBeVisible();
+    await page.route('**/files/text?*', (route) => route.fulfill({ status: 503, json: { error: 'the worker did not answer' } }));
+    const refused = page.waitForResponse((response) => response.url().includes('/files/text?') && response.status() === 503);
+    await tell(request, sessionId, 'parrot busy');
+    await refused;
+    await waitForState(request, sessionId, 'idle');
+    // Time for the page to act on the refusal.
+    await page.waitForTimeout(300);
+    await expect(preview).toBeVisible();
+  });
+
+  test('a preview follows the file when the agent rewrites it', async ({ page, request }) => {
+    const file = path.join(repo, 'rewritten.md');
+    fs.writeFileSync(file, '# First plan\n');
+    await page.getByRole('button', { name: 'Refresh', exact: true }).click();
+    await openFile(page, 'rewritten.md');
+    await page.getByRole('button', { name: 'Preview' }).click();
+    const preview = page.locator('.viewer-scroll .md');
+    await expect(preview.getByRole('heading', { name: 'First plan' })).toBeVisible();
+    fs.writeFileSync(file, '# Second plan\n');
+    await tell(request, sessionId, 'parrot rewritten');
+    await expect(preview.getByRole('heading', { name: 'Second plan' })).toBeVisible();
+    // Looked at just when it was gone, it is back with the next look.
+    await waitForState(request, sessionId, 'idle');
+    fs.rmSync(file);
+    await tell(request, sessionId, 'parrot removed');
+    await expect(page.locator('.viewer-body')).toContainText('No such file');
+    await waitForState(request, sessionId, 'idle');
+    fs.writeFileSync(file, '# Third plan\n');
+    await tell(request, sessionId, 'parrot replaced');
+    await expect(preview.getByRole('heading', { name: 'Third plan' })).toBeVisible();
+  });
+
+  test('a worker that was away does not bring back the file a link opened', async ({ page, request }) => {
+    // Followed by polling, so that what the page hears of the worker is ours to say.
+    let online = true;
+    const { workers } = await api<{ workers: { online: boolean }[] }>(request, 'get', '/api/bootstrap');
+    await page.route('**/api/live', (route) => route.abort());
+    await page.route('**/api/bootstrap', async (route) => {
+      const response = await route.fetch();
+      await route.fulfill({ response, json: { ...(await response.json()), workers: workers.map((worker) => ({ ...worker, online })) } });
+    });
+    await page.goto(`/#/s/${sessionId}/files/data.csv`);
+    await page.reload();
+    await expect(editor(page)).toHaveValue(/^id,name/);
+    await openFile(page, 'notes.md');
+    await page.getByRole('button', { name: 'Preview' }).click();
+    const preview = page.locator('.viewer-scroll .md');
+    await expect(preview).toBeVisible();
+    online = false;
+    await expect(page.getByText('The worker is offline.')).toBeVisible({ timeout: 15_000 });
+    online = true;
+    await expect(tree(page).getByRole('button', { name: 'notes.md' })).toBeVisible({ timeout: 15_000 });
+    await page.waitForTimeout(300);
+    await expect(page.locator('.viewer-path')).toContainText('notes.md');
+    await expect(preview).toBeVisible();
+  });
+
   test('mermaid blocks are drawn as diagrams', async ({ page }) => {
     await openFile(page, 'diagram.md');
     await page.getByRole('button', { name: 'Preview' }).click();
@@ -350,5 +435,221 @@ test.describe('files', () => {
     // Leaving the view saved it, without waiting for a pause in the typing.
     await expect(page.getByTitle('Unsaved changes')).toHaveCount(0);
     expect(fs.readFileSync(path.join(repo, 'data.csv'), 'utf8')).toMatch(/3,Grace,100$/);
+  });
+
+  // ---- files and folders ------------------------------------------------------------------
+
+  const row = (page: Page, name: string) => tree(page).getByRole('button', { name, exact: true });
+  const menu = (page: Page) => page.getByRole('menu');
+  const choose = async (page: Page, name: string, item: string) => {
+    await row(page, name).click({ button: 'right' });
+    await menu(page).getByRole('menuitem', { name: item }).click();
+  };
+  const at = (...parts: string[]) => path.join(repo, 'tidy', ...parts);
+  /** A folder of its own for each test, open in the tree. */
+  const tidy = async (page: Page, files: Record<string, string>) => {
+    fs.rmSync(at(), { recursive: true, force: true });
+    for (const [name, text] of Object.entries(files)) {
+      fs.mkdirSync(path.dirname(at(name)), { recursive: true });
+      fs.writeFileSync(at(name), text);
+    }
+    await tree(page).getByRole('button', { name: 'Refresh' }).click();
+    await openFile(page, 'tidy');
+  };
+
+  test('folders are made and removed from the menu of a right click', async ({ page }) => {
+    await tidy(page, { 'a.txt': 'a\n' });
+    await choose(page, 'tidy', 'New folder…');
+    const dialog = page.getByRole('dialog', { name: 'New folder' });
+    await dialog.getByRole('textbox').fill('one/two');
+    await dialog.getByRole('button', { name: 'Create' }).click();
+    await expect(row(page, 'two')).toBeVisible();
+    expect(fs.statSync(at('one/two')).isDirectory()).toBe(true);
+    // It is where the next file goes.
+    await page.getByRole('button', { name: 'New file in tidy/one/two' }).click();
+    await page.getByRole('dialog').getByRole('textbox').fill('b.txt');
+    await page.keyboard.press('Enter');
+    await expect(page.locator('.viewer-path')).toContainText('tidy/one/two/b.txt');
+
+    // Declined, nothing happens; accepted, the folder goes, and the open file in it.
+    page.once('dialog', (asked) => asked.dismiss());
+    await choose(page, 'one', 'Delete');
+    expect(fs.existsSync(at('one/two/b.txt'))).toBe(true);
+    page.once('dialog', (asked) => {
+      expect(asked.message()).toContain('everything in it');
+      void asked.accept();
+    });
+    await choose(page, 'one', 'Delete');
+    await expect(row(page, 'one')).toHaveCount(0);
+    await expect(page.getByText('Pick a file')).toBeVisible();
+    expect(fs.existsSync(at('one'))).toBe(false);
+    expect(fs.existsSync(at('a.txt'))).toBe(true);
+  });
+
+  test('a file is renamed while it is being edited, and nothing typed is lost', async ({ page }) => {
+    await tidy(page, { 'notes.txt': 'one\n' });
+    await openFile(page, 'notes.txt');
+    await editor(page).click();
+    await page.keyboard.press('Control+End');
+    await page.keyboard.type('typed');
+    await row(page, 'notes.txt').focus();
+    await page.keyboard.press('F2');
+    const dialog = page.getByRole('dialog', { name: 'Rename or move' });
+    // Only the name is selected: typing replaces that and keeps the ending.
+    await expect(dialog.getByRole('textbox')).toBeFocused();
+    await page.keyboard.type('plan');
+    await expect(dialog.getByRole('textbox')).toHaveValue('tidy/plan.txt');
+    await page.keyboard.press('Enter');
+    await expect(page.locator('.viewer-path')).toContainText('tidy/plan.txt');
+    await expect(editor(page)).toHaveValue('one\ntyped');
+    await expect.poll(() => fs.readFileSync(at('plan.txt'), 'utf8')).toBe('one\ntyped');
+    await expect(page.getByTitle('Unsaved changes')).toHaveCount(0);
+    expect(fs.existsSync(at('notes.txt'))).toBe(false);
+    await editor(page).click();
+    await page.keyboard.press('Control+End');
+    await page.keyboard.type(' more');
+    await expect.poll(() => fs.readFileSync(at('plan.txt'), 'utf8')).toBe('one\ntyped more');
+    expect(fs.existsSync(at('notes.txt'))).toBe(false);
+    // And back.
+    await notice(page, 'is now tidy/plan.txt').getByRole('button', { name: 'Undo' }).click();
+    await expect(row(page, 'notes.txt')).toBeVisible();
+    await expect(page.locator('.viewer-path')).toContainText('tidy/notes.txt');
+  });
+
+  test('files are dragged to another folder', async ({ page }) => {
+    await tidy(page, { 'loose.txt': 'x\n', 'box/other.txt': 'y\n' });
+    await row(page, 'loose.txt').dragTo(row(page, 'box'));
+    await expect.poll(() => fs.existsSync(at('box/loose.txt'))).toBe(true);
+    await expect(row(page, 'other.txt')).toBeVisible();
+    // Nothing that is there is replaced.
+    fs.writeFileSync(at('other.txt'), 'mine\n');
+    await tree(page).getByRole('button', { name: 'Refresh' }).click();
+    await expect(row(page, 'other.txt')).toHaveCount(2);
+    await row(page, 'other.txt').last().dragTo(row(page, 'box'));
+    await expect(notice(page, 'already exists')).toBeVisible();
+    expect(fs.readFileSync(at('box/other.txt'), 'utf8')).toBe('y\n');
+    expect(fs.readFileSync(at('other.txt'), 'utf8')).toBe('mine\n');
+  });
+
+  test('a copy, a name that is taken, and the menu by keyboard', async ({ page }) => {
+    await tidy(page, { 'a.txt': 'a\n' });
+    await choose(page, 'a.txt', 'Duplicate…');
+    await expect(page.getByRole('dialog').getByRole('textbox')).toHaveValue('tidy/a copy.txt');
+    await page.keyboard.press('Enter');
+    await expect(page.locator('.viewer-path')).toContainText('tidy/a copy.txt');
+    expect(fs.readFileSync(at('a copy.txt'), 'utf8')).toBe('a\n');
+
+    // A new file never empties one there is.
+    await choose(page, 'a.txt', 'New file…');
+    await page.getByRole('dialog').getByRole('textbox').fill('a.txt');
+    await page.keyboard.press('Enter');
+    await expect(notice(page, 'already exists')).toBeVisible();
+    expect(fs.readFileSync(at('a.txt'), 'utf8')).toBe('a\n');
+    await page.keyboard.press('Escape');
+
+    await row(page, 'a.txt').focus();
+    await page.keyboard.press('Shift+F10');
+    await expect(menu(page)).toBeVisible();
+    await page.keyboard.press('ArrowDown');
+    await expect(menu(page).getByRole('menuitem', { name: 'Open' })).toBeFocused();
+    await page.keyboard.press('End');
+    await expect(menu(page).getByRole('menuitem', { name: 'Delete' })).toBeFocused();
+    await page.keyboard.press('Escape');
+    await expect(menu(page)).toHaveCount(0);
+    await expect(row(page, 'a.txt')).toBeFocused();
+    page.once('dialog', (asked) => asked.accept());
+    await page.keyboard.press('Delete');
+    await expect(row(page, 'a.txt')).toHaveCount(0);
+    expect(fs.existsSync(at('a.txt'))).toBe(false);
+  });
+
+  test('an upload that would replace a file asks first', async ({ page }) => {
+    await tidy(page, { 'a.txt': 'mine\n' });
+    const upload = (text: string) => page.getByLabel('Upload files').setInputFiles([{ name: 'a.txt', mimeType: 'text/plain', buffer: Buffer.from(text) }]);
+    const asked = page.waitForEvent('dialog').then((dialog) => dialog.dismiss());
+    await upload('theirs\n');
+    await asked;
+    expect(fs.readFileSync(at('a.txt'), 'utf8')).toBe('mine\n');
+    page.once('dialog', (dialog) => dialog.accept());
+    await upload('theirs\n');
+    await expect.poll(() => fs.readFileSync(at('a.txt'), 'utf8')).toBe('theirs\n');
+  });
+
+  // ---- finding and editing ------------------------------------------------------------------
+
+  test('find, replace and go to a line', async ({ page }) => {
+    await tidy(page, { 'words.ts': 'let one = 1;\nlet two = one;\n// One more\n' });
+    await openFile(page, 'words.ts');
+    await editor(page).click();
+    await page.keyboard.press('Control+f');
+    const bar = page.getByRole('search');
+    await bar.getByRole('textbox', { name: 'Find' }).fill('one');
+    await expect(bar.getByRole('status')).toHaveText('1/3');
+    await expect(page.locator('.editor-code .found')).toHaveCount(3);
+    await page.keyboard.press('Enter');
+    await expect(bar.getByRole('status')).toHaveText('2/3');
+    await bar.getByRole('button', { name: 'Match case' }).click();
+    await expect(page.locator('.editor-code .found')).toHaveCount(2);
+
+    await bar.getByRole('button', { name: 'Replace…' }).click();
+    await bar.getByRole('textbox', { name: 'Replace with' }).fill('$&uno');
+    await bar.getByRole('button', { name: 'All' }).click();
+    await expect(editor(page)).toHaveValue('let $&uno = 1;\nlet two = $&uno;\n// One more\n');
+    await bar.getByRole('textbox', { name: 'Find' }).press('Escape');
+    await expect(bar).toHaveCount(0);
+    // All of it is one step back.
+    await page.keyboard.press('Control+z');
+    await expect(editor(page)).toHaveValue('let one = 1;\nlet two = one;\n// One more\n');
+
+    await page.keyboard.press('Control+g');
+    await page.getByRole('textbox', { name: 'Line' }).fill('2');
+    await page.keyboard.press('Enter');
+    await page.keyboard.type('X');
+    await expect(editor(page)).toHaveValue('let one = 1;\nXlet two = one;\n// One more\n');
+  });
+
+  test('tab and comments work on the selected lines', async ({ page }) => {
+    await tidy(page, { 'code.ts': 'a();\nb();\n' });
+    await openFile(page, 'code.ts');
+    await editor(page).click();
+    await page.keyboard.press('Control+a');
+    await page.keyboard.press('Tab');
+    await expect(editor(page)).toHaveValue('  a();\n  b();\n');
+    await page.keyboard.press('Control+/');
+    await expect(editor(page)).toHaveValue('  // a();\n  // b();\n');
+    await page.keyboard.press('Control+/');
+    await page.keyboard.press('Shift+Tab');
+    await expect(editor(page)).toHaveValue('a();\nb();\n');
+    await page.keyboard.press('Control+z');
+    await expect(editor(page)).toHaveValue('  a();\n  b();\n');
+    // Escape, and Tab leaves the editor.
+    await page.keyboard.press('Escape');
+    await page.keyboard.press('Tab');
+    await expect(editor(page)).not.toBeFocused();
+  });
+
+  test('replacing everything in a large file is quick', async ({ page }) => {
+    await tidy(page, { 'large.txt': 'some words on a line\n'.repeat(15_000) });
+    await openFile(page, 'large.txt');
+    await expect(editor(page)).toHaveValue(/words/);
+    await editor(page).click();
+    await page.keyboard.press('Control+h');
+    const bar = page.getByRole('search');
+    await bar.getByRole('textbox', { name: 'Find' }).fill('words');
+    await expect(bar.getByRole('status')).toContainText('/15000');
+    await bar.getByRole('textbox', { name: 'Replace with' }).fill('text');
+    const started = Date.now();
+    await bar.getByRole('button', { name: 'All' }).click();
+    await expect(bar.getByRole('status')).toHaveText('None');
+    console.log(`      replaced 15000 in ${Date.now() - started} ms`);
+    expect(Date.now() - started).toBeLessThan(5000);
+    await expect.poll(() => fs.readFileSync(at('large.txt'), 'utf8').includes('words')).toBe(false);
+    // Also here it is one step back, after what was typed since.
+    await editor(page).focus();
+    await page.keyboard.type('x');
+    await page.keyboard.press('Control+z');
+    await page.keyboard.press('Control+z');
+    await expect(editor(page)).toHaveValue(/^some words on a line\n/);
+    await expect.poll(() => fs.readFileSync(at('large.txt'), 'utf8')).toBe('some words on a line\n'.repeat(15_000));
   });
 });

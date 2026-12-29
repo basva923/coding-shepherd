@@ -600,6 +600,7 @@ async fn remove_worker(req: &mut Request) -> Api {
     let hub = &app().hub;
     let uninstalling = hub.remove_worker(&id, true).await?;
     app().forwards.worker_removed(&id).await;
+    app().terminals.worker_gone(&id);
     let detail = format!("{id}{}", if uninstalling { " (uninstalling)" } else { " (offline: uninstalls when it connects)" });
     hub.db.write_behind(move |c| store::audit(c, "owner", "worker.removed", &detail), |_| {});
     Ok(json!({"ok": true, "uninstalling": uninstalling}))

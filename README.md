@@ -110,8 +110,8 @@ And while you are away:
 | --- | --- |
 | ![Routines: a triage every weekday morning, a dependency check every night, and a prompt to use by hand](docs/images/routines.webp) | ![Spending: a bar for every day, divided by project](docs/images/spending.webp) |
 
-There is more: fork a conversation, edit files, forward a port to your own
-computer, teach Shepherd how you work. [The full list](docs/FEATURES.md).
+There is more: fork a conversation, edit files, open a terminal, forward a
+port to your own computer, teach Shepherd how you work. [The full list](docs/FEATURES.md).
 
 <sub>The pictures show the real app with made-up projects.</sub>
 

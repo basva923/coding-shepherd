@@ -49,11 +49,12 @@ export default defineConfig({
       // A fresh data directory every run. The real Copilot CLI is kept out,
       // and Claude Code is a scripted stand-in: nothing spends credits. The
       // owner's default agent is the scripted mock (see global-setup.ts).
+      // Terminals get a shell that reads no profile and keeps no history.
       command: `rm -rf "${TMP}" && mkdir -p "${DATA_DIR}" && ${VOICE_MODELS ? `ln -s "${VOICE_MODELS}" "${DATA_DIR}/voice" && ` : ''}exec "${BIN_DIR}/shepherd" --mock --listen 127.0.0.1:${PORT} --public-url ${BASE_URL} --data-dir "${DATA_DIR}"`,
       url: `${BASE_URL}/api/auth/state`,
       reuseExistingServer: false,
       stdout: 'pipe',
-      env: { COPILOT_CLI_PATH: '/nonexistent/copilot', CLAUDE_CLI_PATH: FAKE_CLAUDE, CLAUDE_CONFIG_DIR: CLAUDE_DIR, SHEPHERD_UPDATE_URL: `http://localhost:${FEED_PORT}`, SHEPHERD_LOG: 'warn' },
+      env: { SHELL: '/bin/sh', COPILOT_CLI_PATH: '/nonexistent/copilot', CLAUDE_CLI_PATH: FAKE_CLAUDE, CLAUDE_CONFIG_DIR: CLAUDE_DIR, SHEPHERD_UPDATE_URL: `http://localhost:${FEED_PORT}`, SHEPHERD_LOG: 'warn' },
     },
     {
       // A release feed announcing a newer version, for the update tests.

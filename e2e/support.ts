@@ -95,7 +95,7 @@ export async function api<T = any>(request: APIRequestContext, method: 'get' | '
 }
 
 /** Open a session's page and wait until its conversation is there. */
-export async function openSession(page: Page, id: string, view: '' | 'files' | 'changes' = '') {
+export async function openSession(page: Page, id: string, view: '' | 'files' | 'changes' | 'terminal' = '') {
   await page.goto(`/#/s/${id}${view ? `/${view}` : ''}`);
   await expect(sessionPanel(page)).toBeVisible();
 }

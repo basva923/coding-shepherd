@@ -118,6 +118,13 @@ export const api = {
     return new Blob(parts, { type });
   },
 
+  /** An answer that goes on: for the caller to read, until `signal`. */
+  async stream(path: string, signal: AbortSignal): Promise<Response> {
+    const response = await send(path, { signal });
+    if (!response.ok) throw await failure(response, 'Request failed');
+    return response;
+  },
+
   /** Raw 16 kHz mono PCM16 → transcript. */
   async transcribe(pcm: Int16Array): Promise<string> {
     const response = await send('/api/voice/stt', bytes(pcm.buffer as ArrayBuffer));

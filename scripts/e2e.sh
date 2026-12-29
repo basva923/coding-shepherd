@@ -57,6 +57,8 @@ trap cleanup EXIT INT TERM
 # whatever is installed on this machine.
 export COPILOT_CLI_PATH=/nonexistent/copilot
 export CLAUDE_CLI_PATH=/nonexistent/claude
+# Terminals get a shell that reads no profile and keeps no history.
+export SHELL=/bin/sh
 
 echo "==> API smoke test"
 # Routines may run every minute here, so that one is seen to run on schedule.

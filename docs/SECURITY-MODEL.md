@@ -67,6 +67,17 @@ What protects your machines, and what does not. To report a problem, see
   worker (no `..`, no links leading out, no `.git`). Downloads are always
   served as attachments under a sandbox policy, so a file from a repository
   can never run as a page of the site.
+- **Terminal:** a session's terminal is your shell on its worker, as the user
+  the worker runs as — what an agent there can do, you can do by hand. It is
+  opened by a button only, belongs to the sign-in that opened it, and ends
+  with it, along with what runs in it. Another site cannot type into it:
+  there is no WebSocket, and every request is checked like any other change.
+  What programs print is drawn as text and cannot reach the clipboard, the
+  page or the shell's input. The security log records that a terminal was
+  opened and ended, never what was in it; the server holds the last 512 kB in
+  memory while it is open, and can read it, as it can everything that passes
+  it. Agents run as the same user and could read along on the machine
+  itself: on a worker with code you do not trust, do not type secrets.
 - **Agent sign-in:** signing GitHub Copilot in from the Workers page relays
   only the one-time code; the resulting credentials stay with the Copilot
   CLI on that machine and never reach the server. Claude Code signs in on
@@ -76,9 +87,10 @@ What protects your machines, and what does not. To report a problem, see
   installs a build its own server signed, and never an older one.
 - **Sessions of the UI:** removing a passkey signs out the device that used
   it, and **Sign out everywhere else** ends every other sign-in. A sign-in
-  that ends takes its open live updates and voice conversation with it.
+  that ends takes its open live updates, voice conversation and terminals
+  with it.
 - **Audit log:** sign-ins, rejected attempts, passkey changes, enrollments,
-  join keys, agent sign-ins, settings, skills and updates are recorded under
+  join keys, agent sign-ins, terminals, settings, skills and updates are recorded under
   **Settings**.
 - **Data at rest:** the data directory (`~/.local/share/coding-shepherd` by
   default, `/var/lib/coding-shepherd` for a `--system` install) and the

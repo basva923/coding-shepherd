@@ -125,7 +125,7 @@ export function useNear(ref: RefObject<Element | null>, near: number, far: numbe
   return is;
 }
 
-export type SessionView = 'chat' | 'files' | 'changes';
+export type SessionView = 'chat' | 'files' | 'changes' | 'terminal';
 
 /** A place in a file: what a link from a review comment points at. */
 export interface FileTarget {
@@ -154,7 +154,7 @@ const decode = (part: string) => {
 export function parseRoute(hash: string): Route {
   const [, page, id, view, file, line] = hash.replace(/^#/, '').split('/');
   if (page === 's' && id) {
-    const route: Route = { page: 'session', id, view: view === 'files' || view === 'changes' ? view : 'chat' };
+    const route: Route = { page: 'session', id, view: view === 'files' || view === 'changes' || view === 'terminal' ? view : 'chat' };
     // `#/s/<id>/files/<path>/<line>` opens a file, at a line.
     if (route.view === 'files' && file) route.file = { path: decode(file), line: Number(line) > 0 ? Number(line) : undefined };
     return route;

@@ -30,6 +30,7 @@ pub mod proc;
 pub mod rpc;
 pub mod session;
 pub mod shell;
+pub mod terminal;
 pub mod tls;
 pub mod update;
 mod workspace;
@@ -130,6 +131,8 @@ pub struct Shared {
     out: mpsc::UnboundedSender<ToServer>,
     /// This machine's end of forwarded ports.
     pub(crate) forwarding: Arc<forward::Forwarding>,
+    /// The owner's terminals on this machine.
+    terminals: Arc<terminal::Terminals>,
     connected: AtomicBool,
     sessions: Mutex<HashMap<String, mpsc::UnboundedSender<Cmd>>>,
     /// Highest seq the server reported per session at the last handshake.
@@ -422,6 +425,7 @@ impl Worker {
             allowed_roots,
             projects: Mutex::new(Vec::new()),
             forwarding: forward::Forwarding::new(out.clone()),
+            terminals: terminal::Terminals::new(out.clone()),
             out,
             connected: AtomicBool::new(false),
             sessions: Mutex::new(HashMap::new()),
@@ -448,9 +452,13 @@ impl Worker {
     }
 
     /// True while restarting would interrupt something: a session in the
-    /// middle of a turn, a command of the user's, or an agent being updated.
+    /// middle of a turn, a command or a terminal of the user's, or an agent
+    /// being updated.
     pub fn busy(&self) -> bool {
-        !self.shared.active.lock().unwrap().is_empty() || !self.shared.updating.lock().unwrap().is_empty() || self.shared.shells.load(Ordering::SeqCst) > 0
+        !self.shared.active.lock().unwrap().is_empty()
+            || !self.shared.updating.lock().unwrap().is_empty()
+            || self.shared.shells.load(Ordering::SeqCst) > 0
+            || self.shared.terminals.any()
     }
 
     /// The proxy settings changed (see `shepherd_protocol::proxy`): let the
@@ -515,6 +523,7 @@ impl Worker {
         *self.shared.known_seq.lock().unwrap() = resume.clone();
         self.shared.connected.store(true, Ordering::SeqCst);
         self.shared.forwarding.connected();
+        self.shared.terminals.connected();
         // Conversations the server did not take on the last connection are
         // offered again.
         self.shared.announced.lock().unwrap().clear();
@@ -564,6 +573,7 @@ impl Worker {
     pub fn disconnected(&self) {
         self.shared.connected.store(false, Ordering::SeqCst);
         self.shared.forwarding.disconnected();
+        self.shared.terminals.disconnected();
     }
 
     /// The mailbox of a session, loading it from disk if necessary.
@@ -833,6 +843,7 @@ impl Worker {
                 }
             }
             ToWorker::Forward { frame } => self.shared.forwarding.handle(frame).await,
+            ToWorker::Terminal { frame } => self.shared.terminals.handle(frame),
             ToWorker::Ping => self.shared.send(ToServer::Pong),
             // Handshake messages and the order to uninstall are for the link:
             // it knows the server is who it says, and what to remove.
@@ -983,9 +994,9 @@ impl Worker {
             Request::FsRead { session_id, path, offset, len, worktree } => {
                 value(self.session_root(&session_id, worktree.as_deref()).await?.read(&path, offset, len).await?)
             }
-            Request::FsWrite { session_id, path, upload_id, offset, data, done, expect_mtime, worktree } => {
+            Request::FsWrite { session_id, path, upload_id, offset, data, done, expect_mtime, create, worktree } => {
                 let root = self.session_root(&session_id, worktree.as_deref()).await?;
-                value(root.write(&self.shared.staging_dir(), &path, &upload_id, offset, &data, done, expect_mtime).await?)
+                value(root.write(&self.shared.staging_dir(), &path, &upload_id, offset, &data, done, expect_mtime, create).await?)
             }
             Request::Picture { session_id, id, size, offset, data } => {
                 // Only for a session there is: nothing waits for one that is not.
@@ -994,8 +1005,25 @@ impl Worker {
                 self.shared.staged.lock().unwrap().add(&session_id, &id, size, offset, &bytes)?;
                 Ok(Value::Null)
             }
-            Request::FsDelete { session_id, path, worktree } => {
-                self.session_root(&session_id, worktree.as_deref()).await?.delete(&path).await?;
+            Request::FsDelete { session_id, path, recursive, worktree } => {
+                self.session_root(&session_id, worktree.as_deref()).await?.delete(&path, recursive).await?;
+                Ok(Value::Null)
+            }
+            Request::FsMkdir { session_id, path, worktree } => {
+                self.session_root(&session_id, worktree.as_deref()).await?.mkdir(&path).await?;
+                Ok(Value::Null)
+            }
+            Request::FsMove { session_id, path, to, worktree } => {
+                self.session_root(&session_id, worktree.as_deref()).await?.rename(&path, &to).await?;
+                Ok(Value::Null)
+            }
+            Request::FsCopy { session_id, path, to, worktree } => {
+                self.session_root(&session_id, worktree.as_deref()).await?.copy(&path, &to).await?;
+                Ok(Value::Null)
+            }
+            Request::TerminalOpen { session_id, terminal, size } => {
+                let dir = self.session_dir(&session_id).await?;
+                self.shared.terminals.open(terminal, &dir, self.shared.terminal_env().await, size)?;
                 Ok(Value::Null)
             }
             Request::Worktrees { session_id } => value(git::worktrees(&self.session_dir(&session_id).await?).await),

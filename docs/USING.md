@@ -10,7 +10,7 @@ Enter sends, Shift+Enter starts a new line (Settings can swap that). While
 the agent works, a message steers the running turn; **Queue** saves it for
 afterwards (Alt+Enter). Type `/` for commands: the app's own (`/ask`,
 `/model`, `/effort`, `/stop`, `/steer`, `/queue`, `/rename`, `/files`,
-`/changes`, `/new`, `/trace`, `/voice`, `/help`, …) and those of the agent
+`/changes`, `/terminal`, `/new`, `/trace`, `/voice`, `/help`, …) and those of the agent
 (for GitHub Copilot: `/compact`, `/review`, `/usage`, `/context`, `/plan`,
 …). `/ask <question>` is a side question: it is answered from the
 conversation but does not become part of it. The up arrow brings back
@@ -24,6 +24,11 @@ A line that starts with `!` is not for the agent: `!git status` runs in the
 session's folder, in your shell on that machine, and shows what it printed.
 It needs no turn and can run while the agent works. The agent is told what
 you ran and what it printed with your next message.
+
+For what needs a real terminal there is **Terminal**, next to Files and
+Changes: your own shell in the same folder. The agent is not told what you do
+there. It ends when you close it or sign out, and after half an hour that you
+do not look at it.
 
 Paste a screenshot into the box (or drop a picture on it, or use the picture
 button) to send it with your message.

@@ -6,6 +6,40 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-29
+
+Workers need this version too for the new things below; they update by
+themselves.
+
+### Added
+
+- **A terminal**: your own shell in the folder of a session, as a view next to
+  Files and Changes. A button opens it, only the sign-in that opened it can
+  see it, and it ends when you close it or sign out. The agent is not told
+  what happens in it and nothing of it is stored.
+- **Right-click a file or folder** (or press it long) to open, rename or move,
+  duplicate, download or delete it, copy its path, or make something new next
+  to it. F2 and Delete work too, and files can be dragged to another folder.
+- **Folders** can be made, renamed, moved and deleted with all that is in them.
+- **Find and replace** in the editor (Ctrl/⌘ F and H), go to a line (Ctrl+G),
+  indent several lines at once, and make lines a comment (Ctrl/⌘ /).
+
+### Changed
+
+- An upload that would replace a file asks first.
+
+### Fixed
+
+- **"New file" with the name of a file that exists** opened it as an empty
+  file. It is refused now, and the file stays as it is.
+- **The preview of a Markdown file stays open** while you talk with the agent.
+  It went back to the editor after a look at the conversation or when you
+  loaded a newer version, and was replaced by an error when the file could not
+  be read for a moment. A file the agent removes and writes again comes back
+  by itself.
+- A worker that reconnected no longer brings back the file a link had opened
+  when you had gone on to another one.
+
 ## [0.20.0] - 2026-12-24
 
 ### Added

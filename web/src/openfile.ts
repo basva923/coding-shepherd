@@ -12,6 +12,7 @@
 import { useSyncExternalStore } from 'react';
 import { ApiError, api, errorMessage } from './api';
 import { formatBytes, pictureType } from './lib';
+import { movedPath, within } from './paths';
 import type { FsEntry } from './types';
 import { worktreeQuery } from './worktrees';
 
@@ -26,10 +27,13 @@ export type Doc =
   | { kind: 'loading'; path: string }
   | { kind: 'text'; path: string; text: string; saved: string; mtime: number }
   | { kind: 'image'; path: string; type: string; mtime: number }
-  | { kind: 'closed'; path: string; reason: string };
+  /** `passing`: it could not be read just now, which says nothing about the file. */
+  | { kind: 'closed'; path: string; reason: string; passing?: boolean };
 
 export interface OpenState {
   doc: Doc | null;
+  /** It is shown rendered (Markdown) instead of in the editor. */
+  preview: boolean;
   /** The file changed on disk since it was opened: the person has to choose. */
   conflict: boolean;
   /** Why the last save failed otherwise; empty when it did not. */
@@ -39,7 +43,7 @@ export interface OpenState {
 const isDirty = (doc: Doc | null) => doc?.kind === 'text' && doc.text !== doc.saved;
 
 export class OpenFile {
-  private state: OpenState = { doc: null, conflict: false, problem: '' };
+  private state: OpenState = { doc: null, preview: false, conflict: false, problem: '' };
   private listeners = new Set<() => void>();
   private timer: ReturnType<typeof setTimeout> | undefined;
   private saving: Promise<void> | null = null;
@@ -75,8 +79,15 @@ export class OpenFile {
   private show(doc: Doc | null): number {
     clearTimeout(this.timer);
     const opening = ++this.opening;
-    this.set({ doc, conflict: false, problem: '' });
+    // The same file read anew is looked at as before; another one starts in the editor.
+    const preview = this.state.preview && !!doc && doc.path === this.state.doc?.path;
+    this.set({ doc, preview, conflict: false, problem: '' });
     return opening;
+  }
+
+  /** Show the file rendered, or in the editor. */
+  setPreview(preview: boolean) {
+    this.set({ preview });
   }
 
   close() {
@@ -103,18 +114,22 @@ export class OpenFile {
     } catch (error) {
       const status = error instanceof ApiError ? error.status : 0;
       const reason = status === 413 ? 'This file is too large to open here.' : status === 415 ? 'This is a binary file.' : errorMessage(error);
-      return { kind: 'closed', path, reason };
+      return { kind: 'closed', path, reason, passing: status === 0 || status === 429 || status >= 500 };
     }
   }
 
-  /** Look whether the file is another one by now. Leaves the editor alone when it is not, and when something was typed. */
+  /**
+   * Look whether the file is another one by now. Leaves the editor alone when
+   * it is not, when something was typed, and when it cannot be told right now.
+   * A file that was not there may be back: agents replace files.
+   */
   async refresh() {
     const before = this.state.doc;
     if (before?.kind === 'image') return this.open(before.path);
-    if (before?.kind !== 'text' || this.dirty || this.saving) return;
+    if (!before || before.kind === 'loading' || pictureType(before.path) || this.dirty || this.saving) return;
     const doc = await this.fetch(before.path);
-    if (this.state.doc !== before) return;
-    if (doc.kind !== 'text' || doc.mtime !== before.mtime) this.set({ doc });
+    if (this.state.doc !== before || (doc.kind === 'closed' && doc.passing)) return;
+    if (doc.kind !== 'text' || before.kind !== 'text' || doc.mtime !== before.mtime) this.set({ doc });
   }
 
   edit(text: string) {
@@ -168,14 +183,44 @@ export class OpenFile {
     return !this.dirty;
   }
 
-  /** Delete the file from disk, once nothing is being written to it any more. */
-  async remove() {
-    const { doc } = this.state;
-    if (!doc) return;
+  /**
+   * Change something about the files themselves while nothing is being
+   * written: a save that crossed it would end up in the wrong place.
+   */
+  private async alone(change: () => Promise<void>) {
     clearTimeout(this.timer);
     while (this.saving) await this.saving;
-    await api.delete(this.url(doc.path));
-    if (this.state.doc?.path === doc.path) this.close();
+    const done = change();
+    this.saving = done.catch(() => {}).finally(() => {
+      this.saving = null;
+    });
+    try {
+      await done;
+    } finally {
+      // Typed meanwhile, or not saved before.
+      this.saveSoon();
+    }
+  }
+
+  /** Delete a file, or with `recursive` a folder and all that is in it. What was open of it closes. */
+  remove(path: string, recursive = false) {
+    return this.alone(async () => {
+      await api.delete(this.url(path) + (recursive ? '&recursive=true' : ''));
+      if (this.state.doc && within(this.state.doc.path, path)) this.close();
+    });
+  }
+
+  /** Give a file or folder another path. What is open of it stays open, with what is not saved yet. */
+  move(from: string, to: string) {
+    return this.alone(async () => {
+      await api.post(this.url(from, '/move'), { to });
+      const { doc } = this.state;
+      if (!doc || !within(doc.path, from)) return;
+      const path = movedPath(doc.path, from, to);
+      // Another ending can make it something else to look at.
+      if (doc.kind !== 'text' || pictureType(path)) void this.open(path);
+      else this.set({ doc: { ...doc, path } });
+    });
   }
 }
 

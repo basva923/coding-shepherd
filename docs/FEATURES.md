@@ -266,8 +266,9 @@ here has an end-to-end test (named in brackets; `smoke` is
 - Browse the session's folder as a tree, one level at a time; `.git` is
   hidden [files].
 - Edit text files with syntax colours for JavaScript/TypeScript, Python,
-  Rust, JSON, YAML, Markdown and CSV; Markdown has a rendered preview
-  [files].
+  Rust, JSON, YAML, Markdown and CSV; Markdown has a rendered preview,
+  which stays while the agent works, when it rewrites the file and after a
+  look at the conversation [files].
 - What is typed is saved by itself, a second after the last keystroke and at
   once when another file or view is opened; Ctrl+S saves right away. A dot
   shows what is not saved yet, and a save that failed says why until one
@@ -288,8 +289,19 @@ here has an end-to-end test (named in brackets; `smoke` is
   and a block Mermaid cannot read stays code with the reason [files].
 - Files over 1 MB and binary files are not opened, only offered for
   download [files, smoke].
-- Upload (button or drag and drop), download, create and delete files
-  [files, smoke].
+- Upload (button or drag and drop), download, create, copy and delete files;
+  make, move and delete folders with what is in them. Nothing that exists is
+  replaced by a new file, a copy or a move; an upload that would replace
+  something asks first [files, smoke, unit tests in `fs.rs`].
+- A right click (or a long press, or the menu key) on a file or folder has all
+  of that in a menu. F2 renames, Delete deletes, the arrow keys walk the tree,
+  and dragging moves; a move can be undone from its notice [files].
+- A file that is renamed or moved while it is being edited stays open, with
+  what was typed and its review comments [files].
+- Find and replace in the open file (Ctrl/⌘ F, Ctrl/⌘ H), go to a line
+  (Ctrl+G), indent or outdent the selected lines (Tab, Shift+Tab), make them a
+  comment or not (Ctrl/⌘ /). Escape and then Tab leaves the editor [files,
+  logic].
 - Long lines can be wrapped, while editing too; the choice is shared with the
   Changes view and remembered [wrap].
 - Large files stay fast: only the visible lines are drawn [files].
@@ -299,6 +311,25 @@ here has an end-to-end test (named in brackets; `smoke` is
   than one worktree — another session's, or one the agent made itself — a
   picker chooses whose files are shown, edited, uploaded and downloaded
   [worktree].
+
+## Terminal
+
+- Your own shell in the session's folder, on the machine of its worker, as a
+  view of the session (`4`, `/terminal`): colours, full-screen programs, the
+  size of the window, 2000 lines back [console, logic, unit tests in
+  `terminal.rs`].
+- Only its button opens it. It goes on while you look at another view or
+  reload, and ends when you close it, sign out, put the session away, or do
+  not look at it for half an hour — with what runs in it [console, smoke].
+- It belongs to the sign-in that opened it: no other sign-in, site or
+  visitor can see it or type into it [console, smoke].
+- The agent is not told what happens in it, and nothing of it is stored; the
+  security log has when one was opened and ended [console, smoke].
+- What a program prints cannot reach the clipboard, the page or the shell's
+  input. A paste of several lines that would run at once is asked about
+  [console, logic].
+- Ctrl+C copies when text is selected and Ctrl+Shift+C always; Shift+PageUp
+  scrolls back; F6 leaves it for the rest of the window [console].
 
 ## Changes and reviews
 
@@ -648,8 +679,8 @@ here has an end-to-end test (named in brackets; `smoke` is
 - Sign out every other browser at once [settings, smoke].
 - A sign-in that ends — here, from another browser, or because its time
   is up — takes its open live
-  updates and voice conversation with it, and adding a passkey it had begun
-  [auth, smoke].
+  updates, voice conversation and terminals with it, and adding a passkey it
+  had begun [auth, console, smoke].
 - Nobody who has not signed in can keep the owner or the workers out: wrong
   registration tokens and started sign-ins use nothing up, requests that
   stall are ended, connections are bounded below what the process may
@@ -657,7 +688,8 @@ here has an end-to-end test (named in brackets; `smoke` is
   [smoke].
 - Security log of sign-ins, rejected attempts, passkeys, enrollments, join
   keys, workers removed and uninstalled, agent sign-ins and updates, settings, skills
-  and updates, and of ports forwarded and the computers that forward
+  and updates, of terminals opened and ended, and of ports forwarded and the
+  computers that forward
   [settings, smoke].
 - Desktop notifications when a session finishes, fails or needs you
   [settings].

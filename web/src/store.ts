@@ -17,6 +17,7 @@ import { ApiError, api, errorMessage, setSignInGate } from './api';
 import { signIn } from './webauthn';
 import { groups, unread } from './attention';
 import { clearReview, pruneReviews } from './review';
+import { forgetTerminals } from './terminal';
 import { applyLive, dropBefore, emptyTrace, gapAfter, keepLatest, mergeEvents, type Trace } from './trace';
 import type { Bootstrap, Defaults, Delivery, Forwarding, Project, Routine, Session, TraceEvent, VoiceStatus, Worker } from './types';
 
@@ -856,6 +857,7 @@ function signedOut() {
   signInEnds = Infinity;
   const waited = back;
   back = null;
+  forgetTerminals();
   set({ auth: 'signed-out', signInEnded: false, sessions: {}, traces: {}, workers: {}, projects: {}, routines: {}, forwarding: { forwards: [], forwarders: [] }, user: null });
   waited?.reject(new Error('signed out'));
 }

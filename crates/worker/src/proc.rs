@@ -291,11 +291,12 @@ fn clean(line: &[u8]) -> String {
     text
 }
 
+pub(crate) const SIGHUP: i32 = 1;
 const SIGTERM: i32 = 15;
-const SIGKILL: i32 = 9;
+pub(crate) const SIGKILL: i32 = 9;
 
 /// Signal a process group that was started here.
-fn signal(group: Option<u32>, signal: i32) {
+pub(crate) fn signal(group: Option<u32>, signal: i32) {
     unsafe extern "C" {
         fn kill(pid: i32, signal: i32) -> i32;
     }

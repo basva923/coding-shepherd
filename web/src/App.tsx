@@ -5,7 +5,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from './api';
 import { nextInQueue, ordered, queue, tabTitle, unread } from './attention';
-import { applyTheme, glance, isActive, navigate, sessionPath, setPrefs, useNarrow, usePrefs, useRoute, type Route } from './lib';
+import { applyTheme, glance, isActive, navigate, sessionPath, setPrefs, useNarrow, usePrefs, useRoute, type Route, type SessionView } from './lib';
 import { listen, type Shortcut } from './shortcuts';
 import { archiveDone, archiveSessions, attempt, dismiss, getState, keepUnread, markRead, notify, start, useStore } from './store';
 import type { Session } from './types';
@@ -24,6 +24,7 @@ import { Routines } from './components/Routines';
 import { SessionPanel } from './components/SessionPanel';
 import { Settings } from './components/Settings';
 import { Skills } from './components/Skills';
+import { Terminal } from './components/Terminal';
 import { Workers } from './components/Workers';
 
 function Snackbars() {
@@ -145,6 +146,7 @@ function SessionScreen({ route, panelOpen, closePanel, onNew, onShortcuts, full,
         {view === 'chat' && <Chat session={session} worker={worker} full={full} onNewSession={onNew} onToggleTrace={() => setFull(!full)} onShortcuts={onShortcuts} />}
         {view === 'files' && <Files session={session} online={!!worker?.online} target={route.file} />}
         {view === 'changes' && <DiffView session={session} />}
+        {view === 'terminal' && <Terminal key={session.id} session={session} online={!!worker?.online} />}
       </main>
       <SessionPanel
         session={session}
@@ -252,7 +254,7 @@ export function App() {
       if (session) void attempt(() => (unread(session) ? markRead([session.id]) : keepUnread(session)));
     };
     const focusBox = () => document.querySelector<HTMLTextAreaElement>('.composer textarea')?.focus();
-    const view = (target: 'chat' | 'files' | 'changes') => () => coding && navigate(sessionPath(sessionId, target));
+    const view = (target: SessionView) => () => coding && navigate(sessionPath(sessionId, target));
     return [
       { keys: 'mod+k', label: 'Go to a session, or do something', group: 'Anywhere', run: () => setPalette(true) },
       { keys: '?', label: 'Show these shortcuts', group: 'Anywhere', run: () => setShortcutHelp(true) },
@@ -276,6 +278,7 @@ export function App() {
       { keys: '1', label: 'Conversation', group: 'In a session', run: view('chat') },
       { keys: '2', label: 'Files', group: 'In a session', run: view('files') },
       { keys: '3', label: 'Changes', group: 'In a session', run: view('changes') },
+      { keys: '4', label: 'Terminal', group: 'In a session', run: view('terminal') },
       { keys: 'mod+.', label: 'Stop the current turn', group: 'In a session', run: () => sessionId && void attempt(() => api.post(`/api/sessions/${sessionId}/abort`)) },
       { keys: 't', label: 'Show or hide the full trace', group: 'In a session', run: () => sessionId && setFull((current) => !current) },
       { keys: 'e', label: 'Archive this session and go to the next', group: 'In a session', run: () => sessionId && void archiveOpen() },
@@ -296,6 +299,13 @@ export function App() {
       { keys: 'shift+d', label: 'Deny the pending request', group: 'In a session', passive: true },
       { keys: 'mod+shift+m', label: 'Comment on the selected lines (in a file)', group: 'In a session', passive: true },
       { keys: 'mod+s', label: 'Save the file', group: 'In a session', passive: true },
+      { keys: 'mod+f', label: 'Find in the file', group: 'In a session', passive: true },
+      { keys: 'mod+h', label: 'Replace in the file', group: 'In a session', passive: true },
+      { keys: 'ctrl+g', label: 'Go to a line of the file', group: 'In a session', passive: true },
+      { keys: 'mod+/', label: 'Make the selected lines a comment, or not', group: 'In a session', passive: true },
+      { keys: 'F2', label: 'Rename or move the file or folder (in the list of files)', group: 'In a session', passive: true },
+      { keys: 'Delete', label: 'Delete the file or folder (in the list of files)', group: 'In a session', passive: true },
+      { keys: 'F6', label: 'Leave the terminal', group: 'In a session', passive: true },
       { keys: 'Enter', label: 'Send — or steer while the agent works', group: 'Message box', passive: true },
       { keys: 'alt+Enter', label: 'Queue for after the current turn', group: 'Message box', passive: true },
       { keys: 'ArrowUp', label: 'Earlier messages (in an empty box)', group: 'Message box', passive: true },
@@ -357,6 +367,7 @@ export function App() {
         { id: 'a-chat', label: 'This session: conversation', icon: 'chat', keys: '1', run: () => navigate(sessionPath(sessionId)) },
         { id: 'a-files', label: 'This session: files', icon: 'folder', keys: '2', run: () => navigate(sessionPath(sessionId, 'files')) },
         { id: 'a-changes', label: 'This session: changes', icon: 'git', keys: '3', run: () => navigate(sessionPath(sessionId, 'changes')) },
+        { id: 'a-terminal', label: 'This session: terminal', icon: 'terminal', keys: '4', run: () => navigate(sessionPath(sessionId, 'terminal')) },
       );
     }
     if (sessionId) {

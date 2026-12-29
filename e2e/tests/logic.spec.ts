@@ -2,7 +2,8 @@
 // exclamation mark at the start of a message means, what a saved prompt
 // becomes, how what was spent is put into days, weeks and bars, which
 // sessions need you and in what order, which rows a trace has, where the
-// lines of a file begin for the highlighter — on their
+// lines of a file begin for the highlighter, what the keys of the editor do
+// to its lines, what a terminal shows of what is printed — on their
 // own: no browser, no server. What the pages do with them is in the specs
 // of the features (prompts, shell, spending).
 import { expect, test } from '@playwright/test';
@@ -12,6 +13,10 @@ import { expandPrompt, fillPrompt, kept, summary, takesInput } from '../../web/s
 import { matching, parseCommand, parseShell, type MenuEntry } from '../../web/src/slash';
 import { highlightLine, lineStarts, type Starts } from '../../web/src/highlight';
 import { applyLive, buildItems, dropBefore, emptyTrace, gapAfter, keepLatest, mergeEvents, previewsOf } from '../../web/src/trace';
+import { indent, indentOf, outdent, toggleComment, type Edit } from '../../web/src/edits';
+import { findAll, firstFrom, markTokens, replaceAll } from '../../web/src/find';
+import { copyName, movedPath, parentOf, tidyPath, within } from '../../web/src/paths';
+import { BOLD, keyInput, MAX_HISTORY, pasteInput, RGB, Screen } from '../../web/src/screen';
 import { addDays, ALL, bars, compactCount, dayLabel, formatAmount, measure, metricsWith, niceScale, OTHER, rankSeries, totals, weekStart, type Amount, type SpendReport, type SpendRow } from '../../web/src/spend';
 
 test.describe('what is typed in a message box', () => {
@@ -391,4 +396,117 @@ test('after an edit the highlighter knows how every line begins, as if it had re
     starts = lineStarts('js', lines, starts);
     expect(starts.states, `edit ${edit}`).toEqual(fromScratch(lines));
   }
+});
+
+test.describe('the editor', () => {
+  const apply = (value: string, edit: Edit | null) => (edit ? value.slice(0, edit.from) + edit.text + value.slice(edit.to) : value);
+
+  test('finds what was typed, not a pattern, and marks it in the coloured line', () => {
+    expect(findAll('a.b a+b A.B', 'a.b', false)).toEqual([0, 8]);
+    expect(findAll('a.b a+b A.B', 'a.b', true)).toEqual([0]);
+    expect(findAll('aaaa', 'aa', true)).toEqual([0, 2]);
+    expect([firstFrom([2, 5, 9], 5), firstFrom([2, 5, 9], 6), firstFrom([2, 5, 9], 10)]).toEqual([1, 2, 3]);
+    expect(replaceAll('one two one', [0, 8], 3, '$1')).toBe('$1 two $1');
+    const marked = markTokens([['t-k', 'let'], ['', ' letter']], [{ from: 2, to: 6, current: true }]);
+    expect(marked.map(([, text]) => text)).toEqual(['le', 't', ' le', 'tter']);
+    expect(marked.map(([cls]) => cls.includes('found-now'))).toEqual([false, true, true, false]);
+  });
+
+  test('indents and comments whole lines, and gives them back', () => {
+    const code = 'if (a) {\n    b();\n\n    c();\n}\n';
+    expect(indentOf(code)).toBe('    ');
+    const inward = apply(code, indent(code, 0, code.length));
+    expect(inward).toBe('    if (a) {\n        b();\n\n        c();\n    }\n');
+    expect(apply(inward, outdent(inward, 0, inward.length))).toBe(code);
+    const off = toggleComment(code, 10, 24, 'js');
+    expect(apply(code, off)).toBe('if (a) {\n    // b();\n\n    // c();\n}\n');
+    const back = apply(code, off);
+    expect(apply(back, toggleComment(back, off!.start, off!.end, 'js'))).toBe(code);
+    expect(toggleComment('# text', 0, 0, 'md')).toBeNull();
+  });
+
+  test('knows where a path is after a folder moved', () => {
+    expect(within('src/a', 'src') && !within('srcs/a', 'src')).toBe(true);
+    expect([movedPath('src/a.ts', 'src', 'lib/src'), movedPath('srcs/a.ts', 'src', 'lib')]).toEqual(['lib/src/a.ts', 'srcs/a.ts']);
+    expect([tidyPath(' /a//./b/ '), parentOf('a/b/c'), parentOf('a')]).toEqual(['a/b', 'a/b', '']);
+    expect(copyName('d/a.b.ts', (name) => name === 'a.b copy.ts')).toBe('d/a.b copy 2.ts');
+    expect(copyName('.env', () => false)).toBe('.env copy');
+  });
+});
+
+test.describe('the screen of a terminal', () => {
+  const shown = (screen: Screen) => screen.rows.map((row) => row.spans().map((span) => span.text).join(''));
+  const print = (text: string, cols = 10, rows = 4) => {
+    const answers: string[] = [];
+    const screen = new Screen(cols, rows, (answer) => answers.push(answer));
+    screen.write(text);
+    return { screen, answers, lines: shown(screen) };
+  };
+
+  test('text, wrapping, scrolling and colours', () => {
+    expect(print('one\r\ntwo\rT\b\bx').lines.slice(0, 2)).toEqual(['one', 'xwo']);
+    expect(print('0123456789ab').lines.slice(0, 2)).toEqual(['0123456789', 'ab']);
+    const { screen, lines } = print('1\r\n2\r\n3\r\n4\r\n5');
+    expect(lines).toEqual(['2', '3', '4', '5']);
+    expect(screen.history.map((spans) => spans.map((span) => span.text).join(''))).toEqual(['1']);
+    const [span] = print('\x1b[1;38;2;1;2;3mx').screen.rows[0]!.spans();
+    expect(span).toEqual({ text: 'x', fg: RGB + 0x010203, bg: 0, flags: BOLD });
+    expect(print('\x1b[38:2::1:2:3mx').screen.rows[0]!.spans()[0]!.fg).toBe(RGB + 0x010203);
+    expect(print('漢字e\u0301!').lines[0]).toBe('漢字e\u0301!');
+  });
+
+  test('a sequence cut anywhere is the same sequence', () => {
+    const text = 'a\x1b[31mb\x1b]0;title\x1b\\c\x1b[2;3Hd\u{1f600}e';
+    const whole = print(text).lines;
+    for (let cut = 1; cut < text.length; cut++) {
+      const { screen } = print(text.slice(0, cut));
+      screen.write(text.slice(cut));
+      expect(shown(screen), `cut at ${cut}`).toEqual(whole);
+    }
+  });
+
+  test('full-screen programs: the second screen, erasing, regions', () => {
+    const { screen } = print('shell\x1b[?1049h\x1b[2J\x1b[Heditor');
+    expect(shown(screen)[0]).toBe('editor');
+    screen.write('\x1b[?1049l');
+    expect(shown(screen)[0]).toBe('shell');
+    expect(print('a\r\nb\r\nc\r\nd\x1b[2;3r\x1b[3;1H\nx').lines).toEqual(['a', 'c', 'x', 'd']);
+    expect(print('abcdef\x1b[1;3H\x1b[2P\x1b[1@').lines[0]).toBe('ab ef');
+    expect(print('abc\x1b[1;2H\x1b[K').lines[0]).toBe('a');
+  });
+
+  test('a program can put characters on it and nothing else', () => {
+    const hostile = print('\x1b]52;c;aGk=\x07\x1b[21t\x1bP$qm\x1b\\\x1b[>q\x1b]10;?\x07\x1b[?6n\x05safe\u202e\u200b', 20);
+    expect(hostile.answers).toEqual([]);
+    expect(hostile.lines[0]).toBe('safe');
+    // What it does get an answer to has no text of its own in it.
+    expect(print('evil\x1b[6n\x1b[5n\x1b[c').answers).toEqual(['\x1b[1;5R', '\x1b[0n', '\x1b[?6c']);
+    // Numbers are bounded, and so is the work they cause.
+    const started = Date.now();
+    const { screen } = print('x\x1b[999999999999b\x1b[99999S\x1b[99999L\x1b[99999@\x1b[99999;99999H\x1b[99999Z'.repeat(200), 200, 60);
+    expect(Date.now() - started).toBeLessThan(3000);
+    expect(screen.rows.length).toBe(60);
+    screen.write('line\r\n'.repeat(10_000));
+    expect(screen.history.length).toBeLessThanOrEqual(MAX_HISTORY + 500);
+    expect(print('e' + '\u0301'.repeat(1000)).lines[0]!.length).toBeLessThan(10);
+  });
+
+  test('whatever is printed, the grid keeps its shape', () => {
+    let seed = 7;
+    const random = (below: number) => (seed = (seed * 48271) % 2147483647) % below;
+    const parts = ['\x1b[', '\x1b]', '\x1b', '\x07', '?', ';', 'm', 'H', 'J', 'K', 'L', 'M', 'P', '@', 'X', 'r', 'h', 'l', 'S', 'T', 'b', '1', '7', '25', '1049', '漢', '\u0301', 'x', '\r', '\n', '\t', '\b', '\u{1f600}', '\ud83d', '7', '8', 'c'];
+    const screen = new Screen(12, 5);
+    for (let step = 0; step < 20_000; step++) {
+      screen.write(parts[random(parts.length)]!);
+      if (step % 50 === 0) screen.resize(2 + random(20), 1 + random(9));
+      expect(screen.rows.length === screen.height && screen.rows.every((row) => row.chars.length === screen.cols) && screen.y < screen.height && screen.x < screen.cols && screen.x >= 0, `step ${step}`).toBe(true);
+    }
+  });
+
+  test('keys and pastes type what a terminal expects', () => {
+    const key = (name: string, mods: Partial<{ ctrlKey: boolean; altKey: boolean; shiftKey: boolean; metaKey: boolean }> = {}, app = false) => keyInput({ key: name, ctrlKey: false, altKey: false, shiftKey: false, metaKey: false, ...mods }, app);
+    expect([key('a'), key('c', { ctrlKey: true }), key('ArrowUp'), key('ArrowUp', {}, true), key('ArrowLeft', { ctrlKey: true }), key('Tab', { shiftKey: true })]).toEqual(['a', '\x03', '\x1b[A', '\x1bOA', '\x1b[1;5D', '\x1b[Z']);
+    expect([key('b', { altKey: true }), key('@', { ctrlKey: true, altKey: true }), key('k', { metaKey: true }), key('Shift')]).toEqual(['\x1bb', '@', null, null]);
+    expect(pasteInput('a\nb\x1b[201~c', true)).toBe('\x1b[200~a\rb[201~c\x1b[201~');
+  });
 });

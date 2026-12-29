@@ -19,6 +19,7 @@ pub mod image;
 pub mod log;
 pub mod proxy;
 pub mod sign;
+pub mod terminal;
 pub mod voice;
 
 /// Process start-up that depends on how the binary was linked. Call first
@@ -497,6 +498,10 @@ pub enum ToServer {
     Forward {
         frame: forward::Frame,
     },
+    /// What a terminal printed, or that it is over (see [`terminal`]).
+    Terminal {
+        frame: terminal::Said,
+    },
     Pong,
 }
 
@@ -681,6 +686,11 @@ pub enum ToWorker {
     Forward {
         frame: forward::Frame,
     },
+    /// What is typed into a terminal, and the rest there is to tell one
+    /// (see [`terminal`]).
+    Terminal {
+        frame: terminal::Told,
+    },
     Ping,
 }
 
@@ -787,6 +797,9 @@ pub enum Request {
         /// Refuse to replace a file that changed since it was read (Unix ms).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expect_mtime: Option<i64>,
+        /// Refuse when there is something of that name already: a new file.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        create: bool,
         /// Another worktree of the session's repository to look in, as
         /// [`WorktreeInfo::path`] names it; the session's own folder when
         /// left out. A worker only takes one git lists for that repository.
@@ -796,11 +809,53 @@ pub enum Request {
     FsDelete {
         session_id: String,
         path: String,
+        /// A directory too, with everything in it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        recursive: bool,
         /// Another worktree of the session's repository to look in, as
         /// [`WorktreeInfo::path`] names it; the session's own folder when
         /// left out. A worker only takes one git lists for that repository.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         worktree: Option<String>,
+    },
+    /// Make a directory, and the ones it is in.
+    FsMkdir {
+        session_id: String,
+        path: String,
+        /// Another worktree of the session's repository to look in, as
+        /// [`WorktreeInfo::path`] names it; the session's own folder when
+        /// left out. A worker only takes one git lists for that repository.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree: Option<String>,
+    },
+    /// Rename or move a file or directory; never over something that is there.
+    FsMove {
+        session_id: String,
+        path: String,
+        to: String,
+        /// Another worktree of the session's repository to look in, as
+        /// [`WorktreeInfo::path`] names it; the session's own folder when
+        /// left out. A worker only takes one git lists for that repository.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree: Option<String>,
+    },
+    /// Copy one file; never over something that is there.
+    FsCopy {
+        session_id: String,
+        path: String,
+        to: String,
+        /// Another worktree of the session's repository to look in, as
+        /// [`WorktreeInfo::path`] names it; the session's own folder when
+        /// left out. A worker only takes one git lists for that repository.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree: Option<String>,
+    },
+    /// Open a terminal in the session's folder (see [`terminal`]).
+    TerminalOpen {
+        session_id: String,
+        /// What the server calls it from now on.
+        terminal: String,
+        size: terminal::Size,
     },
     /// Part of a picture that goes with the next message to a session (see
     /// [`ToWorker::Send`]): `size` bytes in all, these (base64url) from

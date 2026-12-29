@@ -1042,6 +1042,39 @@ body:has(.composer-wrap) .snackbars {
 .menu-item .chip {
   flex: none;
 }
+.context-menu {
+  position: fixed;
+  z-index: 45;
+  min-width: 200px;
+  max-width: min(320px, calc(100vw - 8px));
+  max-height: calc(100vh - 8px);
+  outline: none;
+}
+.context-menu .menu-item {
+  align-items: center;
+  color: var(--on-surface);
+  text-decoration: none;
+}
+.context-menu .menu-item:focus-visible {
+  outline: none;
+  background: color-mix(in srgb, var(--on-surface) 9%, transparent);
+}
+.context-menu .menu-item span {
+  color: inherit;
+}
+.context-menu .menu-item.danger {
+  color: var(--error);
+}
+.context-menu .menu-item.apart:not(:first-child) {
+  margin-top: 13px;
+  position: relative;
+}
+.context-menu .menu-item.apart:not(:first-child)::before {
+  content: '';
+  position: absolute;
+  inset: -7px 0 auto;
+  border-top: 1px solid var(--outline-variant);
+}
 .menu-label {
   padding: 6px 14px 2px;
   font-size: 11px;
@@ -2984,6 +3017,18 @@ button.live-orb {
   text-align: left;
   white-space: nowrap;
   cursor: pointer;
+  /* A long press is the menu, not the start of a selection. */
+  user-select: none;
+  -webkit-touch-callout: none;
+  /* A long list costs what is in view of it. */
+  content-visibility: auto;
+  contain-intrinsic-size: auto 26px;
+}
+.tree-row.pointed {
+  box-shadow: inset 0 0 0 1px var(--primary);
+}
+.tree-row.dropping {
+  background: color-mix(in srgb, var(--primary) 20%, transparent);
 }
 .tree-row:hover {
   background: color-mix(in srgb, var(--on-surface) 8%, transparent);
@@ -3249,6 +3294,62 @@ button.live-orb {
 
 /* The editor: a transparent textarea on top of a highlighted copy of the
    visible lines. Both use the same metrics, so they line up exactly. */
+.editor-frame {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+}
+/* Over the code, in the corner where lines seldom reach. */
+.find-bar {
+  position: absolute;
+  top: 6px;
+  right: 18px;
+  z-index: 4;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-width: calc(100% - 24px);
+  padding: 4px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-container-high);
+  box-shadow: var(--shadow-2);
+}
+.find-bar > div,
+.find-bar > form {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.find-bar input {
+  width: 190px;
+  min-width: 60px;
+  height: 30px;
+  padding: 0 10px;
+  font: 13px/20px var(--mono);
+}
+.find-bar .icon-btn {
+  width: 30px;
+  height: 30px;
+}
+.find-count {
+  min-width: 56px;
+  padding: 0 6px;
+  font-size: 12px;
+  text-align: right;
+  color: var(--on-surface-variant);
+}
+.find-case {
+  font-size: 13px;
+}
+.found {
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--warning) 28%, transparent);
+}
+.found-now {
+  background: color-mix(in srgb, var(--warning) 62%, transparent);
+}
 .editor {
   flex: 1;
   min-height: 0;
@@ -3388,6 +3489,129 @@ button.live-orb {
 }
 .editor-sizer > textarea:focus {
   box-shadow: none;
+}
+
+/* ---- terminal ----------------------------------------------------------------------------- */
+
+/* Dark in either theme: programs choose their colours for that. */
+.term-frame {
+  --term-bg: #0d0f13;
+  --term-fg: #d7dae0;
+  --term-0: #3b4048;
+  --term-1: #f07178;
+  --term-2: #8fcf7f;
+  --term-3: #e0b860;
+  --term-4: #74a8f5;
+  --term-5: #cf93e6;
+  --term-6: #63c5cf;
+  --term-7: #c6cad2;
+  --term-8: #7a818e;
+  --term-9: #ff9298;
+  --term-10: #aee59f;
+  --term-11: #f5d284;
+  --term-12: #9cc3ff;
+  --term-13: #e2b4f3;
+  --term-14: #8fe0e8;
+  --term-15: #ffffff;
+  flex: 1;
+  min-height: 0;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  background: var(--term-bg);
+  color: var(--term-fg);
+  color-scheme: dark;
+}
+.term {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+  overflow: hidden scroll;
+  padding: 4px 8px;
+  outline: none;
+  font: 13px/18px var(--mono);
+  font-variant-ligatures: none;
+  cursor: text;
+}
+.term-line {
+  height: 18px;
+  white-space: pre;
+  overflow: hidden;
+}
+.term-past .term-line {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 18px;
+}
+.term-wide {
+  display: inline-block;
+  width: 2ch;
+  height: 18px;
+  overflow: hidden;
+  vertical-align: top;
+}
+.term-probe {
+  position: absolute;
+  visibility: hidden;
+  white-space: pre;
+}
+.term-screen {
+  position: relative;
+}
+.term-cursor {
+  position: absolute;
+  width: 1ch;
+  height: 18px;
+  border: 1px solid var(--term-fg);
+  pointer-events: none;
+}
+.term:focus-within .term-cursor {
+  background: var(--term-fg);
+  opacity: 0.6;
+}
+/* Where the browser puts what is being composed; the letters themselves are drawn. */
+.term-screen > textarea {
+  position: absolute;
+  width: 1ch;
+  height: 18px;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  box-shadow: none;
+  color: transparent;
+  caret-color: transparent;
+  font: inherit;
+  resize: none;
+  overflow: hidden;
+  pointer-events: none;
+}
+.term-tools {
+  position: absolute;
+  top: 4px;
+  right: 18px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  border-radius: var(--radius-sm);
+  background: var(--term-bg);
+  color: var(--term-fg);
+}
+.term-tools .icon-btn {
+  color: inherit;
+}
+.term-over {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 16px;
+  background: var(--surface-container);
+  color: var(--on-surface);
+}
+.term-over > span {
+  flex: 1;
 }
 
 /* ---- board ------------------------------------------------------------------------------- */
@@ -4352,6 +4576,13 @@ button.live-orb {
   }
   .files .viewer-bar {
     padding-left: 16px;
+  }
+  /* Below the buttons that open the two panels. */
+  .term-frame {
+    padding-top: 52px;
+  }
+  .term-tools {
+    top: 56px;
   }
 }
 

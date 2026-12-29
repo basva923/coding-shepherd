@@ -543,6 +543,82 @@ check((await api('GET', `/api/sessions/${s1}/files/text?path=nope.txt`)).status 
 check((await api('DELETE', `/api/sessions/${s1}/files?path=big.log`)).status === 200 && !fs.existsSync(path.join(repo, 'big.log')), 'a file can be deleted');
 check((await api('DELETE', `/api/sessions/${s1}/files?path=docs`)).status === 400, 'directories are not deleted from here');
 
+{
+  const at = (name, rest = '') => `/api/sessions/${s1}/files${rest}?path=${encodeURIComponent(name)}`;
+  const there = (name) => fs.existsSync(path.join(repo, name));
+  check((await api('POST', at('made/deep', '/folder'))).status === 200 && fs.statSync(path.join(repo, 'made/deep')).isDirectory(), 'a folder is made, with those on the way');
+  check((await api('POST', at('made/deep', '/folder'))).status === 400, 'not where something is already');
+  fs.writeFileSync(path.join(repo, 'made/a.txt'), 'a\n');
+  check((await api('PUT', at('made/a.txt', '/text'), { text: '', create: true })).status === 400 && fs.readFileSync(path.join(repo, 'made/a.txt'), 'utf8') === 'a\n', 'making a file never empties the one there is');
+  check((await api('POST', at('made/a.txt', '/copy'), { to: 'made/b.txt' })).status === 200 && fs.readFileSync(path.join(repo, 'made/b.txt'), 'utf8') === 'a\n', 'a file is copied');
+  check((await api('POST', at('made/a.txt', '/move'), { to: 'made/b.txt' })).status === 400 && there('made/a.txt'), 'a move does not replace what is there');
+  check((await api('POST', at('made', '/move'), { to: 'moved/here' })).status === 200 && there('moved/here/a.txt') && !there('made'), 'a folder is moved with what is in it');
+  check((await api('POST', at('moved', '/move'), { to: 'moved/here/in' })).status === 400, 'but not into itself');
+  fs.mkdirSync(path.join(repo, '..', `${path.basename(repo)}-outside`));
+  const outside = path.join(repo, '..', `${path.basename(repo)}-outside`);
+  fs.writeFileSync(path.join(outside, 'precious'), 'x');
+  fs.symlinkSync(outside, path.join(repo, 'moved/link'));
+  for (const bad of ['../x', '/tmp/x', '.git/x', 'moved/link/x']) {
+    const tried = [await api('POST', at(bad, '/folder')), await api('POST', at('moved/here/a.txt', '/move'), { to: bad }), await api('POST', at('moved/here/a.txt', '/copy'), { to: bad }), await api('DELETE', `${at(bad)}&recursive=true`)];
+    check(tried.every((one) => one.status === 400) && fs.readdirSync(outside).length === 1, `nothing is made, moved, copied or deleted at ${bad}`, tried.map((one) => one.status).join());
+  }
+  for (const top of ['', '.', '.git']) check((await api('DELETE', `${at(top)}&recursive=true`)).status === 400 && there('.git'), `"${top}" is not deleted`);
+  check((await api('DELETE', `${at('moved')}&recursive=true`)).status === 200 && !there('moved') && fs.existsSync(path.join(outside, 'precious')), 'a folder is deleted when that is asked for, and what a link in it leads to is not');
+  fs.rmSync(outside, { recursive: true });
+}
+
+console.log('terminals');
+{
+  const open = (body = { cols: 80, rows: 24 }) => api('POST', `/api/sessions/${s1}/terminal`, body);
+  check((await api('POST', `/api/sessions/${s1}/terminal`, { cols: 80, rows: 24 }, { origin: 'https://evil.example' })).status === 403, 'another site cannot open one');
+  check((await api('POST', `/api/sessions/${s1}/terminal`, { cols: 80, rows: 24 }, { anonymous: true })).status === 401, 'nor can a visitor');
+  check((await api('GET', `/api/sessions/${s1}/terminal`)).json.terminal === null, 'there is none until it is asked for');
+  res = await open();
+  check(res.status === 200 && res.json.terminal.ended === null, 'a terminal opens', res.text);
+  const { id } = res.json.terminal;
+  check((await open()).json.terminal.id === id, 'asking again answers the same one');
+  const output = await fetch(`${URL_BASE}/api/terminals/${id}/output`, { headers: { cookie } });
+  check(output.headers.get('content-type') === 'application/octet-stream' && output.headers.get('content-disposition') === 'attachment' && output.headers.get('content-security-policy').includes('sandbox'), 'what it prints is never a page');
+  let printed = '';
+  const ended = (async () => { for await (const part of output.body) printed += Buffer.from(part).toString(); })();
+  const seen = async (text) => { for (let i = 0; i < 100 && !printed.includes(text); i++) await sleep(50); return printed.includes(text); };
+  const type = (data, opts) => api('POST', `/api/terminals/${id}/input`, { data }, opts);
+  await type('echo top-$((20 + 3))-secret; pwd\r');
+  check(await seen('top-23-secret') && await seen(path.basename(repo)), 'it runs what is typed, in the folder of the session', printed);
+  check((await type('touch hacked\r', { origin: 'https://evil.example' })).status === 403 && (await type('touch hacked\r', { anonymous: true })).status === 401, 'another site and a visitor cannot type into it');
+  check((await type('x'.repeat(70_000))).status === 400, 'what is typed at once is bounded');
+
+  // Another sign-in of the same owner.
+  const mine = cookie;
+  const start = await api('POST', '/api/auth/login/start', {}, { anonymous: true });
+  cookie = '';
+  await api('POST', '/api/auth/login/finish', { flow: start.json.flow, ...passkey.get(start.json.options) });
+  check((await api('GET', `/api/sessions/${s1}/terminal`)).json.terminal === null, 'another sign-in is not told of it');
+  const tried = [await type('touch hacked\r'), await api('GET', `/api/terminals/${id}/output`), await api('POST', `/api/terminals/${id}/size`, { cols: 9, rows: 9 }), await api('DELETE', `/api/terminals/${id}`)];
+  check(tried.every((one) => one.status === 404), 'and cannot read it, type into it or close it', tried.map((one) => one.status).join());
+  // Its own ends when it signs out, with what runs in it.
+  const theirs = (await open()).json.terminal.id;
+  const pidFile = path.join(repo, 'terminal.pid');
+  await api('POST', `/api/terminals/${theirs}/input`, { data: `echo $$ > ${pidFile}; exec sleep 300\r` });
+  for (let i = 0; i < 100 && !(fs.existsSync(pidFile) && fs.readFileSync(pidFile, 'utf8')); i++) await sleep(50);
+  const pid = Number(fs.readFileSync(pidFile, 'utf8'));
+  const runs = () => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  check(theirs !== id && pid > 0 && runs(), 'it has one of its own');
+  await api('POST', '/api/auth/logout');
+  for (let i = 0; i < 100 && runs(); i++) await sleep(100);
+  check(!runs(), 'which ends when it signs out, with what runs in it');
+  cookie = mine;
+  fs.rmSync(pidFile);
+
+  check(!fs.existsSync(path.join(repo, 'hacked')), 'nothing of that was run');
+  check((await api('DELETE', `/api/terminals/${id}`)).status === 200, 'it is closed');
+  check(await Promise.race([ended.then(() => true), sleep(3000).then(() => false)]), 'which ends what was still sent of it');
+  check((await type('echo late\r')).status === 404, 'and nothing can be typed any more');
+  const entries = (await api('GET', '/api/audit')).json.entries;
+  check(['terminal.opened', 'terminal.ended'].every((action) => entries.some((entry) => entry.action === action && entry.detail.includes(s1))), 'the security log has that it was there');
+  check(!JSON.stringify(entries).includes('secret') && !(await api('GET', `/api/sessions/${s1}/events`)).text.includes('top-23'), 'and nothing has what was in it');
+}
+
 console.log('slash commands');
 res = await api('GET', `/api/sessions/${s1}/commands`);
 check(res.status === 200 && ['compact', 'review', 'usage'].every((n) => res.json.commands.some((c) => c.name === n)), "the agent's commands are listed", JSON.stringify(res.json));

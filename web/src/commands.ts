@@ -113,6 +113,7 @@ export const appCommands: AppCommand[] = [
   { name: 'chat', description: 'Show the conversation', run: view('chat') },
   { name: 'files', description: 'Browse and edit the files', codingOnly: true, run: view('files') },
   { name: 'changes', description: 'Show what this session changed', codingOnly: true, run: view('changes') },
+  { name: 'terminal', description: 'Show the terminal in this session’s folder', codingOnly: true, run: view('terminal') },
   { name: 'trace', description: 'Show or hide every stored event', run: (c) => c.toggleFullTrace() },
   { name: 'voice', description: 'Start a hands-free voice conversation', run: (c) => c.startVoice() },
   {

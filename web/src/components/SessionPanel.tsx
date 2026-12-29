@@ -16,7 +16,11 @@ const VIEWS: { id: SessionView; label: string; icon: IconName; hint: string }[] 
   { id: 'chat', label: 'Chat', icon: 'chat', hint: 'The conversation' },
   { id: 'files', label: 'Files', icon: 'folder', hint: 'Browse and edit the files' },
   { id: 'changes', label: 'Changes', icon: 'git', hint: 'What this session changed' },
+  { id: 'terminal', label: 'Terminal', icon: 'terminal', hint: 'Your own shell in this folder' },
 ];
+
+/** By name alone: four with an icon each do not fit the panel. */
+const TABS = VIEWS.map(({ id, label, hint }) => ({ id, label, hint }));
 
 function Title({ session }: { session: Session }) {
   const [editing, setEditing] = useState(false);
@@ -250,7 +254,7 @@ export function SessionPanel({ session, worker, view, full, setFull, collapsed, 
         <IconButton icon="panel-right" label="Hide the session panel" onClick={onToggle} />
       </div>
       <div className="panel-scroll">
-        {coding && <Segmented label="View" options={VIEWS} value={view} onChange={go} />}
+        {coding && <Segmented label="View" options={TABS} value={view} onChange={go} />}
 
         <section className="panel-section">
           <h2>Session</h2>

@@ -770,10 +770,12 @@ impl Forwards {
 }
 
 /// What a worker says goes to the hub — except what it says about forwarded
-/// connections, which is said to the other end of them.
+/// connections, which is said to the other end of them, and what its
+/// terminals print, which is for the page that opened them.
 pub fn from_worker(worker_id: &str, message: ToServer) {
     match message {
         ToServer::Forward { frame } => app().forwards.on_frame(&Peer::Worker(worker_id.to_owned()), frame),
+        ToServer::Terminal { frame } => app().terminals.on_frame(worker_id, frame),
         other => app().hub.on_worker_message(worker_id, other),
     }
 }

@@ -8,6 +8,7 @@
 // belongs to a session that no longer exists is thrown away.
 
 import { useSyncExternalStore } from 'react';
+import { movedPath } from './paths';
 
 export interface ReviewComment {
   id: string;
@@ -125,6 +126,16 @@ export function removeComment(sessionId: string, id: string) {
     sessionId,
     read(sessionId).filter((c) => c.id !== id),
   );
+}
+
+/** A file or folder got another path: the comments on what it holds go along. Those on a commit are about how it was. */
+export function moveComments(sessionId: string, worktree: string, from: string, to: string) {
+  const list = read(sessionId);
+  const moved = list.map((c) => {
+    const path = (c.worktree ?? '') === worktree && !c.commit && c.side === 'new' ? movedPath(c.path, from, to) : c.path;
+    return path === c.path ? c : { ...c, path };
+  });
+  if (moved.some((c, index) => c !== list[index])) write(sessionId, moved);
 }
 
 export function clearReview(sessionId: string) {

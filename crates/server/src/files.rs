@@ -1,5 +1,5 @@
 //! The file browser and editor: listing, reading, saving, uploading,
-//! downloading and deleting files of a session's working copy — or, with
+//! downloading, moving and deleting files of a session's working copy — or, with
 //! `worktree=`, of another worktree of the session's repository.
 //!
 //! The files live on the worker; the worker confines every path to the
@@ -12,7 +12,7 @@
 //! policy: a file from a repository must never run as a page of this site.
 
 use crate::app::app;
-use crate::http::{Api, ApiError, param, to_json};
+use crate::http::{Api, ApiError, body, param, to_json};
 use crate::hub::Tree;
 use salvo::http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE};
 use salvo::prelude::*;
@@ -104,6 +104,9 @@ struct Save {
     /// Modification time of the version that was edited; saving is refused
     /// when the file changed since (the agent may be editing it too).
     mtime: Option<i64>,
+    /// It is a new file: refused when there is one of that name.
+    #[serde(default)]
+    create: bool,
 }
 
 /// `PUT /api/sessions/{id}/files/text?path=` — save from the editor.
@@ -114,13 +117,13 @@ async fn write_text(req: &mut Request) -> Api {
     if input.text.len() as u64 > MAX_EDIT {
         return Err(ApiError::bad("the text is too large to save from the editor"));
     }
-    let written = store(place.tree(), &path, input.text.as_bytes(), input.mtime).await?;
+    let written = store(place.tree(), &path, input.text.as_bytes(), input.mtime, input.create).await?;
     to_json(&written)
 }
 crate::endpoint!(write_text_handler => write_text);
 
 /// Send a whole file to the worker in parts.
-async fn store(at: Tree<'_>, path: &str, bytes: &[u8], expect_mtime: Option<i64>) -> Result<shepherd_protocol::FsWritten, ApiError> {
+async fn store(at: Tree<'_>, path: &str, bytes: &[u8], expect_mtime: Option<i64>, create: bool) -> Result<shepherd_protocol::FsWritten, ApiError> {
     let hub = &app().hub;
     let upload_id = enc::random_b32(20);
     let mut offset = 0;
@@ -128,7 +131,7 @@ async fn store(at: Tree<'_>, path: &str, bytes: &[u8], expect_mtime: Option<i64>
         let end = (offset + PART).min(bytes.len());
         let done = end == bytes.len();
         let written = hub
-            .fs_write(at, path, &upload_id, offset as u64, &bytes[offset..end], done, expect_mtime)
+            .fs_write(at, path, &upload_id, offset as u64, &bytes[offset..end], done, expect_mtime, create)
             .await
             .map_err(|message| if message.contains("changed on disk") { ApiError { status: StatusCode::CONFLICT, message } } else { worker_error(message) })?;
         if done {
@@ -146,17 +149,52 @@ async fn upload(req: &mut Request) -> Api {
         .await
         .map_err(|_| ApiError { status: StatusCode::PAYLOAD_TOO_LARGE, message: format!("uploads are limited to {} MB", MAX_UPLOAD / (1024 * 1024)) })?
         .clone();
-    to_json(&store(place.tree(), &path, &bytes, None).await?)
+    to_json(&store(place.tree(), &path, &bytes, None, false).await?)
 }
 crate::endpoint!(upload_handler => upload);
 
-/// `DELETE /api/sessions/{id}/files?path=`
+/// `DELETE /api/sessions/{id}/files?path=` — a file; with `recursive=true`
+/// also a directory and everything in it.
 async fn delete(req: &mut Request) -> Api {
     let (place, path) = place_and_path(req)?;
-    app().hub.fs_delete(place.tree(), &path).await.map_err(worker_error)?;
+    let recursive = req.query::<bool>("recursive").unwrap_or(false);
+    app().hub.fs_delete(place.tree(), &path, recursive).await.map_err(worker_error)?;
     Ok(json!({"ok": true}))
 }
 crate::endpoint!(delete_handler => delete);
+
+/// `POST /api/sessions/{id}/files/folder?path=` — make a directory.
+async fn mkdir(req: &mut Request) -> Api {
+    let (place, path) = place_and_path(req)?;
+    app().hub.fs_mkdir(place.tree(), &path).await.map_err(worker_error)?;
+    Ok(json!({"ok": true}))
+}
+crate::endpoint!(mkdir_handler => mkdir);
+
+#[derive(Deserialize)]
+struct Destination {
+    to: String,
+}
+
+/// `POST /api/sessions/{id}/files/move?path=` — rename or move a file or
+/// directory to `to`, where nothing may be yet.
+async fn rename(req: &mut Request) -> Api {
+    let (place, path) = place_and_path(req)?;
+    let Destination { to } = body(req).await?;
+    app().hub.fs_move(place.tree(), &path, &to).await.map_err(worker_error)?;
+    Ok(json!({"ok": true}))
+}
+crate::endpoint!(rename_handler => rename);
+
+/// `POST /api/sessions/{id}/files/copy?path=` — copy a file to `to`, where
+/// nothing may be yet.
+async fn copy(req: &mut Request) -> Api {
+    let (place, path) = place_and_path(req)?;
+    let Destination { to } = body(req).await?;
+    app().hub.fs_copy(place.tree(), &path, &to).await.map_err(worker_error)?;
+    Ok(json!({"ok": true}))
+}
+crate::endpoint!(copy_handler => copy);
 
 /// A file name that is safe inside a quoted header value.
 fn attachment(path: &str) -> String {

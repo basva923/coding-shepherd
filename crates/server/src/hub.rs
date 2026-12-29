@@ -42,6 +42,8 @@ const ASIDE_SINCE: &str = "0.4.0";
 /// commands of the user's.
 const PICTURES_SINCE: &str = "0.11.0";
 const SHELL_SINCE: &str = "0.11.0";
+/// The first worker version that makes folders, and moves and copies files.
+const FILES_SINCE: &str = "0.21.0";
 /// The worker version that first forked a conversation.
 const FORK_SINCE: &str = "0.13.0";
 /// A worker older than this looks in the session's own folder whatever
@@ -708,6 +710,11 @@ impl Hub {
         self.send_to_worker(worker_id, ToWorker::Forward { frame })
     }
 
+    /// Say something to a terminal on a worker (see `terminal.rs`).
+    pub fn terminal_to_worker(&self, worker_id: &str, frame: shepherd_protocol::terminal::Told) -> Result<(), String> {
+        self.send_to_worker(worker_id, ToWorker::Terminal { frame })
+    }
+
     /// Call a worker and wait for its reply.
     pub async fn request(&self, worker_id: &str, req: Request, timeout: Duration) -> Result<Value, String> {
         let id = self.next_request.fetch_add(1, Ordering::Relaxed);
@@ -775,8 +782,8 @@ impl Hub {
                 }
             }
             // Leaving is handled by the link, which then ends (see `ws.rs`),
-            // and forwarded connections never get here (`forward::from_worker`).
-            ToServer::Pong | ToServer::Leave | ToServer::Enroll { .. } | ToServer::Auth { .. } | ToServer::Forward { .. } => {}
+            // forwarded connections and terminals never get here (`forward::from_worker`).
+            ToServer::Pong | ToServer::Leave | ToServer::Enroll { .. } | ToServer::Auth { .. } | ToServer::Forward { .. } | ToServer::Terminal { .. } => {}
         }
     }
 
@@ -1730,6 +1737,7 @@ impl Hub {
         data: &[u8],
         done: bool,
         expect_mtime: Option<i64>,
+        create: bool,
     ) -> Result<FsWritten, String> {
         let request = Request::FsWrite {
             session_id: at.session(),
@@ -1739,6 +1747,7 @@ impl Hub {
             data: enc::b64(data),
             done,
             expect_mtime,
+            create,
             worktree: at.worktree(),
         };
         self.session_request(at.session_id, request, Duration::from_secs(60)).await
@@ -1752,9 +1761,34 @@ impl Hub {
         self.session_request(at.session_id, request, Duration::from_secs(60)).await
     }
 
-    pub async fn fs_delete(&self, at: Tree<'_>, path: &str) -> Result<(), String> {
-        let request = Request::FsDelete { session_id: at.session(), path: path.to_owned(), worktree: at.worktree() };
+    /// `recursive`: a directory too, with everything in it — which can take
+    /// a while (`node_modules`).
+    pub async fn fs_delete(&self, at: Tree<'_>, path: &str, recursive: bool) -> Result<(), String> {
+        let request = Request::FsDelete { session_id: at.session(), path: path.to_owned(), recursive, worktree: at.worktree() };
+        self.session_request(at.session_id, request, Duration::from_secs(if recursive { 300 } else { 20 })).await
+    }
+
+    pub async fn fs_mkdir(&self, at: Tree<'_>, path: &str) -> Result<(), String> {
+        self.manages_files(at)?;
+        let request = Request::FsMkdir { session_id: at.session(), path: path.to_owned(), worktree: at.worktree() };
         self.session_request(at.session_id, request, Duration::from_secs(20)).await
+    }
+
+    pub async fn fs_move(&self, at: Tree<'_>, path: &str, to: &str) -> Result<(), String> {
+        self.manages_files(at)?;
+        let request = Request::FsMove { session_id: at.session(), path: path.to_owned(), to: to.to_owned(), worktree: at.worktree() };
+        self.session_request(at.session_id, request, Duration::from_secs(20)).await
+    }
+
+    pub async fn fs_copy(&self, at: Tree<'_>, path: &str, to: &str) -> Result<(), String> {
+        self.manages_files(at)?;
+        let request = Request::FsCopy { session_id: at.session(), path: path.to_owned(), to: to.to_owned(), worktree: at.worktree() };
+        self.session_request(at.session_id, request, Duration::from_secs(120)).await
+    }
+
+    fn manages_files(&self, at: Tree<'_>) -> Result<(), String> {
+        let session = self.session(at.session_id).ok_or("unknown session")?;
+        self.worker_can(&session.worker_id, FILES_SINCE, "make, move and copy files")
     }
 
     /// Start signing an agent in on a worker; the code is for the owner.

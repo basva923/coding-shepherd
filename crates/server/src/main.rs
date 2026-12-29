@@ -22,6 +22,7 @@ mod settings;
 mod skills;
 mod spend;
 mod store;
+mod terminal;
 mod tz;
 mod update;
 mod voice;
@@ -186,7 +187,8 @@ async fn api_not_found(res: &mut Response) {
 /// While the database cannot be written, what would change something is
 /// refused, with the reason: it is not answered as if it had happened. What
 /// only stops something (a turn, a command, the reading) needs no storage
-/// and goes through — it may be the very thing that is filling the disk.
+/// and goes through — it may be the very thing that is filling the disk. So
+/// does a terminal that is open: it is where room is made.
 #[handler]
 async fn require_storage(req: &mut Request, res: &mut Response, ctrl: &mut FlowCtrl) {
     use salvo::http::Method;
@@ -196,7 +198,8 @@ async fn require_storage(req: &mut Request, res: &mut Response, ctrl: &mut FlowC
     }
     let path = req.uri().path();
     let stops = ["/abort", "/interrupt", "/watch"].iter().any(|end| path.ends_with(end))
-        || (*method == Method::DELETE && (path.contains("/shell/") || path.contains("/voice/live/")));
+        || (*method == Method::DELETE && (path.contains("/shell/") || path.contains("/voice/live/")))
+        || path.starts_with("/api/terminals/");
     if stops {
         return;
     }
@@ -232,6 +235,10 @@ fn router() -> Router {
                 .push(Router::with_path("files").get(files::list_handler).delete(files::delete_handler))
                 .push(Router::with_path("files/text").get(files::read_text_handler).put(files::write_text_handler))
                 .push(Router::with_path("files/raw").get(files::download_handler).post(files::upload_handler))
+                .push(Router::with_path("files/folder").post(files::mkdir_handler))
+                .push(Router::with_path("files/move").post(files::rename_handler))
+                .push(Router::with_path("files/copy").post(files::copy_handler))
+                .push(Router::with_path("terminal").get(terminal::find_handler).post(terminal::open_handler))
                 .push(Router::with_path("abort").post(api::abort_handler))
                 .push(Router::with_path("config").post(api::configure_handler))
                 .push(Router::with_path("permission").post(api::permission_handler))
@@ -241,6 +248,13 @@ fn router() -> Router {
                 .push(Router::with_path("diff/patches").post(api::diff_patches_handler))
                 .push(Router::with_path("diff/blob").get(files::diff_blob_handler))
                 .push(Router::with_path("images/{image}").get(images::handler)),
+        )
+        .push(
+            Router::with_path("terminals/{terminal}")
+                .delete(terminal::close_handler)
+                .push(Router::with_path("output").get(terminal::output_handler))
+                .push(Router::with_path("input").post(terminal::input_handler))
+                .push(Router::with_path("size").post(terminal::size_handler)),
         )
         .push(Router::with_path("search").get(api::search_handler))
         .push(Router::with_path("spend").get(spend::read_handler))
@@ -368,6 +382,7 @@ async fn serve(options: HashMap<String, String>) -> Result<(), String> {
         skills: skills::Skills::new(stored_skills),
         routines: routines::Routines::new(stored_routines),
         forwards: forward::Forwards::new(stored_forwards, stored_forwarders),
+        terminals: Default::default(),
     });
 
     orchestrator::start_local_worker(&hub, data_dir.join("worker"), mock);

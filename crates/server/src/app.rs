@@ -31,6 +31,7 @@ pub struct App {
     pub skills: crate::skills::Skills,
     pub routines: crate::routines::Routines,
     pub forwards: crate::forward::Forwards,
+    pub terminals: crate::terminal::Terminals,
 }
 
 static APP: OnceLock<App> = OnceLock::new();

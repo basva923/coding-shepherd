@@ -1,7 +1,7 @@
 // Material building blocks shared across the app. Styling lives in
 // styles.css; these components only fix the markup and behaviour.
 
-import { cloneElement, isValidElement, useEffect, useId, useRef, type ButtonHTMLAttributes, type ReactNode } from 'react';
+import { cloneElement, isValidElement, useEffect, useId, useLayoutEffect, useRef, type ButtonHTMLAttributes, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import type { SessionState } from './types';
 
@@ -36,6 +36,7 @@ const paths: Record<string, ReactNode> = {
   ),
   chevron: <path d="m9 6 6 6-6 6" />,
   'chevron-left': <path d="m15 6-6 6 6 6" />,
+  'chevron-up': <path d="m6 15 6-6 6 6" />,
   'chevron-down': <path d="m6 9 6 6 6-6" />,
   check: <path d="m5 12.5 4.5 4.5L19 7.5" />,
   x: <path d="M6 6l12 12M18 6 6 18" />,
@@ -52,6 +53,8 @@ const paths: Record<string, ReactNode> = {
     </>
   ),
   folder: <path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />,
+  'folder-plus': <path d="M21 11V9.5a2 2 0 0 0-2-2h-8L9 5H5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h8M18 14v6M15 17h6" />,
+  replace: <path d="M4 9h13l-3.5-3.5M20 15H7l3.5 3.5" />,
   columns: <path d="M5 4.5h14a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-13a1 1 0 0 1 1-1zM12 4.5v15" />,
   wrap: <path d="M4 5h16M4 12h12.5a3.5 3.5 0 0 1 0 7H12m2.5-2.5L12 19l2.5 2.5M4 19h4" />,
   tree: <path d="M5 4v14.5h5M5 9h5M13.5 9H20M13.5 18.5H20M5 4h8" />,
@@ -93,6 +96,7 @@ const paths: Record<string, ReactNode> = {
       <path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2" />
     </>
   ),
+  link: <path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3A4 4 0 0 0 11 18.7l1-1" />,
   trash: <path d="M4 7h16M9 7V4h6v3M6.5 7l1 13h9l1-13M10 11v5M14 11v5" />,
   archive: (
     <>
@@ -387,6 +391,97 @@ export function Dialog({ title, onClose, children, wide, className = '' }: { tit
         </header>
         <div className="dialog-body">{children}</div>
       </div>
+    </div>,
+    document.body,
+  );
+}
+
+export interface MenuItem {
+  label: string;
+  icon: IconName;
+  /** The key that does the same. */
+  keys?: string;
+  danger?: boolean;
+  disabled?: boolean;
+  /** Begins another group. */
+  apart?: boolean;
+  /** Follow this address instead of `run`: a download. */
+  href?: string;
+  run?: () => void;
+}
+
+/**
+ * A menu at a place on the page, as a right click opens. It has the keyboard
+ * while it is there, and goes at the first thing that happens elsewhere.
+ */
+export function Menu({ label, x, y, items, onClose }: { label: string; x: number; y: number; items: MenuItem[]; onClose: () => void }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const close = useRef(onClose);
+  close.current = onClose;
+  // Where it was asked for, moved as far as it takes to fit.
+  useLayoutEffect(() => {
+    const el = ref.current!;
+    el.style.left = `${Math.max(4, Math.min(x, window.innerWidth - el.offsetWidth - 4))}px`;
+    el.style.top = `${Math.max(4, Math.min(y, window.innerHeight - el.offsetHeight - 4))}px`;
+  }, [x, y, items.length]);
+  useEffect(() => {
+    const before = document.activeElement as HTMLElement | null;
+    const el = ref.current!;
+    el.focus();
+    const elsewhere = (event: Event) => {
+      if (!el.contains(event.target as Node | null)) close.current();
+    };
+    const gone = () => close.current();
+    document.addEventListener('pointerdown', elsewhere, true);
+    document.addEventListener('scroll', elsewhere, true);
+    window.addEventListener('resize', gone);
+    window.addEventListener('blur', gone);
+    return () => {
+      document.removeEventListener('pointerdown', elsewhere, true);
+      document.removeEventListener('scroll', elsewhere, true);
+      window.removeEventListener('resize', gone);
+      window.removeEventListener('blur', gone);
+      // Back to where the user was, unless they went on already.
+      if (before?.isConnected && (document.activeElement === document.body || !document.activeElement)) before.focus({ preventScroll: true });
+    };
+  }, []);
+  const onKeyDown = (event: ReactKeyboardEvent) => {
+    const rows = [...ref.current!.querySelectorAll<HTMLElement>('[role=menuitem]:not(:disabled)')];
+    const at = rows.indexOf(document.activeElement as HTMLElement);
+    if (event.key === 'ArrowDown') rows[(at + 1) % rows.length]?.focus();
+    else if (event.key === 'ArrowUp') rows[(Math.max(at, 0) - 1 + rows.length) % rows.length]?.focus();
+    else if (event.key === 'Home') rows[0]?.focus();
+    else if (event.key === 'End') rows.at(-1)?.focus();
+    else if (event.key === 'Escape' || event.key === 'Tab') onClose();
+    else return event.stopPropagation();
+    event.preventDefault();
+    event.stopPropagation();
+  };
+  return createPortal(
+    <div className="menu context-menu" role="menu" aria-label={label} tabIndex={-1} ref={ref} onKeyDown={onKeyDown} onContextMenu={(event) => event.preventDefault()}>
+      {items.map(({ label, icon, keys, danger, disabled, apart, href, run }) => {
+        const look = `menu-item ${danger ? 'danger' : ''} ${apart ? 'apart' : ''}`;
+        const content = (
+          <>
+            <Icon name={icon} size={18} />
+            <span>{label}</span>
+            {keys && <i>{keys}</i>}
+          </>
+        );
+        const done = () => {
+          onClose();
+          run?.();
+        };
+        return href ? (
+          <a key={label} role="menuitem" tabIndex={-1} className={look} href={href} download="" onClick={done}>
+            {content}
+          </a>
+        ) : (
+          <button key={label} type="button" role="menuitem" tabIndex={-1} className={look} disabled={disabled} onClick={done}>
+            {content}
+          </button>
+        );
+      })}
     </div>,
     document.body,
   );

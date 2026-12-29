@@ -79,7 +79,7 @@ pub fn check(command: &str) -> Result<(), String> {
 }
 
 /// The shell of the person the worker runs as, else the system's.
-fn shell() -> PathBuf {
+pub(crate) fn shell() -> PathBuf {
     std::env::var_os("SHELL").map(PathBuf::from).filter(|shell| shell.is_absolute() && shell.is_file()).unwrap_or_else(|| "/bin/sh".into())
 }
 
