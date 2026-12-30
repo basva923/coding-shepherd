@@ -153,6 +153,7 @@ pub fn start_local_worker(hub: &Arc<Hub>, state_dir: std::path::PathBuf, mock: b
     let (_generation, resume) = hub.attach_worker(row, to_worker);
     worker.connected(resume);
     app().forwards.worker_attached(LOCAL_WORKER);
+    app().vault.tell_names(LOCAL_WORKER);
 
     tokio::spawn(async move {
         while let Some(message) = from_worker.recv().await {

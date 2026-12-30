@@ -12,6 +12,7 @@ import type { Session } from './types';
 import { Button, Empty, Icon, IconButton, Spinner } from './ui';
 import { currentLive, endLive, interruptLive, muteLive, startLive, useLive } from './voice';
 import { Auth, SignInAgain } from './components/Auth';
+import { SecretsWanted } from './components/Secrets';
 import { Board } from './components/Board';
 import { Chat } from './components/Chat';
 import { DiffView } from './components/Diff';
@@ -332,6 +333,7 @@ export function App() {
       { id: 'a-workers', label: 'Workers', detail: 'the machines they are on', icon: 'server', keys: 'g w', run: () => navigate('/workers') },
       { id: 'a-skills', label: 'Skills', detail: 'how Shepherd works', icon: 'book', keys: 'g k', run: () => navigate('/skills') },
       { id: 'a-spending', label: 'Spending', detail: 'per project, by day and by week', icon: 'chart', keys: 'g $', run: () => navigate('/settings/spending') },
+      { id: 'a-secrets', label: 'Secrets', detail: 'keys and passwords your projects need', icon: 'lock', run: () => navigate('/settings/secrets') },
       { id: 'a-settings', label: 'Settings', icon: 'settings', keys: 'g ,', run: () => navigate('/settings') },
       { id: 'a-shortcuts', label: 'Keyboard shortcuts', icon: 'keyboard', keys: '?', run: () => setShortcutHelp(true) },
       {
@@ -442,6 +444,7 @@ export function App() {
       {palette && <Palette actions={actions} onOpenSession={(id) => navigate(sessionPath(id))} onClose={() => setPalette(false)} />}
       {shortcutHelp && <ShortcutHelp shortcuts={shortcuts} onClose={() => setShortcutHelp(false)} />}
       <SignInAgain />
+      <SecretsWanted />
       <Snackbars />
     </div>
   );

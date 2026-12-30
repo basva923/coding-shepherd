@@ -28,6 +28,7 @@ pub mod net;
 pub mod pictures;
 pub mod proc;
 pub mod rpc;
+pub mod secrets;
 pub mod session;
 pub mod shell;
 pub mod terminal;
@@ -131,6 +132,8 @@ pub struct Shared {
     out: mpsc::UnboundedSender<ToServer>,
     /// This machine's end of forwarded ports.
     pub(crate) forwarding: Arc<forward::Forwarding>,
+    /// The secrets of the projects here (see [`secrets`]).
+    pub(crate) secrets: secrets::Secrets,
     /// The owner's terminals on this machine.
     terminals: Arc<terminal::Terminals>,
     connected: AtomicBool,
@@ -415,6 +418,7 @@ impl Worker {
         let shared = Arc::new(Shared {
             worktrees: Arc::new(worktree::Sharing::new(&options.state_dir)),
             putting_away: Default::default(),
+            secrets: Default::default(),
             state_dir: options.state_dir,
             home_dir: std::fs::canonicalize(&home).unwrap_or_else(|_| PathBuf::from(&home)),
             home,
@@ -530,6 +534,7 @@ impl Worker {
         if !self.shared.watching.swap(true, Ordering::SeqCst) {
             tokio::spawn(watch(Arc::downgrade(self)));
             tokio::spawn(tidy(Arc::downgrade(self)));
+            tokio::spawn(secrets::watch(Arc::downgrade(&self.shared)));
         }
         // One that has had no event yet may be on its way here.
         self.report_missing(resume.iter().filter(|(_, seq)| **seq > 0).map(|(id, _)| id.clone()).collect());
@@ -574,6 +579,7 @@ impl Worker {
         self.shared.connected.store(false, Ordering::SeqCst);
         self.shared.forwarding.disconnected();
         self.shared.terminals.disconnected();
+        self.shared.secrets.disconnected();
     }
 
     /// The mailbox of a session, loading it from disk if necessary.
@@ -844,6 +850,8 @@ impl Worker {
             }
             ToWorker::Forward { frame } => self.shared.forwarding.handle(frame).await,
             ToWorker::Terminal { frame } => self.shared.terminals.handle(frame),
+            ToWorker::Secrets { id, values, refusal } => self.shared.secrets.answered(id, values, refusal),
+            ToWorker::SecretNames { projects, open } => self.shared.secret_news(projects, open),
             ToWorker::Ping => self.shared.send(ToServer::Pong),
             // Handshake messages and the order to uninstall are for the link:
             // it knows the server is who it says, and what to remove.
@@ -1023,7 +1031,14 @@ impl Worker {
             }
             Request::TerminalOpen { session_id, terminal, size } => {
                 let dir = self.session_dir(&session_id).await?;
-                self.shared.terminals.open(terminal, &dir, self.shared.terminal_env().await, size)?;
+                let mut env = self.shared.terminal_env().await;
+                // Whose secrets: those of the project the session is in,
+                // also when it works in a worktree of its own.
+                let project = Meta::load(&self.shared.session_dir(&session_id)).map(|meta| meta.spec.cwd).unwrap_or_default();
+                if let secrets::Grant::Values(secrets) = self.shared.grant(shepherd_protocol::SessionKind::Coding, &project).await {
+                    env.extend(secrets);
+                }
+                self.shared.terminals.open(terminal, &dir, env, size)?;
                 Ok(Value::Null)
             }
             Request::Worktrees { session_id } => value(git::worktrees(&self.session_dir(&session_id).await?).await),

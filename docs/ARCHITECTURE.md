@@ -1266,6 +1266,56 @@ All of this bounds what is held, not how much arrives: a flood of requests
 is still a flood. Telling one client from another, and slowing one down,
 is left to the TLS proxy in front (see *Decisions that said no*).
 
+## Secrets of projects
+
+What a project's code signs in to other services with is kept in one place
+(`server/vault.rs`), encrypted, and is in memory only while it is needed.
+
+- **A vault with a key of its own.** Each value is sealed with the vault key,
+  bound to the id of its secret. The vault key is sealed once per way to open
+  it (`vault_keys`): a passkey, or the recovery code. So passkeys come and go
+  without touching a value, and removing a passkey removes its way in with it
+  (a foreign key). The recovery code is always there: a lost device must not
+  be the loss of everything, and not every authenticator can do the below.
+- **Opened by what a passkey computes.** The PRF extension makes the
+  authenticator compute a secret from a fixed text, after its person touched
+  it. The browser asks for it in the same ceremony as the sign-in, so a
+  morning takes one touch. It only asks in a browser where it was used
+  before (`shepherd.vault` in its storage): signing in has to work with
+  every authenticator. The page passes the result on and the server does
+  all of the cryptography, in one language and with `ring`; unsealing in the
+  page would hide nothing, as the server needs the vault key to do its work.
+  No assertion is checked when unlocking: what opens the vault is the proof.
+- **Environment variables, set by the worker.** What every language and tool
+  reads, and what production uses. The worker asks for them
+  (`ToServer::Secrets`) whenever it attaches an agent, runs a `!` command or
+  opens a terminal, and keeps no copy. Which project it is comes from the
+  session, never from what the agent says. The server looks the folder up
+  among the projects of the worker that asks.
+- **Names travel ahead of values.** Workers always know which secrets their
+  projects have (`ToWorker::SecretNames`) and whether the vault is open. So
+  an agent is told what it has, or what it has to do without; and when that
+  changes, the sessions of the project attach their agent anew, once it and
+  what it left running are at rest.
+- **A Copilot process of its own.** The Copilot CLI serves every session of
+  a worker from one process, and an environment belongs to a process: with
+  secrets in it, each project's agent would have every other's. A session
+  with secrets therefore gets a process for itself, which ends with it. It
+  costs memory, for those sessions only. Claude Code has one per session
+  anyway.
+- **Locking does not reach into a process, so the process goes.** Work must
+  not stop because its owner is away. `Actor::let_go` ends an agent that has
+  secrets once it has rested for a while: five minutes when the vault is
+  locked, fifteen while it is open. A build or a server it left in the
+  background is work too. To know, everything such an agent starts carries
+  a mark in its environment (`SHEPHERD_SESSION`), which also finds what
+  detached itself; an MCP server or a waiting shell is told from work by its
+  standard input and its parent. What is left is ended with the agent.
+  `SHEPHERD_SECRETS_REST_SECONDS` shortens the five minutes, for the tests.
+- **Some names are refused** (`reserved_name`), by the server when a secret is
+  saved and again by the worker: a project's `ANTHROPIC_API_KEY` in the
+  environment of Claude Code would be the key it is paid with.
+
 ## Live voice
 
 A hands-free conversation with a session: you talk, it answers aloud while
@@ -1933,7 +1983,7 @@ Two rules keep the keyboard from doing what was not meant:
   Toolbars are one row and shorten what does not fit instead of wrapping.
   The pages of the app are one row of six at the foot of the drawer. A new
   page has to earn a place there: what is looked at now and then is a tab
-  of a page that is there (Spending, under Settings), and what is another
+  of a page that is there (Spending and Secrets, under Settings), and what is another
   face of something that exists is that thing (a prompt that is kept is a
   routine).
 - **Material 3**, hand-written in `web/src/styles.css`: colour roles, shape,
@@ -2288,6 +2338,16 @@ worktree whose sessions are all put away is **cleared away**
   `shepherd token`. A prompt that guards a door next to an open one is
   only a prompt. What does matter is that ending a sign-in ends it
   completely, including what it had started.
+- **A command that fetches secrets** (`shepherd-run npm test`), over a socket
+  of the worker. Only that one command would have them, and locking would
+  work at once. But every script, test and tool would have to be started
+  through it, by agents that forget and by people who do not use Shepherd,
+  and code would run in another way here than in production.
+- **A proxy that adds the credentials** to requests on their way out, so that
+  an agent never sees one. Every integration would need its own rule in the
+  proxy, written by the same agent that is not to see the credential.
+- **Stopping agents when the vault locks.** It would make locking complete,
+  and cost the work of every night.
 - **Central sign-in for agents.** Storing a GitHub token on the server and
   handing it to workers would make every worker — and every holder of a join
   key — a way to obtain that token. Instead the sign-in happens per machine:

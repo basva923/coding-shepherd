@@ -12,6 +12,7 @@ import { Banner, Button, Field, FieldGroup, Icon, IconButton, Segmented, Spinner
 import { PAUSES, loadPrefs, savePrefs, speak } from '../voice';
 import { addPasskey } from '../webauthn';
 import { AgentChoice, agentsOf } from './AgentChoice';
+import { Secrets } from './Secrets';
 import { Spend } from './Spend';
 
 /** The version headings of the changelog, without its preamble and link list. */
@@ -684,8 +685,8 @@ function Audit() {
   );
 }
 
-/** The settings, and beside them what all of it costs: `section` says which is shown. */
-export function Settings({ section }: { section?: 'spending' }) {
+/** The settings, and beside them the projects' secrets and what all of it costs: `section` says which is shown. */
+export function Settings({ section }: { section?: 'spending' | 'secrets' }) {
   const user = useStore((s) => s.user);
   const publicUrl = useStore((s) => s.publicUrl);
   return (
@@ -696,9 +697,10 @@ export function Settings({ section }: { section?: 'spending' }) {
           <Segmented
             label="Settings"
             value={section ?? 'general'}
-            onChange={(chosen) => navigate(chosen === 'spending' ? '/settings/spending' : '/settings')}
+            onChange={(chosen) => navigate(chosen === 'general' ? '/settings' : `/settings/${chosen}`)}
             options={[
               { id: 'general', label: 'General', icon: 'settings' },
+              { id: 'secrets', label: 'Secrets', icon: 'lock', hint: 'Keys and passwords your projects need' },
               { id: 'spending', label: 'Spending', icon: 'chart', hint: 'What your sessions used and cost, per project' },
             ]}
           />
@@ -712,6 +714,8 @@ export function Settings({ section }: { section?: 'spending' }) {
         </div>
         {section === 'spending' ? (
           <Spend />
+        ) : section === 'secrets' ? (
+          <Secrets />
         ) : (
           <>
             <ServerSettingsCards />

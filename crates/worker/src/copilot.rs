@@ -110,11 +110,12 @@ impl CopilotHub {
     }
 
     /// Start a process and ask it what it is.
-    async fn start(&self, extra: &[&str]) -> Result<(Arc<RpcClient>, mpsc::UnboundedReceiver<Incoming>, Value), String> {
+    async fn start(&self, extra: &[&str], secrets: &[(String, String)]) -> Result<(Arc<RpcClient>, mpsc::UnboundedReceiver<Incoming>, Value), String> {
         // The agent reaches its model through the same proxy as this process.
         // Everything else is as it is in a terminal, for the MCP servers it starts.
         let mut env = if cfg!(test) { Vec::new() } else { crate::cli::shell_env().await };
         env.extend(shepherd_protocol::proxy::current().env_vars());
+        env.extend_from_slice(secrets);
         let args = [&["--server", "--stdio", "--no-auto-update"], extra].concat();
         let (client, incoming) = RpcClient::spawn(&self.program, &args, &env)
             .map_err(|e| format!("cannot start `{}`: {e}. Install the GitHub Copilot CLI and sign in with `copilot login`.", self.program))?;
@@ -129,20 +130,27 @@ impl CopilotHub {
         {
             return Ok(conn.clone());
         }
+        let conn = self.launch(&[]).await?;
+        *guard = Some(conn.clone());
+        Ok(conn)
+    }
+
+    /// Start a CLI process, with these variables in its environment.
+    async fn launch(&self, secrets: &[(String, String)]) -> Result<Conn, String> {
         // The CLI's package cache can hold a newer version than the program
         // does, which `--no-auto-update` ignores. So ask for the version this
         // machine's `copilot` runs. The flag is not a documented one: a CLI
         // that rejects it is started without.
         let installed = crate::cli::version(&self.program).await;
         let started = match installed.as_deref() {
-            Some(version) => match self.start(&["--prefer-version", version]).await {
+            Some(version) => match self.start(&["--prefer-version", version], secrets).await {
                 Ok(started) => Ok(started),
                 Err(e) => {
                     shepherd_protocol::warn!("copilot cli {version}: {e}; starting the version its program holds");
-                    self.start(&[]).await
+                    self.start(&[], secrets).await
                 }
             },
-            None => self.start(&[]).await,
+            None => self.start(&[], secrets).await,
         };
         let (client, mut incoming, status) = started?;
         let version = status.get("version").and_then(Value::as_str).unwrap_or("unknown").to_owned();
@@ -177,9 +185,7 @@ impl CopilotHub {
             router_routes.lock().unwrap().clear();
         });
 
-        let conn = Conn { client, routes, version };
-        *guard = Some(conn.clone());
-        Ok(conn)
+        Ok(Conn { client, routes, version })
     }
 
     /// Version, sign-in state and models, for the worker description.
@@ -317,8 +323,12 @@ impl CopilotHub {
         host: Option<Arc<dyn ToolHost>>,
         sink: EventSink,
     ) -> Result<CopilotSession, String> {
-        let SessionContext { session_id, spec, cwd } = session;
-        let conn = self.conn().await?;
+        let SessionContext { session_id, spec, cwd, secrets } = session;
+        // The process all sessions share never gets the secrets of a
+        // project: every other project's agent would have them too. A
+        // session with secrets has a process of its own, which ends with it.
+        let private = !secrets.is_empty();
+        let conn = if private { self.launch(&secrets).await? } else { self.conn().await? };
         let tools = host.as_ref().map(|h| h.tools(spec.kind)).unwrap_or_default();
         // The host's instructions are asked for at every attach, so they are current.
         let instructions = host.as_ref().and_then(|h| h.instructions(spec.kind)).or_else(|| spec.system_prompt.clone());
@@ -365,7 +375,7 @@ impl CopilotHub {
             });
             let _ = sink.send(BackendEvent::State(SessionState::Waiting, Some("permission".into())));
         }
-        Ok(CopilotSession { shared, routes: conn.routes, gate: Mutex::new(gate), declined: self.declined.clone() })
+        Ok(CopilotSession { shared, private, routes: conn.routes, gate: Mutex::new(gate), declined: self.declined.clone() })
     }
 
     /// The question the CLI asks in its terminal before it works in a folder,
@@ -406,6 +416,8 @@ pub struct SessionContext<'a> {
     pub spec: &'a SessionSpec,
     /// Directory the agent runs in.
     pub cwd: &'a str,
+    /// Its project's secrets, for the environment of its process.
+    pub secrets: Vec<(String, String)>,
 }
 
 /// Requests the agent is blocked on.
@@ -540,6 +552,8 @@ struct TrustGate {
 
 pub struct CopilotSession {
     shared: Arc<Shared>,
+    /// The process is this session's alone, and ends with it.
+    private: bool,
     routes: Routes,
     gate: Mutex<Option<TrustGate>>,
     declined: Arc<Mutex<HashSet<String>>>,
@@ -794,6 +808,14 @@ impl CopilotSession {
         self.shared.closed.store(true, Ordering::SeqCst);
         self.routes.lock().unwrap().remove(&self.shared.native_id);
         let _ = self.shared.client.call_timeout("session.detach", json!({"sessionId": self.shared.native_id}), Duration::from_secs(10)).await;
+        self.end_private();
+    }
+
+    /// End the process, when it is this session's alone.
+    fn end_private(&self) {
+        if self.private {
+            self.shared.client.kill();
+        }
     }
 }
 
@@ -801,6 +823,7 @@ impl Drop for CopilotSession {
     fn drop(&mut self) {
         self.shared.closed.store(true, Ordering::SeqCst);
         self.routes.lock().unwrap().remove(&self.shared.native_id);
+        self.end_private();
     }
 }
 

@@ -383,7 +383,34 @@ export interface Forwarding {
   forwarders: Forwarder[];
 }
 
+/** A secret, without its value (see crates/server/src/vault.rs). */
+export interface SecretInfo {
+  id: string;
+  /** The environment variable it is set as. */
+  name: string;
+  note: string;
+  /** The projects it is shared with, by id. */
+  projects: string[];
+  updated_at: number;
+  last_used_at: number | null;
+}
+
+/** The secrets of the projects, and whether they can be read now. */
+export interface Vault {
+  exists: boolean;
+  open: boolean;
+  /** When it locks by itself. */
+  until: number | null;
+  hours: number;
+  /** The passkeys that unlock it, by credential id. */
+  passkeys: string[];
+  secrets: SecretInfo[];
+  /** Something had to start without its secrets, because they were locked. */
+  wanted: { project_id: string; at: number } | null;
+}
+
 export interface Bootstrap {
+  vault?: Vault;
   user: { id: string; name: string } | null;
   workers: Worker[];
   projects: Project[];

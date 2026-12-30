@@ -6,6 +6,25 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+Workers need this version too for secrets; they update by themselves.
+
+### Added
+
+- **Secrets**, under Settings: one place for the keys and passwords your
+  projects need. Choose which projects a secret is shared with, or import a
+  `.env` file. Agents, `!` commands and terminals in those projects get them
+  as environment variables, in memory only, and nothing changes in the
+  repository or its dev container.
+- **Your passkey unlocks them**: they are stored encrypted, and signing in is
+  enough to open them for the hours you choose. When you are away they are
+  locked. Work that is under way goes on with what it has, and an agent that
+  is done is stopped soon after, so that nothing on the machine holds them.
+
+### Fixed
+
+- A message sent at the very moment a session's agent process ended could be
+  refused, as if the conversation was open in another terminal.
+
 ## [0.22.0] - 2026-12-30
 
 ### Added

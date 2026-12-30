@@ -77,12 +77,55 @@ export async function addPasskey(): Promise<void> {
   await api.post('/api/auth/passkeys/finish', { flow: start.flow, label: deviceLabel(), ...created });
 }
 
-export async function signIn(): Promise<void> {
+// ---- opening the secrets ---------------------------------------------------------
+//
+// A passkey can do more than sign: with the PRF extension its authenticator
+// computes a secret from a text, which nobody can without the passkey. The
+// server encrypted the projects' secrets with it (`vault.rs`).
+
+/** What opens the vault: which passkey, and what it computed. */
+export interface VaultOpener {
+  credential_id: string;
+  prf: string;
+}
+
+/** The text is no secret; it keeps this use of the passkey apart from others. */
+const extension = () => ({ prf: { eval: { first: new TextEncoder().encode('coding-shepherd vault v1') } } });
+
+function opener(credential: PublicKeyCredential): VaultOpener | null {
+  const first = (credential.getClientExtensionResults() as { prf?: { results?: { first?: ArrayBuffer | ArrayBufferView } } }).prf?.results?.first;
+  if (!first) return null;
+  const bytes = first instanceof ArrayBuffer ? first : (first.buffer.slice(first.byteOffset, first.byteOffset + first.byteLength) as ArrayBuffer);
+  return { credential_id: toText(credential.rawId), prf: toText(bytes) };
+}
+
+/** Touch a passkey for what opens the vault. `ids`: the ones that can; any when empty. */
+export async function openVaultWithPasskey(ids: string[] = []): Promise<VaultOpener> {
+  let credential: Credential | null;
+  try {
+    // Nothing is signed for the server here: what the passkey computes is the proof.
+    const challenge = crypto.getRandomValues(new Uint8Array(new ArrayBuffer(32)));
+    const allowCredentials = ids.map((id) => ({ type: 'public-key' as const, id: toBytes(id) }));
+    credential = await navigator.credentials.get({ publicKey: { challenge, rpId: location.hostname, userVerification: 'required', allowCredentials, extensions: extension() as AuthenticationExtensionsClientInputs } });
+  } catch (error) {
+    throw explain(error);
+  }
+  const found = credential && opener(credential as PublicKeyCredential);
+  if (!found) throw new Error('This passkey, or this browser, cannot unlock secrets (it lacks the PRF extension). Use another passkey, such as a security key, or the recovery code.');
+  return found;
+}
+
+/**
+ * Sign in. With `forVault` the same touch also gives what opens the vault.
+ * It is only asked for where it was used before: not every authenticator
+ * takes the question well, and signing in must work everywhere.
+ */
+export async function signIn(forVault = false): Promise<VaultOpener | null> {
   const start = await api.post<{ flow: string; options: any }>('/api/auth/login/start');
   let credential: Credential | null;
   try {
     credential = await navigator.credentials.get({
-      publicKey: { ...start.options, challenge: toBytes(start.options.challenge), allowCredentials: [] },
+      publicKey: { ...start.options, challenge: toBytes(start.options.challenge), allowCredentials: [], ...(forVault ? { extensions: extension() as AuthenticationExtensionsClientInputs } : {}) },
     });
   } catch (error) {
     throw explain(error);
@@ -97,4 +140,5 @@ export async function signIn(): Promise<void> {
     authenticator_data: toText(response.authenticatorData),
     signature: toText(response.signature),
   });
+  return opener(publicKey);
 }

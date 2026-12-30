@@ -25,6 +25,7 @@ mod store;
 mod terminal;
 mod tz;
 mod update;
+mod vault;
 mod voice;
 mod webauthn;
 mod ws;
@@ -199,6 +200,7 @@ async fn require_storage(req: &mut Request, res: &mut Response, ctrl: &mut FlowC
     let path = req.uri().path();
     let stops = ["/abort", "/interrupt", "/watch"].iter().any(|end| path.ends_with(end))
         || (*method == Method::DELETE && (path.contains("/shell/") || path.contains("/voice/live/")))
+        || path == "/api/vault/lock"
         || path.starts_with("/api/terminals/");
     if stops {
         return;
@@ -275,6 +277,19 @@ fn router() -> Router {
         .push(Router::with_path("forwards/{id}").delete(forward::remove_handler))
         .push(Router::with_path("forwarders").post(forward::add_forwarder_handler))
         .push(Router::with_path("forwarders/{id}").delete(forward::remove_forwarder_handler))
+        .push(Router::with_path("vault").post(vault::create_handler).patch(vault::change_handler).delete(vault::destroy_handler))
+        .push(Router::with_path("vault/unlock").post(vault::unlock_handler))
+        .push(Router::with_path("vault/lock").post(vault::lock_handler))
+        .push(Router::with_path("vault/passkeys").post(vault::add_passkey_handler))
+        .push(Router::with_path("vault/recovery").post(vault::renew_recovery_handler))
+        .push(Router::with_path("vault/import").post(vault::import_handler))
+        .push(Router::with_path("vault/secrets").post(vault::add_handler))
+        .push(
+            Router::with_path("vault/secrets/{id}")
+                .patch(vault::edit_handler)
+                .delete(vault::remove_handler)
+                .push(Router::with_path("value").post(vault::read_handler)),
+        )
         .push(Router::with_path("update").get(update::status_handler))
         .push(Router::with_path("update/check").post(update::check_handler))
         .push(Router::with_path("update/install").post(update::install_handler))
@@ -363,6 +378,7 @@ async fn serve(options: HashMap<String, String>) -> Result<(), String> {
         })
         .await?;
     let (stored_settings, stored_skills, stored_routines) = db.read(|c| Ok((settings::load(c)?, store::skill_all(c)?, store::routine_all(c)?))).await?;
+    let stored_vault = db.read(vault::load).await?;
     let (stored_forwards, stored_forwarders) = db.read(|c| Ok((store::forward_all(c)?, store::forwarder_all(c)?))).await?;
     // Also makes the stored proxy settings those of this process.
     let settings = settings::SettingsStore::new(stored_settings);
@@ -383,12 +399,14 @@ async fn serve(options: HashMap<String, String>) -> Result<(), String> {
         routines: routines::Routines::new(stored_routines),
         forwards: forward::Forwards::new(stored_forwards, stored_forwarders),
         terminals: Default::default(),
+        vault: vault::Vault::new(stored_vault),
     });
 
     orchestrator::start_local_worker(&hub, data_dir.join("worker"), mock);
     app().voice.autostart();
     app().updates.watch();
     app().routines.watch();
+    app().vault.watch();
 
     let acceptor = TcpListener::new(listen).try_bind().await.map_err(|e| format!("cannot listen on {listen}: {e}"))?;
     println!();

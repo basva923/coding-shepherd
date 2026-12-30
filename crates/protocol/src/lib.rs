@@ -18,6 +18,7 @@ pub mod forward;
 pub mod image;
 pub mod log;
 pub mod proxy;
+pub mod secrets;
 pub mod sign;
 pub mod terminal;
 pub mod voice;
@@ -502,6 +503,12 @@ pub enum ToServer {
     Terminal {
         frame: terminal::Said,
     },
+    /// Something is started that is to have the secrets of the project in
+    /// `dir`, one of this worker's, in its environment. Answer: [`ToWorker::Secrets`] with the same `id`.
+    Secrets {
+        id: u64,
+        dir: String,
+    },
     Pong,
 }
 
@@ -690,6 +697,23 @@ pub enum ToWorker {
     /// (see [`terminal`]).
     Terminal {
         frame: terminal::Told,
+    },
+    /// Which secrets the projects of this worker have, without their values:
+    /// always the whole list, of the projects that have any. Sent when the
+    /// worker connects and whenever it changes.
+    SecretNames {
+        projects: Vec<secrets::OfProject>,
+        /// Whether their values can be had now: the vault is open.
+        #[serde(default)]
+        open: bool,
+    },
+    /// Answer to [`ToServer::Secrets`]: the values, or why there are none.
+    Secrets {
+        id: u64,
+        #[serde(default)]
+        values: secrets::Values,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refusal: Option<secrets::Refusal>,
     },
     Ping,
 }
