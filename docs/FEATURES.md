@@ -669,6 +669,36 @@ here has an end-to-end test (named in brackets; `smoke` is
 - The time zone the schedules of routines are in, and the days of spending
   [routines, smoke].
 
+## Secrets
+
+- **One place for the credentials of all projects**, under Settings: add,
+  change, show, copy and remove them, with a note for the agent. A secret is
+  shared with the projects you choose, one or several, and a name can have
+  another value in another project [secrets, unit tests in `vault.rs`].
+- **Import a `.env` file**: all of its lines, or none and the reason
+  [secrets].
+- **As environment variables** for agents (GitHub Copilot, Claude Code) and
+  every command they run, `!` commands and terminals, also in a worktree. An
+  agent only has those of its own project. It is told their names and notes,
+  never a value [secrets].
+- Names the agents or the system use themselves (`ANTHROPIC_API_KEY`, `PATH`)
+  are refused, with another name proposed [secrets, unit tests in
+  `secrets.rs`].
+- **Stored encrypted, unlocked with a passkey**: signing in does it with the
+  same touch. A recovery code, shown once, does it too, and can be replaced
+  [secrets].
+- **They lock** after the hours you choose, by hand, when the last browser
+  signs out and when the server restarts [secrets, unit tests in `vault.rs`].
+- **Locking leaves work alone.** A session at work keeps its secrets, and so
+  does what it left running; when all of it is done its agent is stopped, and
+  no process has them any more. The next message starts it again [secrets,
+  unit tests in `secrets.rs`].
+- When something has to start without its secrets, its agent is told, the
+  app asks to unlock them wherever you are, and the session has them from
+  its next message [secrets].
+- The security log says when they were unlocked, locked, shown, changed and
+  used by which project, never a value [secrets].
+
 ## Account and security
 
 - Passkey-only sign-in; a registration token adds a device; passkeys can be

@@ -111,6 +111,18 @@ const paths: Record<string, ReactNode> = {
       <path d="m11 12 9-9M16 7l3 3M14 9l2 2" />
     </>
   ),
+  lock: (
+    <>
+      <rect x="5" y="10.5" width="14" height="10" rx="2" />
+      <path d="M8 10.5V8a4 4 0 0 1 8 0v2.5M12 14.5v2" />
+    </>
+  ),
+  unlock: (
+    <>
+      <rect x="5" y="10.5" width="14" height="10" rx="2" />
+      <path d="M8 10.5V8a4 4 0 0 1 7.6-1.7M12 14.5v2" />
+    </>
+  ),
   shield: <path d="M12 3 5 6v6c0 4.5 3 7.7 7 9 4-1.3 7-4.5 7-9V6z" />,
   alert: (
     <>

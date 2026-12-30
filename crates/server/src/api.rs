@@ -31,6 +31,7 @@ async fn bootstrap(_req: &mut Request) -> Api {
         "projects": app.hub.projects(),
         "routines": app.routines.views(),
         "forwarding": app.forwards.snapshot(),
+        "vault": app.vault.view(),
         "timezone": crate::routines::zone_name(),
         "sessions": app.hub.sessions(),
         "voice": app.voice.status(),
@@ -499,6 +500,7 @@ crate::endpoint!(rename_project_handler => rename_project);
 async fn remove_project(req: &mut Request) -> Api {
     let id = known_project(req)?;
     app().hub.remove_project(&id).await?;
+    let _ = app().vault.reload().await;
     let routines = app().routines.project_removed(&id).await;
     Ok(json!({"ok": true, "routines_removed": routines}))
 }
@@ -599,6 +601,7 @@ async fn remove_worker(req: &mut Request) -> Api {
     let id = known_worker(req)?;
     let hub = &app().hub;
     let uninstalling = hub.remove_worker(&id, true).await?;
+    let _ = app().vault.reload().await;
     app().forwards.worker_removed(&id).await;
     app().terminals.worker_gone(&id);
     let detail = format!("{id}{}", if uninstalling { " (uninstalling)" } else { " (offline: uninstalls when it connects)" });

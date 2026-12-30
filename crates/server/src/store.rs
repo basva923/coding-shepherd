@@ -197,6 +197,102 @@ pub fn login_delete(conn: &Connection, token_hash: &[u8; 32]) -> Sql<()> {
 }
 
 // ---------------------------------------------------------------------------
+// the vault (see `vault.rs`)
+// ---------------------------------------------------------------------------
+
+/// The vault key, sealed for one way to open the vault.
+#[derive(Debug, Clone)]
+pub struct VaultKeyRow {
+    /// The passkey it is sealed for; `None`: the recovery code.
+    pub credential_id: Option<Vec<u8>>,
+    pub salt: Vec<u8>,
+    pub sealed: Vec<u8>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct SecretRow {
+    pub id: String,
+    pub name: String,
+    pub note: String,
+    /// The value, sealed with the vault key.
+    pub sealed: Vec<u8>,
+    /// Ids of the projects it is shared with.
+    pub projects: Vec<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub last_used_at: Option<i64>,
+}
+
+pub fn vault_keys(conn: &Connection) -> Sql<Vec<VaultKeyRow>> {
+    conn.prepare("SELECT credential_id, salt, sealed, created_at FROM vault_keys ORDER BY created_at")?
+        .query_map([], |row| Ok(VaultKeyRow { credential_id: row.get(0)?, salt: row.get(1)?, sealed: row.get(2)?, created_at: row.get(3)? }))?
+        .collect()
+}
+
+/// Store a way to open the vault, in place of the one of the same passkey
+/// (or of the recovery code before it).
+pub fn vault_key_insert(conn: &Connection, key: &VaultKeyRow) -> Sql<()> {
+    conn.execute("DELETE FROM vault_keys WHERE credential_id IS ?1", [&key.credential_id])?;
+    conn.execute(
+        "INSERT INTO vault_keys (credential_id, salt, sealed, created_at) VALUES (?1, ?2, ?3, ?4)",
+        params![key.credential_id, key.salt, key.sealed, key.created_at],
+    )
+    .map(drop)
+}
+
+/// Remove every secret and every way to open the vault.
+pub fn vault_delete(conn: &Connection) -> Sql<()> {
+    conn.execute("DELETE FROM secrets", [])?;
+    conn.execute("DELETE FROM vault_keys", []).map(drop)
+}
+
+pub fn secret_all(conn: &Connection) -> Sql<Vec<SecretRow>> {
+    let mut shared: std::collections::HashMap<String, Vec<String>> = Default::default();
+    let mut statement = conn.prepare("SELECT secret_id, project_id FROM secret_projects ORDER BY project_id")?;
+    for row in statement.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))? {
+        let (secret, project) = row?;
+        shared.entry(secret).or_default().push(project);
+    }
+    conn.prepare("SELECT id, name, note, sealed, created_at, updated_at, last_used_at FROM secrets ORDER BY name COLLATE NOCASE, created_at")?
+        .query_map([], |row| {
+            let id: String = row.get(0)?;
+            Ok(SecretRow {
+                projects: shared.remove(&id).unwrap_or_default(),
+                id,
+                name: row.get(1)?,
+                note: row.get(2)?,
+                sealed: row.get(3)?,
+                created_at: row.get(4)?,
+                updated_at: row.get(5)?,
+                last_used_at: row.get(6)?,
+            })
+        })?
+        .collect()
+}
+
+pub fn secret_upsert(conn: &Connection, secret: &SecretRow) -> Sql<()> {
+    conn.execute(
+        "INSERT INTO secrets (id, name, note, sealed, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(id) DO UPDATE SET name = excluded.name, note = excluded.note, sealed = excluded.sealed, updated_at = excluded.updated_at",
+        params![secret.id, secret.name, secret.note, secret.sealed, secret.created_at, secret.updated_at],
+    )?;
+    conn.execute("DELETE FROM secret_projects WHERE secret_id = ?1", [&secret.id])?;
+    secret
+        .projects
+        .iter()
+        .try_for_each(|project| conn.execute("INSERT INTO secret_projects (secret_id, project_id) VALUES (?1, ?2)", params![secret.id, project]).map(drop))
+}
+
+pub fn secret_used(conn: &Connection, id: &str, at: i64) -> Sql<()> {
+    conn.execute("UPDATE secrets SET last_used_at = ?2 WHERE id = ?1", params![id, at]).map(drop)
+}
+
+pub fn secret_delete(conn: &Connection, id: &str) -> Sql<()> {
+    conn.execute("DELETE FROM secrets WHERE id = ?1", [id]).map(drop)
+}
+
+// ---------------------------------------------------------------------------
 // workers
 // ---------------------------------------------------------------------------
 

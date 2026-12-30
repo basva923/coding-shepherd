@@ -486,6 +486,35 @@ const SCHEMA: &[&str] = &[
     UPDATE routines SET project_ids = json_array(project_id) WHERE project_id <> '';
     ALTER TABLE routines DROP COLUMN project_id;
     ",
+    // v14: the vault (see `vault.rs`). `vault_keys` holds the vault key
+    // sealed for each way to open it: a passkey, or (no credential) the
+    // recovery code. `secrets.sealed` is a value sealed with the vault key.
+    // Names and notes are not secret: agents are told them.
+    "
+    CREATE TABLE vault_keys (
+        credential_id BLOB UNIQUE REFERENCES passkeys(credential_id) ON DELETE CASCADE,
+        salt BLOB NOT NULL,
+        sealed BLOB NOT NULL,
+        created_at INTEGER NOT NULL
+    );
+    CREATE UNIQUE INDEX vault_recovery ON vault_keys ((credential_id IS NULL)) WHERE credential_id IS NULL;
+    CREATE TABLE secrets (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        note TEXT NOT NULL DEFAULT '',
+        sealed BLOB NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        last_used_at INTEGER
+    );
+    -- With which projects a secret is shared; it goes with either.
+    CREATE TABLE secret_projects (
+        secret_id TEXT NOT NULL REFERENCES secrets(id) ON DELETE CASCADE,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        PRIMARY KEY (secret_id, project_id)
+    ) WITHOUT ROWID;
+    CREATE INDEX secret_projects_by_project ON secret_projects(project_id);
+    ",
 ];
 
 pub struct Db {

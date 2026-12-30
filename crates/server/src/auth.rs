@@ -206,6 +206,12 @@ impl Auth {
         self.revoked.send_replace(());
     }
 
+    /// Whether any browser is signed in.
+    fn anyone(&self) -> bool {
+        let now = now_ms();
+        self.logins.read().unwrap().values().any(|login| login.expires_at >= now)
+    }
+
     /// What a long-lived response is opened with: the login to hand to
     /// [`Auth::ended`].
     pub fn stream_login(&self, req: &Request) -> Option<[u8; 32]> {
@@ -384,6 +390,9 @@ fn creation_options(rp: &RelyingParty, user: &User, challenge: &[u8], exclude: &
         ],
         "authenticatorSelection": {"residentKey": "required", "requireResidentKey": true, "userVerification": "required"},
         "attestation": "none",
+        // Some authenticators only have the extension that opens the vault
+        // for passkeys that asked for it when they were made (`vault.rs`).
+        "extensions": {"prf": {}},
         "timeout": FLOW_TTL_MS,
         "excludeCredentials": exclude.iter().map(|id| json!({"type": "public-key", "id": enc::b64(id)})).collect::<Vec<_>>(),
     })
@@ -587,6 +596,11 @@ pub async fn logout_handler(req: &mut Request, res: &mut Response) {
     let auth = &app().auth;
     if let Some(hash) = auth.login_id(req) {
         auth.end_logins(|login| login.token_hash != hash);
+        // Nobody is signed in any more: nobody is there to need the secrets.
+        // (A sign-in that merely ran out does not lock them: agents go on.)
+        if !auth.anyone() {
+            app().vault.lock("signed out");
+        }
         app().hub.db.write_behind(move |c| store::login_delete(c, &hash), |_| {});
     }
     res.add_cookie(Cookie::build((auth.cookie_name(), "")).path("/").secure(auth.secure).max_age(salvo::http::cookie::time::Duration::ZERO).build());
@@ -654,6 +668,8 @@ async fn passkey_delete(req: &mut Request) -> Api {
         return Err(ApiError::bad("the last passkey cannot be removed (you would be locked out)"));
     }
     app().auth.end_logins(|login| login.credential_id.as_deref() != Some(credential.as_slice()));
+    // It no longer opens the vault either.
+    app().vault.reload().await?;
     Ok(json!({"ok": true}))
 }
 crate::endpoint!(passkey_delete_handler => passkey_delete);

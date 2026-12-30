@@ -279,8 +279,14 @@ pub fn foreign_holder(backend: &str, native_id: &str) -> Option<u32> {
         "copilot" => copilot::holders(native_id),
         _ => Vec::new(),
     };
+    holders.into_iter().find(|&pid| foreign(pid))
+}
+
+/// Whether a process is there and not this worker's own agent. One that ended
+/// since it was listed has no parent any more, and holds nothing.
+fn foreign(pid: u32) -> bool {
     let me = std::process::id();
-    holders.into_iter().find(|&pid| pid != me && parent(pid) != Some(me))
+    pid != me && parent(pid).is_some_and(|parent| parent != me)
 }
 
 // ---- processes (Linux /proc; elsewhere nothing is known to be running) ---------
@@ -297,7 +303,7 @@ fn stat_fields(pid: u32) -> Option<Vec<String>> {
     Some(rest.split_whitespace().map(str::to_owned).collect())
 }
 
-fn parent(pid: u32) -> Option<u32> {
+pub(crate) fn parent(pid: u32) -> Option<u32> {
     stat_fields(pid)?.get(1)?.parse().ok()
 }
 
@@ -372,6 +378,17 @@ mod tests {
     use super::*;
     use serde_json::json;
     use shepherd_protocol::kind;
+
+    #[test]
+    fn an_agent_that_just_ended_holds_no_conversation() {
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        assert!(!foreign(child.id()), "our own agent");
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(!foreign(child.id()), "gone since it was listed");
+        assert!(!foreign(std::process::id()));
+        assert!(foreign(1), "someone else's");
+    }
 
     #[test]
     fn times() {

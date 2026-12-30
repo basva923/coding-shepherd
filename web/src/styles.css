@@ -4413,6 +4413,32 @@ button.live-orb {
   max-width: 640px;
 }
 
+/* ---- secrets --------------------------------------------------------------------------------- */
+
+select.select-fit {
+  width: auto;
+  max-width: 100%;
+}
+.recovery-code {
+  display: block;
+  padding: 14px;
+  border-radius: 8px;
+  background: var(--surface-container-high);
+  font-size: 15px;
+  text-align: center;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+.recovery-input {
+  flex: 1 1 260px;
+  max-width: 420px;
+  font-family: var(--mono);
+}
+.secret-value {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 /* ---- sign-in ----------------------------------------------------------------------------------- */
 
 .auth {

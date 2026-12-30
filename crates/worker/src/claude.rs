@@ -135,7 +135,7 @@ impl ClaudeHub {
         host: Option<Arc<dyn ToolHost>>,
         sink: EventSink,
     ) -> Result<ClaudeSession, String> {
-        let SessionContext { session_id, spec, cwd } = session;
+        let SessionContext { session_id, spec, cwd, secrets } = session;
         let program = self.program.as_deref().ok_or("the Claude Code CLI is not installed on this worker")?;
         if let Some(id) = resume.or(copy.map(|copy| copy.native_id.as_str()))
             && transcript(id).is_none()
@@ -153,6 +153,10 @@ impl ClaudeHub {
 
         let args = launch_args(spec.kind, &native_id, origin, spec.model.as_deref(), spec.effort.as_deref(), !tools.is_empty());
         let mut env = shepherd_protocol::proxy::current().env_vars();
+        // One that has secrets goes when its work is done, which its session
+        // decides (`Actor::let_go`): what it left running counts there.
+        let retires = secrets.is_empty();
+        env.extend(secrets);
         if spec.kind == SessionKind::Orchestrator {
             // Its few tools are its whole job: declare them in full instead
             // of behind a search.
@@ -183,7 +187,9 @@ impl ClaudeHub {
             last_activity: Mutex::new(Instant::now()),
         });
         tokio::spawn(pump(shared.clone(), rx));
-        tokio::spawn(retire_when_idle(Arc::downgrade(&shared)));
+        if retires {
+            tokio::spawn(retire_when_idle(Arc::downgrade(&shared)));
+        }
         Ok(ClaudeSession { shared })
     }
 }

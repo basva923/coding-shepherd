@@ -776,6 +776,7 @@ pub fn from_worker(worker_id: &str, message: ToServer) {
     match message {
         ToServer::Forward { frame } => app().forwards.on_frame(&Peer::Worker(worker_id.to_owned()), frame),
         ToServer::Terminal { frame } => app().terminals.on_frame(worker_id, frame),
+        ToServer::Secrets { id, dir } => app().vault.on_request(worker_id, id, &dir),
         other => app().hub.on_worker_message(worker_id, other),
     }
 }

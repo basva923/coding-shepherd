@@ -157,7 +157,7 @@ devices.
 | [Installing and running](docs/INSTALL.md) | Options, HTTPS, proxies, updates, a lost passkey |
 | [Using it](docs/USING.md) | The message box, reviews, skills, voice |
 | [Workers](docs/guide/workers.md) and [dev containers](docs/guide/dev-containers.md) | Adding machines |
-| [Projects](docs/guide/projects.md), [routines](docs/guide/routines.md), [port forwarding](docs/guide/port-forwarding.md) | One guide each; Shepherd knows them too, so you can also ask |
+| [Projects](docs/guide/projects.md), [secrets](docs/guide/secrets.md), [routines](docs/guide/routines.md), [port forwarding](docs/guide/port-forwarding.md) | One guide each; Shepherd knows them too, so you can also ask |
 | [Security model](docs/SECURITY-MODEL.md) | What is protected, and how |
 | [Features](docs/FEATURES.md), [architecture](docs/ARCHITECTURE.md), [changelog](CHANGELOG.md) | Everything it does, how it is built and why, what is new |
 

@@ -78,6 +78,29 @@ What protects your machines, and what does not. To report a problem, see
   memory while it is open, and can read it, as it can everything that passes
   it. Agents run as the same user and could read along on the machine
   itself: on a worker with code you do not trust, do not type secrets.
+- **Secrets of projects** are encrypted with a key (AES-256-GCM) that is
+  stored nowhere as it is: only sealed with what a passkey computes (the
+  WebAuthn PRF extension) or with the recovery code. A copy of the disk or of
+  a backup holds nothing to use; names and notes are readable. While they are
+  unlocked, the key is in the server's memory; locking wipes it. Unlocking
+  sends what the passkey computed to the server, so whoever controls the
+  server at that moment can open them.
+  - A worker gets values only of its own projects, and only when it starts
+    something there. A worker that is taken over while they are unlocked
+    can ask for all secrets of its projects: put code you do not trust on a
+    worker of its own.
+  - **An agent and every command it runs have the secrets of its project**, and
+    so can anything that runs as the same user on that machine. Between
+    projects of one user on one machine this guards against mistakes, not
+    against a hostile program.
+  - Locking does not take them away from an agent that is at work. Its
+    process, and what it left running, is ended once that is done, at most
+    twelve hours after the session's last work. A session that waits for
+    your answer is not done.
+  - What a command prints is stored with the conversation and is not
+    searched for secrets. Agents are told not to print them.
+  - Nothing is written to a worker's disk by Shepherd. The operating system
+    may still do so (swap, core dumps, hibernation): encrypt the disk.
 - **Agent sign-in:** signing GitHub Copilot in from the Workers page relays
   only the one-time code; the resulting credentials stay with the Copilot
   CLI on that machine and never reach the server. Claude Code signs in on
@@ -90,7 +113,7 @@ What protects your machines, and what does not. To report a problem, see
   that ends takes its open live updates, voice conversation and terminals
   with it.
 - **Audit log:** sign-ins, rejected attempts, passkey changes, enrollments,
-  join keys, agent sign-ins, terminals, settings, skills and updates are recorded under
+  join keys, agent sign-ins, terminals, secrets, settings, skills and updates are recorded under
   **Settings**.
 - **Data at rest:** the data directory (`~/.local/share/coding-shepherd` by
   default, `/var/lib/coding-shepherd` for a `--system` install) and the

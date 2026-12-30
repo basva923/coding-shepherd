@@ -14,6 +14,7 @@
 //   deaf              works for ever and does not answer when told to stop
 //   show instructions repeats the instructions it was given
 //   /context          a slash command with output and no model turn
+//   run: <command>    runs it for real, with the environment of this process
 //   show version      says which version its process is
 //   recall            says what was said to it before, by its transcript
 //   (pictures)        a message that comes with pictures is answered with what they are
@@ -33,6 +34,7 @@
 // the copy goes on counting what the conversation cost where the original
 // stood (its last `cost-state`).
 
+import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -235,6 +237,14 @@ async function turn(text, uuid) {
         await say(`Shepherd on Claude heard: ${text} (tools: ${globalThis.listed.length})`);
       }
     } else {
+      if (text.startsWith('run: ')) {
+        const command = text.slice(5);
+        const child = spawn('sh', ['-c', command], { stdio: ['ignore', 'pipe', 'ignore'], detached: true });
+        let printed = '';
+        child.stdout.on('data', (chunk) => (printed += chunk));
+        await new Promise((resolve) => child.on('close', resolve));
+        await tool('Bash', { command }, printed);
+      }
       if (lower.includes('show instructions')) await say(`Instructions: ${instructions}`);
       if (lower.includes('show version')) await say(`Running ${version}. `);
       if (lower.includes('permission')) await tool('Bash', { command: 'rm -rf build', description: 'Clean the build directory' }, '');

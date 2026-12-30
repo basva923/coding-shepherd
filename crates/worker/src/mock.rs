@@ -101,6 +101,7 @@ struct Shared {
     tools: Option<(Arc<dyn ToolHost>, String)>,
     /// The instructions this session was opened with.
     instructions: String,
+    secrets: Vec<(String, String)>,
 }
 
 pub struct MockSession {
@@ -117,6 +118,9 @@ pub struct MockOptions {
     /// Runs with the larger of [`tiers`].
     pub long_context: bool,
     pub tool_host: Option<Arc<dyn ToolHost>>,
+    pub system_prompt: Option<String>,
+    /// Set for the commands it runs (`run: <command>`).
+    pub secrets: Vec<(String, String)>,
 }
 
 pub const LONG_CONTEXT: &str = "long_context";
@@ -128,7 +132,7 @@ pub fn tiers() -> Vec<ContextTier> {
 
 impl MockSession {
     pub fn open(native_id: Option<&str>, options: MockOptions, sink: EventSink) -> MockSession {
-        let instructions = options.tool_host.as_ref().and_then(|host| host.instructions(options.kind)).unwrap_or_default();
+        let instructions = options.tool_host.as_ref().and_then(|host| host.instructions(options.kind)).or(options.system_prompt).unwrap_or_default();
         let tools = options.tool_host.filter(|_| options.kind == SessionKind::Orchestrator).map(|host| (host, options.session_id));
         let native_id = native_id.map(str::to_owned).unwrap_or_else(|| shepherd_protocol::enc::new_id("mock"));
         let invoiced = memory().get(&native_id).map_or(0, |known| known.invoiced);
@@ -147,6 +151,7 @@ impl MockSession {
             asked: AtomicU64::new(0),
             tools,
             instructions,
+            secrets: options.secrets,
         });
         let (queue, mut rx) = mpsc::unbounded_channel::<String>();
         let worker = shared.clone();
@@ -537,6 +542,19 @@ impl Shared {
             return self.orchestrate(host, session_id, prompt).await;
         }
         let lower = prompt.to_lowercase();
+        if lower == "show instructions" {
+            self.say(&self.instructions, Duration::ZERO).await;
+            return Ok(());
+        }
+        if let Some(command) = prompt.strip_prefix("run: ") {
+            // For real, as an agent's own commands: with its environment.
+            let mut shell = tokio::process::Command::new("sh");
+            shell.args(["-c", command]).current_dir(&self.cwd).envs(self.secrets.iter().cloned()).stdin(std::process::Stdio::null());
+            let output = shell.output().await.map_err(|e| e.to_string())?;
+            self.tool("bash", command, &String::from_utf8_lossy(&output.stdout), output.status.success()).await;
+            self.say("That ran.", Duration::ZERO).await;
+            return Ok(());
+        }
         let has = |word: &str| lower.contains(word);
         let pace = Duration::from_millis(if has("slow") { 400 } else { 15 });
 
@@ -716,8 +734,16 @@ mod tests {
     #[tokio::test]
     async fn steering_a_session_at_rest_begins_a_turn() {
         let (sink, mut events) = mpsc::unbounded_channel();
-        let options =
-            MockOptions { session_id: "ses_m".into(), kind: SessionKind::Coding, cwd: "/".into(), auto_approve: true, long_context: false, tool_host: None };
+        let options = MockOptions {
+            session_id: "ses_m".into(),
+            kind: SessionKind::Coding,
+            cwd: "/".into(),
+            auto_approve: true,
+            long_context: false,
+            tool_host: None,
+            system_prompt: None,
+            secrets: Vec::new(),
+        };
         let session = MockSession::open(None, options, sink);
         for _ in 0..2 {
             session.send(None, "hello", Delivery::Steer, Vec::new()).await.unwrap();
@@ -729,8 +755,16 @@ mod tests {
     #[tokio::test]
     async fn a_stop_ends_the_turn_that_was_asked_for_and_no_other() {
         let (sink, mut events) = mpsc::unbounded_channel();
-        let options =
-            MockOptions { session_id: "ses_m".into(), kind: SessionKind::Coding, cwd: "/".into(), auto_approve: true, long_context: false, tool_host: None };
+        let options = MockOptions {
+            session_id: "ses_m".into(),
+            kind: SessionKind::Coding,
+            cwd: "/".into(),
+            auto_approve: true,
+            long_context: false,
+            tool_host: None,
+            system_prompt: None,
+            secrets: Vec::new(),
+        };
         let session = MockSession::open(None, options, sink);
         // Nothing to stop: the next turn is not stopped for it.
         session.abort().await.unwrap();

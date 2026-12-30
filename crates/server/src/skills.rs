@@ -55,6 +55,11 @@ const SHIPPED: &[Shipped] = &[
         body: include_str!("../../../docs/guide/routines.md"),
     },
     Shipped {
+        name: "secrets",
+        description: "How the keys and passwords of projects are kept, shared, unlocked and given to agents; use it when the user asks about credentials, .env files or secrets that are locked.",
+        body: include_str!("../../../docs/guide/secrets.md"),
+    },
+    Shipped {
         name: "workers",
         description: "How to add a machine as a worker, sign its agent in and look after it; use it when the user asks about workers or setting up a machine.",
         body: include_str!("../../../docs/guide/workers.md"),

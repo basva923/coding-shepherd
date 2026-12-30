@@ -9,6 +9,7 @@
 //! ignores duplicates by `(session, seq)`.
 
 use crate::backend::{BackendEvent, BackendSession, CopyOf, Picture};
+use crate::secrets::Grant;
 use crate::{Shared, external, git, proc, shell, worktree};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -148,6 +149,10 @@ pub enum Cmd {
     },
     /// Instructions or tools changed: attach the agent anew before its next turn.
     Refresh,
+    /// Secrets changed, or can be had now (see [`crate::secrets`]).
+    Secrets(crate::secrets::News),
+    /// See whether the agent still needs the secrets it has.
+    LetGo,
     Abort,
     Configure {
         model: Option<String>,
@@ -515,6 +520,15 @@ struct Delta {
     deadline: Instant,
 }
 
+/// What the attached agent has of its project's secrets.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Holds {
+    Nothing,
+    Values,
+    /// There are secrets, and it had to do without.
+    Missing,
+}
+
 pub struct Actor {
     id: String,
     dir: PathBuf,
@@ -531,6 +545,12 @@ pub struct Actor {
     unmark: Option<(String, shepherd_protocol::voice::Unmark)>,
     /// Detach the agent as soon as its turn is over (see [`Cmd::Refresh`]).
     refresh: bool,
+    /// Whether the attached agent has its project's secrets, and since when
+    /// nothing of the session has been running.
+    secrets: Holds,
+    rests_since: Instant,
+    /// How the processes that have them are known (see [`crate::secrets::MARK`]).
+    mark: String,
     /// Reads the agent's transcript; kept between reads of a growing file.
     importer: Option<external::Importer>,
     /// Where the agent keeps its transcript, once known.
@@ -589,6 +609,9 @@ pub fn spawn(shared: Arc<Shared>, id: String, dir: PathBuf, meta: Meta, known_se
         delta: None,
         unmark: None,
         refresh: false,
+        secrets: Holds::Nothing,
+        rests_since: Instant::now(),
+        mark: String::new(),
         importer: None,
         transcript: None,
         imported_ts: 0,
@@ -812,6 +835,7 @@ impl Actor {
             self.worked();
         }
         self.state = Some(state);
+        self.rests_since = Instant::now();
         self.shared.mark_active(&self.id, state.is_active());
         self.persist_at(kind::STATE, json!({"state": state, "reason": reason}), ts);
         self.save_meta();
@@ -918,6 +942,7 @@ impl Actor {
             }
             BackendEvent::Detached(reason) => {
                 self.backend = None;
+                self.without_secrets();
                 self.questions.clear();
                 self.release();
                 self.absorb();
@@ -939,7 +964,16 @@ impl Actor {
             None => command,
             Some(setup) => match command {
                 // What does not need the working directory goes on.
-                Cmd::Ack(_) | Cmd::Resync(_) | Cmd::Cwd { .. } | Cmd::Diff { .. } | Cmd::Sync | Cmd::Refresh | Cmd::Origin { .. } | Cmd::Restore => command,
+                Cmd::Ack(_)
+                | Cmd::Resync(_)
+                | Cmd::Cwd { .. }
+                | Cmd::Diff { .. }
+                | Cmd::Sync
+                | Cmd::Refresh
+                | Cmd::Secrets(_)
+                | Cmd::LetGo
+                | Cmd::Origin { .. }
+                | Cmd::Restore => command,
                 Cmd::Abort => {
                     setup.stop();
                     return true;
@@ -988,6 +1022,15 @@ impl Actor {
                 self.refresh = self.backend.is_some();
                 self.refresh_when_idle().await;
             }
+            Cmd::Secrets(news) => {
+                let own = self.shared.project_of(Path::new(&self.meta.spec.cwd));
+                let changed = self.meta.spec.kind == shepherd_protocol::SessionKind::Coding && own.is_some_and(|project| news.changed.contains(&project));
+                if changed || (news.opened && self.secrets == Holds::Missing) {
+                    self.refresh = self.backend.is_some();
+                    self.refresh_when_idle().await;
+                }
+            }
+            Cmd::LetGo => self.let_go().await,
             Cmd::Abort => match &self.backend {
                 Some(backend) => {
                     if let Err(e) = backend.abort().await {
@@ -1375,10 +1418,13 @@ impl Actor {
         self.save_meta();
         let (stop, stopped) = oneshot::channel();
         let (shared, steps) = (self.shared.clone(), self.shell_steps.clone());
-        let (step, line) = (id.clone(), command.clone());
+        let (step, line, project) = (id.clone(), command.clone(), self.meta.spec.cwd.clone());
         shared.shells.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         tokio::spawn(async move {
-            let env = shared.terminal_env().await;
+            let mut env = shared.terminal_env().await;
+            if let Grant::Values(secrets) = shared.grant(shepherd_protocol::SessionKind::Coding, &project).await {
+                env.extend(secrets);
+            }
             shell::run(step, folder, line, env, steps, stopped).await;
             shared.shells.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         });
@@ -1521,6 +1567,36 @@ impl Actor {
             backend.close().await;
             self.absorb();
         }
+        self.without_secrets();
+    }
+
+    /// The agent is gone: so is what it started, when that has secrets.
+    fn without_secrets(&mut self) {
+        if std::mem::replace(&mut self.secrets, Holds::Nothing) == Holds::Values {
+            self.shared.secrets.holds(&self.id, false);
+            crate::secrets::end_all(&self.mark);
+        }
+    }
+
+    /// Nothing asks the session for anything, and it has secrets: once it
+    /// and everything it started has rested for a while, its agent goes.
+    async fn let_go(&mut self) {
+        let at_work = self.state.is_some_and(SessionState::is_active) || !self.meta.asides.is_empty();
+        if self.secrets != Holds::Values || self.backend.is_none() || at_work {
+            return;
+        }
+        let idle = Duration::from_millis((now_ms() - self.meta.worked_at.unwrap_or(0)).max(0) as u64);
+        let runs = crate::secrets::something_runs(&self.mark).await;
+        if runs {
+            self.rests_since = Instant::now();
+        }
+        // An agent that is to be attached anew waits for what it left running too.
+        let wanted = self.refresh && !runs;
+        if wanted || crate::secrets::let_go(self.rests_since.elapsed(), idle, self.shared.secrets.may_rest(), runs) {
+            shepherd_protocol::debug!("{}: its work is done; the agent goes, and the secrets with it", self.id);
+            self.refresh = false;
+            self.detach().await;
+        }
     }
 
     // ---- the agent's own transcript (see `crate::external`) --------------------
@@ -1616,15 +1692,48 @@ impl Actor {
 
     /// `copy`: start as a copy of another conversation, where the agent
     /// makes one when it starts.
-    async fn open_backend(&self, resume: Option<&str>, copy: Option<&CopyOf>) -> Result<BackendSession, String> {
-        let spec = &self.meta.spec;
+    async fn open_backend(&mut self, resume: Option<&str>, copy: Option<&CopyOf>) -> Result<BackendSession, String> {
+        // Asked for at every attach and never stored, like the host's instructions.
+        let mut spec = self.meta.spec.clone();
+        let grant = self.shared.grant(spec.kind, &spec.cwd).await;
+        if let Some(told) = self.shared.secret_instructions(&spec.cwd, &grant) {
+            spec.system_prompt = Some(spec.system_prompt.take().map_or(told.clone(), |own| format!("{own}\n\n{told}")));
+        }
+        let (holds, secrets) = match grant {
+            Grant::Nothing => (Holds::Nothing, Vec::new()),
+            Grant::Refused(_) => (Holds::Missing, Vec::new()),
+            Grant::Values(mut values) => {
+                // Another one each time: what the agent before this one left
+                // is told from what this one starts.
+                self.mark = format!("{}.{}", self.id, enc::random_b32(8));
+                values.push((crate::secrets::MARK.to_owned(), self.mark.clone()));
+                (Holds::Values, values)
+            }
+        };
+        let opened = self.start_backend(&spec, secrets, resume, copy).await;
+        if opened.is_ok() {
+            self.secrets = holds;
+            self.rests_since = Instant::now();
+            self.shared.secrets.holds(&self.id, holds == Holds::Values);
+        }
+        opened
+    }
+
+    /// `secrets`: variables for the agent's own process.
+    async fn start_backend(
+        &self,
+        spec: &SessionSpec,
+        secrets: Vec<(String, String)>,
+        resume: Option<&str>,
+        copy: Option<&CopyOf>,
+    ) -> Result<BackendSession, String> {
         match spec.backend.as_str() {
             "copilot" => {
-                let context = crate::copilot::SessionContext { session_id: &self.id, spec, cwd: &self.meta.cwd };
+                let context = crate::copilot::SessionContext { session_id: &self.id, spec, cwd: &self.meta.cwd, secrets };
                 self.shared.copilot.open(context, resume, self.shared.tool_host.clone(), self.sink.clone()).await.map(BackendSession::Copilot)
             }
             "claude" => {
-                let context = crate::copilot::SessionContext { session_id: &self.id, spec, cwd: &self.meta.cwd };
+                let context = crate::copilot::SessionContext { session_id: &self.id, spec, cwd: &self.meta.cwd, secrets };
                 self.shared.claude.open(context, resume, copy, self.shared.tool_host.clone(), self.sink.clone()).await.map(BackendSession::Claude)
             }
             "mock" if self.shared.enable_mock => {
@@ -1635,6 +1744,8 @@ impl Actor {
                     auto_approve: spec.permission_mode == PermissionMode::Auto,
                     long_context: spec.context_tier.as_deref() == Some(crate::mock::LONG_CONTEXT),
                     tool_host: self.shared.tool_host.clone(),
+                    system_prompt: spec.system_prompt.clone(),
+                    secrets,
                 };
                 Ok(BackendSession::Mock(crate::mock::MockSession::open(resume, options, self.sink.clone())))
             }
@@ -1719,6 +1830,7 @@ impl Actor {
             // A dead agent process surfaces here first; drop it so the next
             // message re-attaches instead of failing the same way.
             self.backend = None;
+            self.without_secrets();
             self.absorb();
             self.fail(format!("could not deliver the message: {message}"));
         }
@@ -1773,6 +1885,11 @@ impl Actor {
     /// attaches it again with the current instructions and tools.
     async fn refresh_when_idle(&mut self) {
         if !self.refresh || self.state.is_some_and(SessionState::is_active) || !self.meta.asides.is_empty() {
+            return;
+        }
+        // What it left running has the secrets too, and would end with it:
+        // `let_go` comes back to this.
+        if self.secrets == Holds::Values && crate::secrets::something_runs(&self.mark).await {
             return;
         }
         self.refresh = false;

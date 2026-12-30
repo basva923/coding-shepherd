@@ -251,6 +251,7 @@ async fn worker_socket(mut socket: WebSocket, peer: String) {
     shepherd_protocol::info!("worker {worker_id} connected from {peer}");
     hub.join_projects(&worker_id, projects);
     app().forwards.worker_attached(&worker_id);
+    app().vault.tell_names(&worker_id);
     // Those of a connection this one replaces.
     app().terminals.worker_gone(&worker_id);
 
@@ -271,6 +272,7 @@ async fn worker_socket(mut socket: WebSocket, peer: String) {
                         // Uninstalled on its machine: nothing left to tell it.
                         if hub.remove_worker(&worker_id, false).await.is_ok() {
                             app().forwards.worker_removed(&worker_id).await;
+                            let _ = app().vault.reload().await;
                             app().terminals.worker_gone(&worker_id);
                             shepherd_protocol::info!("worker {worker_id} was uninstalled on its machine");
                             let detail = worker_id.clone();

@@ -715,6 +715,11 @@ impl Hub {
         self.send_to_worker(worker_id, ToWorker::Terminal { frame })
     }
 
+    /// Say something about secrets to a worker (see `vault.rs`).
+    pub fn secrets_to_worker(&self, worker_id: &str, message: ToWorker) -> Result<(), String> {
+        self.send_to_worker(worker_id, message)
+    }
+
     /// Call a worker and wait for its reply.
     pub async fn request(&self, worker_id: &str, req: Request, timeout: Duration) -> Result<Value, String> {
         let id = self.next_request.fetch_add(1, Ordering::Relaxed);
@@ -783,7 +788,13 @@ impl Hub {
             }
             // Leaving is handled by the link, which then ends (see `ws.rs`),
             // forwarded connections and terminals never get here (`forward::from_worker`).
-            ToServer::Pong | ToServer::Leave | ToServer::Enroll { .. } | ToServer::Auth { .. } | ToServer::Forward { .. } | ToServer::Terminal { .. } => {}
+            ToServer::Pong
+            | ToServer::Leave
+            | ToServer::Enroll { .. }
+            | ToServer::Auth { .. }
+            | ToServer::Forward { .. }
+            | ToServer::Terminal { .. }
+            | ToServer::Secrets { .. } => {}
         }
     }
 

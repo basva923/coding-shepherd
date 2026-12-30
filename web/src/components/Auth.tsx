@@ -3,9 +3,9 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { errorMessage } from '../api';
-import { continueSignIn, signOut, start, useStore } from '../store';
+import { continueSignIn, enter, signOut, start, useStore } from '../store';
 import { Banner, Button, Field } from '../ui';
-import { passkeysSupported, registerWithToken, signIn } from '../webauthn';
+import { passkeysSupported, registerWithToken } from '../webauthn';
 
 export function Auth() {
   const auth = useStore((s) => s.auth);
@@ -77,7 +77,7 @@ export function Auth() {
         ) : (
           <>
             <p className="muted">Sign in with the passkey on this device.</p>
-            <Button variant="filled" icon="key" busy={busy} onClick={() => run(signIn)} autoFocus>
+            <Button variant="filled" icon="key" busy={busy} onClick={() => run(enter)} autoFocus>
               Sign in with passkey
             </Button>
             <button type="button" className="link" onClick={() => setMode('token')}>

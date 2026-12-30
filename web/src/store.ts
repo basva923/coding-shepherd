@@ -14,12 +14,12 @@
 
 import { useSyncExternalStore } from 'react';
 import { ApiError, api, errorMessage, setSignInGate } from './api';
-import { signIn } from './webauthn';
+import { openVaultWithPasskey, signIn, type VaultOpener } from './webauthn';
 import { groups, unread } from './attention';
 import { clearReview, pruneReviews } from './review';
 import { forgetTerminals } from './terminal';
 import { applyLive, dropBefore, emptyTrace, gapAfter, keepLatest, mergeEvents, type Trace } from './trace';
-import type { Bootstrap, Defaults, Delivery, Forwarding, Project, Routine, RoutineRun, Session, TraceEvent, VoiceStatus, Worker } from './types';
+import type { Bootstrap, Defaults, Delivery, Forwarding, Project, Routine, RoutineRun, Session, TraceEvent, Vault, VoiceStatus, Worker } from './types';
 
 export interface Notice {
   id: number;
@@ -46,6 +46,8 @@ export interface State {
   routines: Record<string, Routine>;
   /** Forwarded ports and the computers that only forward: always the whole list. */
   forwarding: Forwarding;
+  /** The projects' secrets, without their values. */
+  vault: Vault;
   /** The owner's time zone: the one schedules are in, and days of spending. */
   timezone: string;
   sessions: Record<string, Session>;
@@ -62,6 +64,8 @@ export interface State {
 
 const PAGE = 400;
 
+const NO_VAULT: Vault = { exists: false, open: false, until: null, hours: 8, passkeys: [], secrets: [], wanted: null };
+
 let state: State = {
   auth: 'loading',
   signInEnded: false,
@@ -74,6 +78,7 @@ let state: State = {
   projects: {},
   routines: {},
   forwarding: { forwards: [], forwarders: [] },
+  vault: NO_VAULT,
   timezone: 'UTC',
   sessions: {},
   traces: {},
@@ -321,6 +326,63 @@ export async function runRoutine(id: string): Promise<RoutineRun> {
   const run = await api.post<RoutineRun>(`/api/routines/${id}/run`);
   for (const session of run.sessions) upsertSession(session);
   return run;
+}
+
+// ---- secrets ---------------------------------------------------------------------
+
+/** Set in a browser whose passkey opens the vault: signing in with it then does so too. */
+const VAULT_KEY = 'shepherd.vault';
+const vaultHere = (here?: boolean): boolean => {
+  try {
+    if (here !== undefined) here ? localStorage.setItem(VAULT_KEY, '1') : localStorage.removeItem(VAULT_KEY);
+    return localStorage.getItem(VAULT_KEY) === '1';
+  } catch {
+    return false;
+  }
+};
+
+function setVault(vault: Vault) {
+  news++;
+  set({ vault });
+}
+
+/** Make the vault. Answers with the recovery code, which is shown this once. */
+export async function createVault(withPasskey: boolean): Promise<string> {
+  const { recovery, vault } = await api.post<{ recovery: string; vault: Vault }>('/api/vault', withPasskey ? await openVaultWithPasskey() : {});
+  if (withPasskey) vaultHere(true);
+  setVault(vault);
+  return recovery;
+}
+
+/** Unlock with the recovery code, or without one with a passkey. */
+export async function unlockVault(recovery?: string) {
+  setVault(await api.post<Vault>('/api/vault/unlock', recovery ? { recovery } : await openVaultWithPasskey(state.vault.passkeys)));
+  if (!recovery) vaultHere(true);
+}
+
+/** Let one more passkey unlock the secrets. */
+export async function addVaultPasskey() {
+  setVault(await api.post<Vault>('/api/vault/passkeys', await openVaultWithPasskey()));
+  vaultHere(true);
+}
+
+/** Change something about the secrets; the answer is, or holds, how they are now. */
+export async function changeVault<T = unknown>(method: 'post' | 'patch' | 'delete', path: string, body: object = {}): Promise<T> {
+  const answer = await (method === 'delete' ? api.delete<any>(`/api/vault${path}`) : api[method]<any>(`/api/vault${path}`, body));
+  setVault(answer.vault ?? answer);
+  if (!state.vault.exists) vaultHere(false);
+  return answer;
+}
+
+/** The passkey was used to sign in: that unlocks the secrets as well. */
+async function unlockAfterSignIn(opener: VaultOpener | null) {
+  // A passkey that is not let in is no reason to complain about signing in.
+  if (opener) await api.post<Vault>('/api/vault/unlock', opener).then(setVault, () => {});
+}
+
+/** Sign in, and unlock the secrets with the same touch where this browser's passkey does. */
+export async function enter() {
+  await unlockAfterSignIn(await signIn(vaultHere()));
 }
 
 /** The time zone schedules are in, after it was changed in the settings. */
@@ -578,6 +640,9 @@ function onMessage(raw: string) {
     case 'forwards':
       set({ forwarding: { forwards: message.forwards ?? [], forwarders: message.forwarders ?? [] } });
       break;
+    case 'vault':
+      set({ vault: message.vault });
+      break;
     case 'worker_removed': {
       const { [message.id as string]: _gone, ...workers } = state.workers;
       set({ workers });
@@ -657,7 +722,7 @@ setInterval(() => {
 }, 10_000);
 
 /** Stream messages that change what a snapshot lists. */
-const LISTED = new Set(['session', 'worker', 'worker_removed', 'project', 'project_removed', 'routine', 'routine_removed', 'forwards']);
+const LISTED = new Set(['session', 'worker', 'worker_removed', 'project', 'project_removed', 'routine', 'routine_removed', 'forwards', 'vault']);
 /** How often what a snapshot lists has changed: by those, and by settings this page stored (the stream does not tell of them). */
 let news = 0;
 
@@ -691,6 +756,7 @@ function applyBootstrap(boot: Bootstrap) {
     projects: Object.fromEntries((boot.projects ?? []).map((p) => [p.id, p])),
     routines: Object.fromEntries((boot.routines ?? []).map((r) => [r.id, r])),
     forwarding: boot.forwarding ?? { forwards: [], forwarders: [] },
+    vault: boot.vault ?? NO_VAULT,
     timezone: boot.timezone || 'UTC',
     sessions: Object.fromEntries(boot.sessions.map((s) => [s.id, s])),
     voice: boot.voice,
@@ -821,11 +887,12 @@ function signedInAgain(auth: AuthState) {
 
 /** Ask for the passkey and carry on. Throws what the prompt should show. */
 export async function continueSignIn() {
-  await signIn();
+  const opener = await signIn(vaultHere());
   const auth = await api.get<AuthState>('/api/auth/state');
   if (!auth.authenticated) throw new Error('Signing in did not work; please try again.');
   signedInAgain(auth);
   tabs?.postMessage('signed-in');
+  await unlockAfterSignIn(opener);
 }
 
 /** Another tab may have signed in (again): see what that means here. */
@@ -864,7 +931,7 @@ function signedOut() {
   const waited = back;
   back = null;
   forgetTerminals();
-  set({ auth: 'signed-out', signInEnded: false, sessions: {}, traces: {}, workers: {}, projects: {}, routines: {}, forwarding: { forwards: [], forwarders: [] }, user: null });
+  set({ auth: 'signed-out', signInEnded: false, sessions: {}, traces: {}, workers: {}, projects: {}, routines: {}, forwarding: { forwards: [], forwarders: [] }, vault: NO_VAULT, user: null });
   waited?.reject(new Error('signed out'));
 }
 
