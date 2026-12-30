@@ -71,10 +71,12 @@ pub fn valid_name(name: &str) -> bool {
 /// `ANTHROPIC_API_KEY` would not be the project's key but the one Claude Code
 /// is paid with, and `PATH` would decide which programs run.
 pub fn reserved_name(name: &str) -> bool {
-    const PREFIXES: [&str; 8] = ["ANTHROPIC_", "CLAUDE_", "CLAUDECODE", "COPILOT_", "SHEPHERD_", "LD_", "GIT_", "XDG_"];
-    const NAMES: [&str; 18] = [
+    const PREFIXES: [&str; 11] = ["ANTHROPIC_", "CLAUDE_", "CLAUDECODE", "COPILOT_", "GITHUB_COPILOT_", "SHEPHERD_", "LD_", "DYLD_", "GIT_", "XDG_", "BASH_"];
+    const NAMES: [&str; 24] = [
         "GITHUB_TOKEN",
         "GH_TOKEN",
+        // Where the Copilot CLI signs in.
+        "GH_HOST",
         "PATH",
         "HOME",
         "USER",
@@ -84,8 +86,14 @@ pub fn reserved_name(name: &str) -> bool {
         "TMPDIR",
         "IFS",
         "ENV",
-        "BASH_ENV",
+        "SHELLOPTS",
+        "PROMPT_COMMAND",
         "NODE_OPTIONS",
+        "NODE_PATH",
+        // Whom the agents trust to be their model.
+        "NODE_EXTRA_CA_CERTS",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
         "HTTPS_PROXY",
         "HTTP_PROXY",
         "ALL_PROXY",
@@ -118,10 +126,12 @@ mod tests {
         for bad in ["", "1A", "A-B", "A B", "A=B", "É", "A\n", &"x".repeat(129)] {
             assert!(!valid_name(bad), "{bad:?}");
         }
-        for taken in ["PATH", "https_proxy", "ANTHROPIC_API_KEY", "GITHUB_TOKEN", "LD_PRELOAD", "CLAUDE_CONFIG_DIR"] {
+        for taken in
+            ["PATH", "https_proxy", "ANTHROPIC_API_KEY", "GITHUB_TOKEN", "LD_PRELOAD", "CLAUDE_CONFIG_DIR", "GH_HOST", "BASH_ENV", "NODE_EXTRA_CA_CERTS"]
+        {
             assert!(reserved_name(taken), "{taken}");
         }
-        for free in ["DATABASE_URL", "OPENAI_API_KEY", "MY_GITHUB_TOKEN", "APP_ANTHROPIC_API_KEY", "HOMEPAGE"] {
+        for free in ["DATABASE_URL", "OPENAI_API_KEY", "MY_GITHUB_TOKEN", "APP_ANTHROPIC_API_KEY", "HOMEPAGE", "GITHUB_APP_KEY", "NODE_ENV"] {
             assert!(!reserved_name(free), "{free}");
         }
     }

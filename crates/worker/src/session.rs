@@ -1715,6 +1715,9 @@ impl Actor {
             self.secrets = holds;
             self.rests_since = Instant::now();
             self.shared.secrets.holds(&self.id, holds == Holds::Values);
+        } else if holds == Holds::Values {
+            // It may have started something (an MCP server) before it failed.
+            crate::secrets::end_all(&self.mark);
         }
         opened
     }

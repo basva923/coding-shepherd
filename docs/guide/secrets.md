@@ -1,8 +1,9 @@
 # Secrets
 
 Keys and passwords a project needs to run and test its code (a database, a
-payment provider's test account) are kept in Shepherd, in one place. Agents, `!` commands and terminals get them
-as environment variables, as the code would in production.
+payment provider's test account) are kept in Shepherd, in one place. Agents,
+`!` commands and terminals get them as environment variables, as the code
+would in production.
 
 Shepherd itself cannot read, add or change secrets. The user does that under
 **Settings → Secrets**.
@@ -21,7 +22,7 @@ Shepherd itself cannot read, add or change secrets. The user does that under
 Nothing changes in the repository or in a dev container, so people who do
 not use Shepherd keep working as they did.
 
-Names such as `ANTHROPIC_API_KEY`, `GITHUB_TOKEN` or `PATH` are refused: the
+Names such as `ANTHROPIC_API_KEY`, `GITHUB_TOKEN`, `GH_HOST` or `PATH` are refused: the
 agent itself would use them. Call the project's own `APP_ANTHROPIC_API_KEY`,
 for example, and have the code read that.
 
@@ -40,6 +41,7 @@ for example, and have the code read that.
 - An agent that starts while they are locked is told which secrets are
   missing, and the app asks to unlock them. After unlocking, it has them
   from its next message.
+- A terminal or a `!` command that is open keeps them until it ends.
 - A session that starts while the user is away has no secrets once they are
   locked. For a night of routines, let them stay unlocked for longer.
 

@@ -13,10 +13,13 @@
 // on it answers nothing.
 // A message with `look up` wants a shell command, as 1.0.121 asks for one:
 // a refusal without a reason stops the turn, one with a reason makes it try
-// a read-only command instead. Nothing is started and no credits are spent.
+// a read-only command instead. `run: <command>` runs it for real, with the
+// environment of this process; `show instructions` repeats the instructions it
+// was given. Nothing else is started and no credits are spent.
 //
 // COPILOT_HOME holds its state: config.json with the trusted folders.
 
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -29,6 +32,7 @@ const configFile = path.join(process.env.COPILOT_HOME, 'config.json');
 const trusted = () => (fs.existsSync(configFile) ? JSON.parse(fs.readFileSync(configFile, 'utf8')).trustedFolders : []);
 const isTrusted = (dir) => trusted().some((root) => dir === root || dir.startsWith(`${root}/`));
 const sessions = new Map();
+const instructions = new Map();
 const tiers = new Map();
 // The turn of a session that runs a command: `run <command>`.
 const turns = new Map();
@@ -85,7 +89,8 @@ function lookUp(sessionId, answer) {
 const NO_ANSWER = Symbol('no answer');
 let frozen = false;
 
-function open({ sessionId, workingDirectory, enableConfigDiscovery, contextTier }) {
+function open({ sessionId, workingDirectory, enableConfigDiscovery, contextTier, systemMessage }) {
+  instructions.set(sessionId, systemMessage?.content ?? '');
   // Whatever turn it had here is over.
   clearTimeout(turns.get(sessionId)?.timer);
   turns.delete(sessionId);
@@ -220,6 +225,24 @@ const methods = {
       emit(sessionId, 'assistant.turn_start', {});
       const command = /^run (.+)/.exec(prompt.split('\n')[0]);
       if (command) return run(sessionId, command[1]);
+      const real = /^run: (.+)/.exec(prompt);
+      if (real) {
+        const toolCallId = `real${Date.now()}`;
+        emit(sessionId, 'assistant.message', { messageId: `ask-${toolCallId}`, content: '', toolRequests: [{ toolCallId, name: 'bash' }] });
+        emit(sessionId, 'tool.execution_start', { toolCallId, toolName: 'bash', arguments: { command: real[1] } });
+        const child = spawn('sh', ['-c', real[1]], { stdio: ['ignore', 'pipe', 'ignore'], detached: true });
+        let printed = '';
+        child.stdout.on('data', (chunk) => (printed += chunk));
+        child.on('close', (code) => {
+          emit(sessionId, 'tool.execution_complete', { toolCallId, success: code === 0, result: { content: printed } });
+          reply();
+        });
+        return;
+      }
+      if (prompt === 'show instructions') {
+        emit(sessionId, 'assistant.message', { messageId: `m${Date.now()}`, content: `Instructions: ${instructions.get(sessionId)}` });
+        return emit(sessionId, 'session.idle', {});
+      }
       if (prompt.includes('look up')) {
         return lookUp(sessionId, (content) => {
           emit(sessionId, 'assistant.message', { messageId: `m${Date.now()}`, content });

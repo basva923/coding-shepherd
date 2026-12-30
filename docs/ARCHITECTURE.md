@@ -1314,7 +1314,8 @@ What a project's code signs in to other services with is kept in one place
   `SHEPHERD_SECRETS_REST_SECONDS` shortens the five minutes, for the tests.
 - **Some names are refused** (`reserved_name`), by the server when a secret is
   saved and again by the worker: a project's `ANTHROPIC_API_KEY` in the
-  environment of Claude Code would be the key it is paid with.
+  environment of Claude Code would be the key it is paid with, and `GH_HOST`
+  would send Copilot's sign-in to another host.
 
 ## Live voice
 
