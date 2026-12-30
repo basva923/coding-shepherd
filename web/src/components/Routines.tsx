@@ -1,5 +1,5 @@
 // Routines: the prompts you keep. With a schedule one starts a coding
-// session in a project by itself; without, it waits to be used — a slash
+// session in each of its projects by itself; without, it waits to be used — a slash
 // and its name in a message box, or "Run now". This page lists them with
 // when each runs next and what its last runs came to, and makes, changes,
 // runs and removes them. A run is an ordinary session, so its history is
@@ -11,7 +11,7 @@ import { RESERVED_NAMES } from '../commands';
 import { agentLabel, defaultAgent, navigate, sessionPath, tierLabel, timeAgo, useNow } from '../lib';
 import { ARGUMENTS, takesInput } from '../prompts';
 import { attempt, notify, removeRoutine, runRoutine, saveRoutine, setTimezone, useStore } from '../store';
-import type { Routine, ServerSettings, Session, Worker } from '../types';
+import type { Project, Routine, ServerSettings, Session, Worker } from '../types';
 import { Banner, Button, Dialog, Empty, Field, FieldGroup, Icon, IconButton, StateDot, Switch } from '../ui';
 import { AgentChoice, agentsOf, type Choice } from './AgentChoice';
 
@@ -36,8 +36,8 @@ function when(ts: number, timezone: string): string {
 }
 
 /** What the runs of a routine work with, where that is not your default: "Mock 2 · high reasoning". */
-function worksWith(routine: Routine, worker?: Worker): string {
-  const models = (worker?.info.backends ?? []).filter((b) => !routine.agent || b.name === routine.agent).flatMap((b) => b.models);
+function worksWith(routine: Routine, workers: Worker[]): string {
+  const models = workers.flatMap((w) => w.info.backends).filter((b) => !routine.agent || b.name === routine.agent).flatMap((b) => b.models);
   const model = models.find((m) => m.id === routine.model);
   const tier = routine.context_tier && (model?.tiers?.find((t) => t.id === routine.context_tier) ?? { id: routine.context_tier });
   return [
@@ -74,6 +74,42 @@ function useSchedulePreview(schedule: string): { next: number[]; error: string }
   return preview;
 }
 
+/** The machines of these projects, once each. */
+const machinesOf = (projects: Project[], workers: Record<string, Worker>): Worker[] => [...new Set(projects.map((p) => p.worker_id))].flatMap((id) => workers[id] ?? []);
+
+/** From this many projects on, they can be searched. */
+const MANY_PROJECTS = 12;
+
+/** Choose the projects a routine runs in: each is switched on or off. */
+function ProjectChoice({ projects, workers, chosen, hint, onChange }: { projects: Project[]; workers: Record<string, Worker>; chosen: string[]; hint?: string; onChange: (chosen: string[]) => void }) {
+  const [filter, setFilter] = useState('');
+  const twice = useMemo(() => {
+    const seen = new Set<string>();
+    return new Set(projects.flatMap((p) => (seen.has(p.name) ? [p.name] : (seen.add(p.name), []))));
+  }, [projects]);
+  const wanted = filter.trim().toLowerCase();
+  // What is chosen stays in sight, whatever is searched for.
+  const shown = projects.filter((p) => !wanted || chosen.includes(p.id) || p.name.toLowerCase().includes(wanted));
+  return (
+    <FieldGroup label="Projects" hint={hint}>
+      {projects.length >= MANY_PROJECTS && <input type="search" aria-label="Search projects" placeholder={`Search ${projects.length} projects`} value={filter} onChange={(event) => setFilter(event.target.value)} onKeyDown={(event) => event.key === 'Enter' && event.preventDefault()} />}
+      <div className="chips routine-projects">
+        {shown.map((p) => {
+          const on = chosen.includes(p.id);
+          return (
+            <button type="button" key={p.id} className={`chip chip-choice ${on ? 'active' : ''}`} aria-pressed={on} title={p.dir} onClick={() => onChange(on ? chosen.filter((id) => id !== p.id) : [...chosen, p.id])}>
+              {on && <Icon name="check" size={14} />}
+              {p.name}
+              {twice.has(p.name) && workers[p.worker_id] ? ` · ${workers[p.worker_id]!.name}` : ''}
+            </button>
+          );
+        })}
+        {projects.length === 0 && <span className="muted">There are no projects yet.</span>}
+      </div>
+    </FieldGroup>
+  );
+}
+
 /** The schedule a routine made on this page starts with: most are made to run by themselves. */
 const USUAL = '0 9 * * 1-5';
 
@@ -91,7 +127,8 @@ export function EditRoutine({ routine, prompt: kept, onClose }: { routine?: Rout
   const [name, setName] = useState(routine?.name ?? '');
   const [prompt, setPrompt] = useState(routine?.prompt ?? kept ?? '');
   const [schedule, setSchedule] = useState(routine?.schedule ?? (kept === undefined ? USUAL : ''));
-  const [project, setProject] = useState(routine?.project_id ?? (kept === undefined ? (list[0]?.id ?? '') : ''));
+  // A new one runs nowhere until it is said where: choosing one adds it, so one chosen here would run along unnoticed.
+  const [chosen, setChosen] = useState<string[]>(routine?.project_ids ?? []);
   const scheduled = schedule.trim() !== '';
   const [worktree, setWorktree] = useState(routine?.worktree ?? false);
   const [work, setWork] = useState<Choice>({ agent: routine?.agent ?? '', model: routine?.model ?? '', effort: routine?.effort ?? '', tier: routine?.context_tier ?? '' });
@@ -99,13 +136,13 @@ export function EditRoutine({ routine, prompt: kept, onClose }: { routine?: Rout
   const [busy, setBusy] = useState(false);
   const preview = useSchedulePreview(schedule);
   // What the server refused is no longer what is in the form.
-  useEffect(() => setError(''), [schedule, prompt, project, name, work]);
+  useEffect(() => setError(''), [schedule, prompt, chosen, name, work]);
 
   const save = async () => {
     setBusy(true);
     setError('');
     try {
-      const saved = await saveRoutine(routine?.id ?? '', { name: name.trim(), prompt, schedule, project_id: project, agent: work.agent, model: work.model, effort: work.effort, context_tier: work.tier, worktree });
+      const saved = await saveRoutine(routine?.id ?? '', { name: name.trim(), prompt, schedule, project_ids: chosen, agent: work.agent, model: work.model, effort: work.effort, context_tier: work.tier, worktree });
       // What to type to have it: the server made the word of its name.
       if (saved.slash && !RESERVED_NAMES.includes(saved.slash)) notify('info', `Saved. Type /${saved.slash} in a message box to use it.`);
       onClose();
@@ -115,9 +152,11 @@ export function EditRoutine({ routine, prompt: kept, onClose }: { routine?: Rout
     }
   };
 
-  const chosen = projects[project];
-  const worker = chosen && workers[chosen.worker_id];
-  const machine = useMemo(() => (worker ? [worker] : []), [worker]);
+  const machines = useMemo(() => machinesOf(chosen.flatMap((id) => projects[id] ?? []), workers), [chosen, projects, workers]);
+  const offline = machines.filter((w) => !w.online);
+  // An agent has to be on the machine of every project; and what "your default agent" is, is only one thing when it is the same on all.
+  const agents = useMemo(() => agentsOf(machines).filter((name) => machines.every((w) => w.info.backends.some((b) => b.name === name))), [machines]);
+  const usual = new Set(machines.map((w) => defaultAgent(w.info.backends, defaults.session_agent)?.name ?? ''));
   const fills = takesInput({ text: prompt });
   return (
     <Dialog title={routine ? 'Change the routine' : 'New routine'} onClose={onClose} wide>
@@ -131,30 +170,26 @@ export function EditRoutine({ routine, prompt: kept, onClose }: { routine?: Rout
         <Field label="What should the agent do?" hint={scheduled ? undefined : `Where the prompt says ${ARGUMENTS}, what you type after its name is filled in.`}>
           <textarea data-autofocus rows={kept === undefined ? 4 : 8} value={prompt} onChange={(event) => setPrompt(event.target.value)} placeholder="For example: update the dependencies, run the tests and say what changed." />
         </Field>
-        <div className="form-grid">
-          <Field
-            label="Project"
-            hint={
-              chosen && !worker?.online
-                ? 'Its worker is offline now: a run only starts while the worker is there.'
-                : !chosen && !scheduled
-                  ? 'Not needed to use it in a message box; with one, it can be run from here.'
-                  : undefined
-            }
-          >
-            <select value={project} onChange={(event) => setProject(event.target.value)}>
-              {(!chosen || !scheduled) && <option value="">{scheduled ? 'Choose a project' : 'No project'}</option>}
-              {list.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                </option>
-              ))}
-            </select>
-          </Field>
-          <Field label="Name" hint="A slash and this name, as one word, puts the prompt in a message box. Taken from the first line when empty.">
-            <input value={name} onChange={(event) => setName(event.target.value)} />
-          </Field>
-        </div>
+        <Field label="Name" hint="A slash and this name, as one word, puts the prompt in a message box. Taken from the first line when empty.">
+          <input value={name} onChange={(event) => setName(event.target.value)} />
+        </Field>
+        <ProjectChoice
+          projects={list}
+          workers={workers}
+          chosen={chosen}
+          onChange={setChosen}
+          hint={
+            offline.length > 0
+              ? `${offline.map((w) => w.name).join(', ')} ${offline.length === 1 ? 'is' : 'are'} offline now: a run only starts in a project while its worker is there.`
+              : chosen.length > 1
+                ? `Each run is ${chosen.length} sessions, one in each project.`
+                : chosen.length === 1
+                  ? undefined
+                  : scheduled
+                    ? 'Choose one or more: each run is a session in each of them.'
+                    : 'Not needed to use it in a message box; with one or more, it can be run from here.'
+          }
+        />
         <FieldGroup
           label="Schedule"
           hint={scheduled ? <>Cron: minute, hour, day of the month, month, day of the week. Times are in {timezone}.</> : <>You use it yourself: a slash and its name in a message box, or “Run now”.</>}
@@ -182,16 +217,16 @@ export function EditRoutine({ routine, prompt: kept, onClose }: { routine?: Rout
                     : `Runs next: ${preview.next.map((ts) => when(ts, timezone)).join(' · ')}`}
           </span>
         </FieldGroup>
-        {/* What there is to choose is what the project's machine has; without a project nothing runs. */}
-        {chosen && (
+        {/* What there is to choose is what the projects' machines have; without a project nothing runs. */}
+        {machines.length > 0 && (
           <AgentChoice
             label="Runs with"
-            hint="What is left at your default follows Settings. A run does not start when the worker no longer offers what is chosen here."
-            agents={agentsOf(machine)}
-            absent="not on this worker"
-            workers={machine}
+            hint={`What is left at your default follows Settings. A run does not start when the worker no longer offers what is chosen here.${machines.length > 1 ? ' These projects are on several workers: each has to offer it.' : ''}`}
+            agents={agents}
+            absent={machines.length > 1 ? 'not on every worker' : 'not on this worker'}
+            workers={machines}
             choice={work}
-            fallback={{ agent: defaultAgent(worker?.info.backends ?? [], defaults.session_agent)?.name ?? '', model: defaults.session_model }}
+            fallback={{ agent: usual.size === 1 ? [...usual][0]! : '', model: defaults.session_model }}
             onChange={setWork}
           />
         )}
@@ -206,7 +241,7 @@ export function EditRoutine({ routine, prompt: kept, onClose }: { routine?: Rout
           <Button variant="text" onClick={onClose}>
             Cancel
           </Button>
-          <Button variant="filled" type="submit" icon={routine ? 'check' : 'plus'} busy={busy} disabled={!prompt.trim() || (scheduled && (!project || fills))}>
+          <Button variant="filled" type="submit" icon={routine ? 'check' : 'plus'} busy={busy} disabled={!prompt.trim() || (scheduled && (chosen.length === 0 || fills))}>
             {routine ? 'Save' : 'Add routine'}
           </Button>
         </div>
@@ -216,18 +251,25 @@ export function EditRoutine({ routine, prompt: kept, onClose }: { routine?: Rout
 }
 
 const RUNS_SHOWN = 3;
+/** Of a routine that runs in several projects: the last run in each, of this many. */
+const PROJECTS_SHOWN = 8;
 
 function RoutineCard({ routine, runs, now, onEdit }: { routine: Routine; runs: Session[]; now: number; onEdit: () => void }) {
-  const project = useStore((s) => s.projects[routine.project_id]);
-  const worker = useStore((s) => (project ? s.workers[project.worker_id] : undefined));
+  const projects = useStore((s) => s.projects);
+  const workers = useStore((s) => s.workers);
   const timezone = useStore((s) => s.timezone);
   const [running, setRunning] = useState(false);
 
   const run = async () => {
     setRunning(true);
-    const session = await attempt(() => runRoutine(routine.id));
+    const started = await attempt(() => runRoutine(routine.id));
     setRunning(false);
-    if (session) notify('info', `“${routine.name}” started.`, { label: 'Open', run: () => navigate(sessionPath(session.id)) });
+    if (!started) return;
+    const { sessions, missed } = started;
+    const [first] = sessions;
+    if (sessions.length === 1 && first) notify('info', `“${routine.name}” started${several ? ` in ${projects[first.project_id ?? '']?.name ?? 'a project'}` : ''}.`, { label: 'Open', run: () => navigate(sessionPath(first.id)) });
+    else notify('info', `“${routine.name}” started in ${sessions.length} projects.`);
+    if (missed.length) notify('warn', `“${routine.name}” did not start in ${missed.map((m) => `${m.project}: ${m.reason}`).join('; in ')}.`);
   };
   const remove = async () => {
     if (!confirm(`Remove the routine "${routine.name}"? The sessions it started stay.`)) return;
@@ -236,15 +278,21 @@ function RoutineCard({ routine, runs, now, onEdit }: { routine: Routine; runs: S
   const failed = routine.last_result?.startsWith('not started');
   const scheduled = routine.schedule !== '';
   const fills = takesInput({ text: routine.prompt });
-  const runsWith = worksWith(routine, worker);
+  const several = routine.project_ids.length > 1;
+  const machines = machinesOf(routine.project_ids.flatMap((id) => projects[id] ?? []), workers);
+  const offline = machines.filter((w) => !w.online);
+  const runsWith = worksWith(routine, machines);
+  // In several projects, what counts is how it went in each; in one, how it went lately.
+  const seen = new Set<string | null>();
+  const shown = several ? runs.filter((run) => !seen.has(run.project_id) && seen.add(run.project_id)).slice(0, PROJECTS_SHOWN) : runs.slice(0, RUNS_SHOWN);
   // The word of its name is the app's own command: that one answers to it.
   const shadowed = !!routine.slash && RESERVED_NAMES.includes(routine.slash);
-  const cannotRun = !routine.project_id
+  const cannotRun = !routine.project_ids.length
     ? 'Give it a project to run it from here'
     : fills
       ? `Its prompt has a place to fill in (${ARGUMENTS}): use it from a message box`
-      : !worker?.online
-        ? 'The worker of its project is offline'
+      : offline.length === machines.length
+        ? `The ${machines.length > 1 ? 'workers of its projects are' : 'worker of its project is'} offline`
         : '';
 
   return (
@@ -266,7 +314,7 @@ function RoutineCard({ routine, runs, now, onEdit }: { routine: Routine; runs: S
             <span className="switch-track" aria-hidden="true" />
           </label>
         )}
-        <Button variant="tonal" icon="play" busy={running} disabled={!!cannotRun} onClick={run} title={cannotRun || (scheduled ? 'Start a run now, whatever the schedule says' : 'Start a session with this prompt in its project')}>
+        <Button variant="tonal" icon="play" busy={running} disabled={!!cannotRun} onClick={run} title={cannotRun || (scheduled ? 'Start a run now, whatever the schedule says' : `Start a session with this prompt in ${several ? 'each of its projects' : 'its project'}`)}>
           Run now
         </Button>
         <IconButton icon="edit" label="Change this routine" onClick={onEdit} />
@@ -280,8 +328,8 @@ function RoutineCard({ routine, runs, now, onEdit }: { routine: Routine; runs: S
         ) : (
           'no schedule: used by hand'
         )}
-        {routine.project_id ? ` · in ${project?.name ?? 'a removed project'}` : ''}
-        {worker && !worker.online ? ' (worker offline)' : ''}
+        {routine.project_ids.length > 0 && ` · in ${routine.project_ids.map((id) => projects[id]?.name ?? 'a removed project').join(', ')}`}
+        {offline.length > 0 && (machines.length > 1 ? ` (${offline.map((w) => w.name).join(', ')} offline)` : ' (worker offline)')}
         {runsWith && ` · ${runsWith}`}
         {routine.worktree ? ' · own worktree' : ''}
         {fills ? ' · takes what you type after its name' : ''}
@@ -294,13 +342,14 @@ function RoutineCard({ routine, runs, now, onEdit }: { routine: Routine; runs: S
               <Icon name="alert" size={14} /> {timeAgo(routine.last_run_at, now)} ago: {routine.last_result}
             </span>
           )}
-          {runs.slice(0, RUNS_SHOWN).map((session) => (
+          {shown.map((session) => (
             <a key={session.id} className="routine-run" href={`#${sessionPath(session.id)}`} title={session.preview}>
               <StateDot state={session.state} />
+              {several && `${projects[session.project_id ?? '']?.name ?? 'a removed project'}, `}
               {when(session.created_at, timezone)}
             </a>
           ))}
-          {runs.length > RUNS_SHOWN && <span className="muted">and {runs.length - RUNS_SHOWN} earlier</span>}
+          {runs.length > shown.length && <span className="muted">and {runs.length - shown.length} earlier</span>}
         </div>
       )}
     </article>
@@ -363,7 +412,7 @@ export function Routines() {
           </Button>
         </div>
         <p className="muted">
-          Prompts you keep. A slash and the name of one puts its prompt in any message box; with a schedule it also starts a coding session in a project by itself. Times are in {timezone}
+          Prompts you keep. A slash and the name of one puts its prompt in any message box; with a schedule it also starts a coding session by itself, in one project or in several. Times are in {timezone}
           {here && here !== timezone ? ` (this browser is in ${here})` : ''}; change that under <a href="#/settings">Settings</a>.
         </p>
         {list.length === 0 ? (

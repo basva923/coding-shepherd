@@ -501,8 +501,8 @@ pub fn skill_delete(conn: &Connection, name: &str) -> Sql<bool> {
 // routines
 // ---------------------------------------------------------------------------
 
-/// A prompt the owner keeps: to use by hand, or to start a session in a
-/// project on a schedule.
+/// A prompt the owner keeps: to use by hand, or to start sessions in
+/// projects on a schedule.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct RoutineRow {
     pub id: String,
@@ -511,11 +511,11 @@ pub struct RoutineRow {
     /// A cron schedule (see `cron.rs`), in the owner's time zone. Empty: it
     /// does not run by itself.
     pub schedule: String,
-    /// The project its runs work in. Empty: none, which a routine without a
-    /// schedule may be.
-    pub project_id: String,
+    /// The projects it runs in: a run is a session in each of them. Empty:
+    /// none, which a routine without a schedule may have.
+    pub project_ids: Vec<String>,
     /// What its runs work with. Each of them empty: the owner's default, as
-    /// it is when the routine runs. Only one with a project has any.
+    /// it is when the routine runs. Only one with projects has any.
     pub agent: String,
     pub model: String,
     pub effort: String,
@@ -527,7 +527,8 @@ pub struct RoutineRow {
     /// From when its schedule counts: when it was made, last changed or
     /// switched on. Runs that were due before are not made up for.
     pub since: i64,
-    /// When it last came up, what came of that, and the session it started.
+    /// When it last came up, what came of that, and the (last) session it
+    /// started. All of them are the sessions that name it.
     pub last_run_at: Option<i64>,
     pub last_result: Option<String>,
     pub last_session_id: Option<String>,
@@ -535,7 +536,7 @@ pub struct RoutineRow {
 
 pub fn routine_all(conn: &Connection) -> Sql<Vec<RoutineRow>> {
     conn.prepare(
-        "SELECT id, name, prompt, schedule, project_id, worktree, enabled, created_at, since, last_run_at, last_result, last_session_id,
+        "SELECT id, name, prompt, schedule, project_ids, worktree, enabled, created_at, since, last_run_at, last_result, last_session_id,
                 agent, model, effort, context_tier FROM routines",
     )?
     .query_map([], |row| {
@@ -544,7 +545,7 @@ pub fn routine_all(conn: &Connection) -> Sql<Vec<RoutineRow>> {
             name: row.get(1)?,
             prompt: row.get(2)?,
             schedule: row.get(3)?,
-            project_id: row.get(4)?,
+            project_ids: serde_json::from_str(&row.get::<_, String>(4)?).unwrap_or_default(),
             worktree: row.get(5)?,
             enabled: row.get(6)?,
             created_at: row.get(7)?,
@@ -563,11 +564,11 @@ pub fn routine_all(conn: &Connection) -> Sql<Vec<RoutineRow>> {
 
 pub fn routine_upsert(conn: &Connection, r: &RoutineRow) -> Sql<()> {
     conn.prepare_cached(
-        "INSERT INTO routines (id, name, prompt, schedule, project_id, worktree, enabled, created_at, since, last_run_at, last_result, last_session_id,
+        "INSERT INTO routines (id, name, prompt, schedule, project_ids, worktree, enabled, created_at, since, last_run_at, last_result, last_session_id,
                                agent, model, effort, context_tier)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
          ON CONFLICT(id) DO UPDATE SET
-            name = excluded.name, prompt = excluded.prompt, schedule = excluded.schedule, project_id = excluded.project_id,
+            name = excluded.name, prompt = excluded.prompt, schedule = excluded.schedule, project_ids = excluded.project_ids,
             worktree = excluded.worktree, enabled = excluded.enabled, since = excluded.since, last_run_at = excluded.last_run_at,
             last_result = excluded.last_result, last_session_id = excluded.last_session_id,
             agent = excluded.agent, model = excluded.model, effort = excluded.effort, context_tier = excluded.context_tier",
@@ -577,7 +578,7 @@ pub fn routine_upsert(conn: &Connection, r: &RoutineRow) -> Sql<()> {
         r.name,
         r.prompt,
         r.schedule,
-        r.project_id,
+        serde_json::to_string(&r.project_ids).unwrap_or_default(),
         r.worktree,
         r.enabled,
         r.created_at,

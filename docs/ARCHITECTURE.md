@@ -894,16 +894,25 @@ sessions — also the deleted ones — so it is kept a second time, as a ledger
 ## Routines
 
 A routine is a prompt the owner keeps (`routines.rs`). With a schedule it
-starts a coding session in a project by itself: every weekday at nine,
-every hour, the first of the month. Without one it waits to be used.
+starts a coding session in each of its projects by itself: every weekday at
+nine, every hour, the first of the month. Without one it waits to be used.
 
 - **One kind of thing.** "A prompt I keep saying" and "a prompt that runs
   every morning" are the same prompt at two moments of its life, so they
-  are one row and one page: a schedule and a project are what a routine may
+  are one row and one page: a schedule and projects are what a routine may
   have, not what it is. Every routine is a slash away in a message box (see
   *Slash commands and the keyboard*), whether or not it also runs by
   itself. A routine with a schedule needs a project to run in; one without
   needs neither, and with a project it can be run by hand ("Run now").
+- **Several projects are one routine, not copies of it.** The same check in
+  five repositories is one prompt, one schedule and one name; copies would
+  need five names after a slash, and drift apart with the first correction.
+  So a routine has a list of projects (`routines.project_ids`), and a run is
+  a session in each, all started at once (at most fifty). The projects have
+  nothing to do with each other: one that is busy or offline is skipped and
+  named in what the run came to, and the others start. What the runs work
+  with is one choice for all, checked against the worker of every project; a
+  project that needs another model is another routine.
 - **Its name is typed as one word.** "Review PR" is `/review-pr`
   (`slash_name`). The server decides the word and tells the page
   (`RoutineView::slash`), so there is one implementation; two routines may
@@ -927,8 +936,9 @@ every hour, the first of the month. Without one it waits to be used.
   a night's worth of work starting when a laptop is opened in the morning is
   a surprise, not a service. The scheduler looks at the clock at least every
   half minute, because a clock can jump and a timer cannot tell.
-- **One run at a time, and not too often.** A routine does not start while
-  its previous run is at work; the run is skipped and the routine says so.
+- **One run at a time, and not too often.** A routine does not start in a
+  project while its previous run there is at work; the run is skipped and
+  the routine says so.
   A schedule that runs more often than every five minutes is refused when it
   is saved (`SHEPHERD_ROUTINE_MIN_MINUTES`): every run is a session that
   costs something and stays in the lists.
@@ -958,8 +968,8 @@ every hour, the first of the month. Without one it waits to be used.
   database, to answer two questions. The name of a zone comes from a browser
   and becomes a path, so only names made of what zone names are made of are
   looked up. A server without zone data keeps UTC and says so.
-- **A project that goes takes its scheduled routines with it**: a schedule
-  without a place to run is nothing. A routine that was only kept stays,
+- **A project that goes takes the scheduled routines with it that run
+  nowhere else**: a schedule without a place to run is nothing. A routine that was only kept stays,
   without a project: it is still a prompt.
 - **Shepherd makes routines when asked** (`list_routines`, `save_routine`),
   and never on the say-so of a session update: a routine goes on starting

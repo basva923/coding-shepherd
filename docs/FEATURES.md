@@ -468,6 +468,10 @@ here has an end-to-end test (named in brackets; `smoke` is
 - A routine is a prompt you keep. With a schedule it starts a coding
   session in a project by itself; optionally every run works in a git
   worktree of its own [routines, smoke].
+- **A routine runs in one project or in several**: each run is a session in
+  every one of them, and its card shows the last run in each. Where it
+  cannot start it is skipped, with the reason, and the others go on
+  [routines, smoke, unit test in `routines.rs`].
 - **A routine needs no schedule.** Without one it is a prompt to use by
   hand: with a slash and its name in a message box (see *Message box*), or,
   when it has a project, with "Run now". It needs no project, has nothing
@@ -486,22 +490,22 @@ here has an end-to-end test (named in brackets; `smoke` is
   skip runs that much later; a time they show twice runs once
   [routines, smoke, unit tests in `cron.rs` and `tz.rs`].
 - A routine with a project can have an agent, model, reasoning effort and
-  context window of its own; the dialog offers what the project's worker has
-  and says what your defaults come to. What the worker does not offer is
+  context window of its own; the dialog offers what the projects' workers have
+  and says what your defaults come to. What one of them does not offer is
   refused when it is saved, and a run does not start, with the reason, when
   it is no longer offered [routines, smoke, unit test in `routines.rs`].
 - A run is an ordinary session, named after its routine and marked as its
   run; its first message says it came from a routine. The Routines page
   shows each routine's next run, its latest runs and what the last one came
   to [routines, smoke].
-- A routine does not start while its previous run is still at work, nor
-  when its worker is offline: the run is skipped and the routine says why
+- A routine does not start in a project while its previous run there is
+  still at work, nor when the worker is offline: the run is skipped and the routine says why
   [smoke].
 - A run the server was not there for is made up for within a quarter of an
   hour, and skipped after that [unit test in `routines.rs`].
 - Run a routine now; switch it off and on; change it; remove it (its
-  sessions stay). Removing a project removes the routines that ran in it
-  on a schedule [routines, smoke].
+  sessions stay). Removing a project removes the scheduled routines that
+  ran nowhere else [routines, smoke].
 - Routines made or changed elsewhere — another tab, Shepherd — appear by
   themselves [routines].
 

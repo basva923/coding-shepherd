@@ -3812,6 +3812,16 @@ button.live-orb {
   gap: 4px;
   color: var(--error);
 }
+/* The projects a routine can run in: with many of them, a list that scrolls. */
+.routine-projects {
+  max-height: 120px;
+  overflow-y: auto;
+}
+.routine-projects .chip {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 /* A switch that is named by where it stands, without text of its own. */
 .switch-bare {
   gap: 0;

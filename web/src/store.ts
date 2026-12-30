@@ -19,7 +19,7 @@ import { groups, unread } from './attention';
 import { clearReview, pruneReviews } from './review';
 import { forgetTerminals } from './terminal';
 import { applyLive, dropBefore, emptyTrace, gapAfter, keepLatest, mergeEvents, type Trace } from './trace';
-import type { Bootstrap, Defaults, Delivery, Forwarding, Project, Routine, Session, TraceEvent, VoiceStatus, Worker } from './types';
+import type { Bootstrap, Defaults, Delivery, Forwarding, Project, Routine, RoutineRun, Session, TraceEvent, VoiceStatus, Worker } from './types';
 
 export interface Notice {
   id: number;
@@ -280,11 +280,17 @@ export async function renameProject(id: string, name: string) {
 export async function removeProject(id: string) {
   await api.delete(`/api/projects/${id}`);
   dropProject(id);
-  // Its routines went with it.
-  set({ routines: Object.fromEntries(Object.entries(state.routines).filter(([, routine]) => routine.project_id !== id)) });
+  // Routines no longer run there; one that could run nowhere else went with it.
+  const routines = Object.values(state.routines)
+    .filter((routine) => !endsWithProject(routine, id))
+    .map((routine) => (routine.project_ids.includes(id) ? { ...routine, project_ids: routine.project_ids.filter((other) => other !== id) } : routine));
+  set({ routines: Object.fromEntries(routines.map((routine) => [routine.id, routine])) });
 }
 
 // ---- routines --------------------------------------------------------------------
+
+/** Whether a routine is removed with a project: it has a schedule, and nowhere else to run. */
+export const endsWithProject = (routine: Routine, projectId: string) => routine.schedule !== '' && routine.project_ids.length === 1 && routine.project_ids[0] === projectId;
 
 function upsertRoutine(routine: Routine) {
   set({ routines: { ...state.routines, [routine.id]: routine } });
@@ -296,7 +302,7 @@ function dropRoutine(id: string) {
 }
 
 /** What a routine is made of; all of it when one is made, any of it when one is changed. */
-export type RoutineInput = Partial<Pick<Routine, 'name' | 'prompt' | 'schedule' | 'project_id' | 'agent' | 'model' | 'effort' | 'context_tier' | 'worktree' | 'enabled'>>;
+export type RoutineInput = Partial<Pick<Routine, 'name' | 'prompt' | 'schedule' | 'project_ids' | 'agent' | 'model' | 'effort' | 'context_tier' | 'worktree' | 'enabled'>>;
 
 /** Make a routine (`id` empty) or change one. */
 export async function saveRoutine(id: string, input: RoutineInput): Promise<Routine> {
@@ -310,11 +316,11 @@ export async function removeRoutine(id: string) {
   dropRoutine(id);
 }
 
-/** Run a routine now, whatever its schedule says. Answers with the session. */
-export async function runRoutine(id: string): Promise<Session> {
-  const session = await api.post<Session>(`/api/routines/${id}/run`);
-  upsertSession(session);
-  return session;
+/** Run a routine now, whatever its schedule says: a session in each of its projects. */
+export async function runRoutine(id: string): Promise<RoutineRun> {
+  const run = await api.post<RoutineRun>(`/api/routines/${id}/run`);
+  for (const session of run.sessions) upsertSession(session);
+  return run;
 }
 
 /** The time zone schedules are in, after it was changed in the settings. */

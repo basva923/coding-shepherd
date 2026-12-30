@@ -286,3 +286,6 @@ export function stopWorkers() {
 }
 
 export const workerDir = (name: string) => path.join(TMP, 'workers', `${name}-${Date.now().toString(36)}-${counter++}`);
+
+/** In the dialog of a routine: the switch for one of the projects it runs in. */
+export const projectChip = (dialog: Locator, name: string) => dialog.getByRole('group', { name: 'Projects' }).getByRole('button', { name, exact: true });

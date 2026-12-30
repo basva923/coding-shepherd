@@ -29,12 +29,12 @@ folder of many.
 - Conversations held in the folder with the agent's own CLI (`claude`,
   `copilot`) come along, and ones started there later show up too. Ones
   not used for a week arrive archived, except the last five.
-- A [routine](routines.md) can start sessions in a project on a schedule.
+- A [routine](routines.md) can start sessions in one or more projects on a schedule.
 
 ## Changing one
 
 - Rename a project on the Projects page.
 - Removing a project archives its sessions (they stay readable), removes
-  the routines that ran in it on a schedule, and deletes nothing on the
+  the scheduled routines that ran nowhere else, and deletes nothing on the
   machine. It is refused while one of its sessions is at work.
 - Uninstalling a worker removes its projects.

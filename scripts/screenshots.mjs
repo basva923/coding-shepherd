@@ -483,8 +483,8 @@ async function main() {
     mobile: await add(machines[1].id, repo('mobile-app', { 'src/theme.ts': 'export const colors = {};\n' })),
     docs: await add('local', repo('docs', { 'guide/install.md': '# Install\n' })),
   };
-  const routine = (name, prompt, schedule, of) => call('POST', '/api/routines', { name, prompt, schedule, project_id: of?.id ?? '', worktree: false, enabled: true });
-  await routine('Nightly dependency check', 'Check the dependencies for known problems and update what is safe.', '0 3 * * *', project.api);
+  const routine = (name, prompt, schedule, ...of) => call('POST', '/api/routines', { name, prompt, schedule, project_ids: of.map((project) => project.id), worktree: false, enabled: true });
+  await routine('Nightly dependency check', 'Check the dependencies for known problems and update what is safe.', '0 3 * * *', project.api, project.webshop);
   await routine('Morning triage', 'Read the issues that came in since yesterday, and label them.', '0 9 * * 1-5', project.webshop);
   await routine('Review PR', 'Review the current branch against main. Look for bugs first, style last.', '');
 

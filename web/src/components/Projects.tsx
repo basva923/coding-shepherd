@@ -8,7 +8,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { api, errorMessage } from '../api';
 import { needs } from '../attention';
 import { isActive, navigate, setPrefs, shortPath } from '../lib';
-import { attempt, createProject, removeProject, renameProject, useStore } from '../store';
+import { attempt, createProject, endsWithProject, removeProject, renameProject, useStore } from '../store';
 import type { DirListing, Project, Session } from '../types';
 import { Banner, Button, Dialog, Empty, Field, FieldGroup, Icon, IconButton } from '../ui';
 
@@ -200,7 +200,7 @@ function activity(sessions: Session[]): string {
 
 function ProjectCard({ project, sessions, onNew }: { project: Project; sessions: Session[]; onNew: (projectId: string) => void }) {
   const worker = useStore((s) => s.workers[project.worker_id]);
-  const routines = useStore((s) => Object.values(s.routines).filter((r) => r.project_id === project.id).length);
+  const routines = useStore((s) => Object.values(s.routines).filter((r) => endsWithProject(r, project.id)).length);
   const [editing, setEditing] = useState(false);
   const [name, setName] = useState(project.name);
   useEffect(() => setName(project.name), [project.name]);
@@ -211,7 +211,7 @@ function ProjectCard({ project, sessions, onNew }: { project: Project; sessions:
     else setName(project.name);
   };
   const remove = async () => {
-    const gone = routines ? ` Its ${routines === 1 ? 'routine is' : `${routines} routines are`} removed with it.` : '';
+    const gone = routines ? ` ${routines === 1 ? 'The routine that only runs' : `The ${routines} routines that only run`} there on a schedule ${routines === 1 ? 'is' : 'are'} removed with it.` : '';
     if (!confirm(`Remove the project "${project.name}"? Its sessions are archived and stay readable.${gone} Nothing on ${worker?.name ?? 'the worker'} is deleted.`)) return;
     await attempt(() => removeProject(project.id));
   };

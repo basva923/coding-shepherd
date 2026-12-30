@@ -8,14 +8,15 @@
 //! of "saved prompts" next to this one would hold the same texts twice.
 //!
 //! A routine is a row, and a run of it is an ordinary session that names
-//! the routine. So there is no second kind of history: what a routine did is
+//! the routine: one in each of its projects, which are otherwise nothing to
+//! each other. So there is no second kind of history: what a routine did is
 //! the sessions it started, with their traces, and everything that works on
 //! sessions (the lists, Shepherd, archiving) works on runs.
 //!
 //! Three rules keep a schedule from doing what nobody meant:
 //!
-//! - **One run at a time.** A routine does not start while its previous run
-//!   is still at work; that run is skipped, and says so.
+//! - **One run at a time.** A routine does not start in a project while its
+//!   previous run there is still at work; that run is skipped, and says so.
 //! - **Not too often.** Every run is a session that costs something and
 //!   stays in the lists, so a schedule that runs more often than every few
 //!   minutes is refused when it is saved.
@@ -47,6 +48,8 @@ use tokio::sync::Notify;
 /// One person's routines; beyond this something is generating them.
 const MAX_ROUTINES: usize = 200;
 const MAX_PROMPT: usize = 20_000;
+/// A run is a session in every project of a routine, all at once.
+const MAX_PROJECTS: usize = 50;
 /// A run that is later than this is skipped.
 const LATE: i64 = 15 * 60 * 1000;
 /// The scheduler looks at the clock at least this often: the clock can
@@ -107,7 +110,8 @@ pub struct Change {
     pub name: Option<String>,
     pub prompt: Option<String>,
     pub schedule: Option<String>,
-    pub project_id: Option<String>,
+    /// The projects it runs in, instead of the ones it had.
+    pub project_ids: Option<Vec<String>>,
     /// These four: empty for the owner's default.
     pub agent: Option<String>,
     pub model: Option<String>,
@@ -135,7 +139,7 @@ fn chosen(value: &str) -> Option<String> {
 
 /// Change what the runs of a routine work with. A model is an agent's, and
 /// levels and windows are a model's: what belonged to the one before goes,
-/// unless it is chosen anew. They are nothing without a project to run in.
+/// unless it is chosen anew. They are nothing without projects to run in.
 fn choose(row: &mut RoutineRow, agent: Option<String>, model: Option<String>, effort: Option<String>, context_tier: Option<String>) {
     let tidy = |value: String| value.trim().to_owned();
     let (agent, model) = (agent.map(tidy), model.map(tidy));
@@ -146,7 +150,7 @@ fn choose(row: &mut RoutineRow, agent: Option<String>, model: Option<String>, ef
     row.effort = effort.map(tidy).unwrap_or_else(|| kept(&row.effort, other_model));
     row.context_tier = context_tier.map(tidy).unwrap_or_else(|| kept(&row.context_tier, other_model));
     row.agent = agent.unwrap_or_else(|| row.agent.clone());
-    if row.project_id.is_empty() {
+    if row.project_ids.is_empty() {
         for value in [&mut row.agent, &mut row.model, &mut row.effort, &mut row.context_tier] {
             value.clear();
         }
@@ -158,6 +162,36 @@ fn choose(row: &mut RoutineRow, agent: Option<String>, model: Option<String>, ef
 fn works_with(row: &RoutineRow) -> String {
     let said = [("agent", &row.agent), ("model", &row.model), ("effort", &row.effort), ("context tier", &row.context_tier)];
     said.iter().filter(|(_, value)| !value.is_empty()).map(|(what, value)| format!(", {what} {value}")).collect()
+}
+
+/// What came of a run: a session in each project it started in, and why it
+/// did not in the others.
+#[derive(Serialize)]
+pub struct Run {
+    pub sessions: Vec<SessionRow>,
+    pub missed: Vec<Missed>,
+}
+
+/// A project a routine did not start in.
+#[derive(Serialize)]
+pub struct Missed {
+    pub project_id: String,
+    pub project: String,
+    pub reason: String,
+}
+
+/// Where a run did not start and why, to follow "not started" or "did not
+/// start". Which project it was goes without saying when there is only one.
+fn why_not(missed: &[Missed], projects: usize) -> String {
+    match missed {
+        [only] if projects == 1 => format!(": {}", only.reason),
+        _ => missed.iter().map(|m| format!(" in {}: {}", m.project, m.reason)).collect::<Vec<_>>().join(";"),
+    }
+}
+
+/// The start of a text that may be long.
+fn clipped(text: &str) -> String {
+    text.chars().take(300).collect()
 }
 
 /// A name on one line, without control characters.
@@ -258,7 +292,7 @@ impl Routines {
             name: String::new(),
             prompt: String::new(),
             schedule: String::new(),
-            project_id: String::new(),
+            project_ids: Vec::new(),
             agent: String::new(),
             model: String::new(),
             effort: String::new(),
@@ -295,13 +329,21 @@ impl Routines {
         if scheduled && existing.as_ref().is_none_or(|before| before.schedule != row.schedule) {
             self.check_schedule(&row.schedule, &self.zone(), 0)?;
         }
-        if let Some(project) = change.project_id {
-            row.project_id = project;
+        if let Some(projects) = change.project_ids {
+            if projects.len() > MAX_PROJECTS {
+                return Err(format!("a routine runs in at most {MAX_PROJECTS} projects"));
+            }
+            row.project_ids.clear();
+            for id in projects {
+                if app().hub.project(&id).is_none() {
+                    return Err("unknown project".into());
+                }
+                if !row.project_ids.contains(&id) {
+                    row.project_ids.push(id);
+                }
+            }
         }
-        if !row.project_id.is_empty() && app().hub.project(&row.project_id).is_none() {
-            return Err("unknown project".into());
-        }
-        if scheduled && row.project_id.is_empty() {
+        if scheduled && row.project_ids.is_empty() {
             return Err("a routine with a schedule needs a project to run in".into());
         }
         if scheduled && row.prompt.contains(ARGUMENTS) {
@@ -313,13 +355,15 @@ impl Routines {
         check_choice([&chosen(&row.model), &chosen(&row.effort), &chosen(&row.context_tier)])?;
         check_choice([&chosen(&row.agent), &None, &None])?;
         // What cannot run is better said now than at three at night. Only of
-        // what is changed: a routine whose model is gone can still be renamed.
-        let work = |r: &RoutineRow| [&r.project_id, &r.agent, &r.model, &r.effort, &r.context_tier].map(String::clone);
-        if existing.as_ref().is_none_or(|before| work(before) != work(&row))
-            && let Some(project) = app().hub.project(&row.project_id)
-            && app().hub.worker(&project.worker_id).is_some_and(|w| w.online)
-        {
-            self.spec(&row, &project.worker_id)?;
+        // what is changed: a routine whose model is gone can still be renamed,
+        // or given another project.
+        let work = |r: &RoutineRow| [&r.agent, &r.model, &r.effort, &r.context_tier].map(String::clone);
+        let unchecked = |id: &String| existing.as_ref().is_none_or(|before| work(before) != work(&row) || !before.project_ids.contains(id));
+        for project in row.project_ids.iter().filter(|id| unchecked(id)).filter_map(|id| app().hub.project(id)) {
+            if app().hub.worker(&project.worker_id).is_some_and(|w| w.online) {
+                let there = if row.project_ids.len() > 1 { format!("in {}: ", project.name) } else { String::new() };
+                self.spec(&row, &project.worker_id).map_err(|reason| format!("{there}{reason}"))?;
+            }
         }
         row.worktree = change.worktree.unwrap_or(row.worktree);
         row.enabled = change.enabled.unwrap_or(row.enabled);
@@ -358,15 +402,16 @@ impl Routines {
         Ok(())
     }
 
-    /// A project is gone. A routine that ran in it on a schedule has nowhere
-    /// to run and goes with it; one without a schedule is a prompt that was
-    /// kept, and stays, without a project. Returns how many were removed.
+    /// A project is gone, and routines no longer run in it. One with a
+    /// schedule and no other project has nowhere to run and goes with it; one
+    /// without a schedule is a prompt that was kept, and stays. Returns how
+    /// many were removed.
     pub async fn project_removed(&self, project_id: &str) -> usize {
-        let there: Vec<RoutineRow> = self.list.read().unwrap().values().filter(|r| r.project_id == project_id).cloned().collect();
+        let there: Vec<RoutineRow> = self.list.read().unwrap().values().filter(|r| r.project_ids.iter().any(|id| id == project_id)).cloned().collect();
         let mut removed = 0;
         for mut routine in there {
-            if routine.schedule.is_empty() {
-                routine.project_id.clear();
+            routine.project_ids.retain(|id| id != project_id);
+            if routine.schedule.is_empty() || !routine.project_ids.is_empty() {
                 choose(&mut routine, None, None, None, None);
                 self.put(routine);
             } else if self.remove(&routine.id).await.is_ok() {
@@ -413,19 +458,35 @@ impl Routines {
         Ok(spec)
     }
 
-    /// Start a run: a session in the routine's project, with its prompt.
-    fn start(&self, routine: &RoutineRow) -> Result<SessionRow, String> {
-        let app = app();
-        if app.hub.routine_busy(&routine.id) {
-            return Err("its previous run is still working".into());
-        }
-        if routine.project_id.is_empty() {
+    /// Start a run: a session in each of the routine's projects, with its
+    /// prompt. One project where it cannot start does not keep it from the
+    /// others. An error when it can start nowhere, whatever the project.
+    fn start(&self, routine: &RoutineRow) -> Result<Run, String> {
+        if routine.project_ids.is_empty() {
             return Err("it has no project to run in: give it one, or use it from a message box".into());
         }
         if routine.prompt.contains(ARGUMENTS) {
             return Err(format!("its prompt has a place to fill in ({ARGUMENTS}): use it from a message box"));
         }
-        let project = app.hub.project(&routine.project_id).ok_or("its project was removed")?;
+        let mut run = Run { sessions: Vec::new(), missed: Vec::new() };
+        for id in &routine.project_ids {
+            match self.start_in(routine, id) {
+                Ok(session) => run.sessions.push(session),
+                Err(reason) => {
+                    let project = app().hub.project(id).map_or_else(|| "a removed project".into(), |p| p.name);
+                    run.missed.push(Missed { project_id: id.clone(), project, reason });
+                }
+            }
+        }
+        Ok(run)
+    }
+
+    fn start_in(&self, routine: &RoutineRow, project_id: &str) -> Result<SessionRow, String> {
+        let app = app();
+        let project = app.hub.project(project_id).ok_or("its project was removed")?;
+        if app.hub.routine_busy(&routine.id, project_id) {
+            return Err("its previous run is still working".into());
+        }
         app.hub.create_session(NewSession {
             spec: self.spec(routine, &project.worker_id)?,
             project_id: Some(project.id),
@@ -439,10 +500,18 @@ impl Routines {
     }
 
     /// Run a routine and record what came of it. `scheduled`: because its
-    /// time came, not because someone asked.
-    pub fn run(&self, id: &str, scheduled: bool) -> Result<SessionRow, String> {
-        let routine = self.get(id).ok_or("unknown routine")?;
-        let outcome = self.start(&routine);
+    /// time came, not because someone asked. An error, to follow "did not
+    /// start", when it started in no project at all.
+    pub fn run(&self, id: &str, scheduled: bool) -> Result<Run, String> {
+        let routine = self.get(id).ok_or(": unknown routine")?;
+        let projects = routine.project_ids.len();
+        let (outcome, missed) = match self.start(&routine) {
+            Ok(run) => {
+                let missed = (!run.missed.is_empty()).then(|| why_not(&run.missed, projects));
+                (if run.sessions.is_empty() { Err(why_not(&run.missed, projects)) } else { Ok(run) }, missed)
+            }
+            Err(reason) => (Err(format!(": {reason}")), Some(format!(": {reason}"))),
+        };
         let recorded = {
             let mut list = self.list.write().unwrap();
             let Some(row) = list.get_mut(id) else { return outcome };
@@ -450,19 +519,16 @@ impl Routines {
             // they are told why, right there.
             if scheduled || outcome.is_ok() {
                 row.last_run_at = Some(now_ms());
-                match &outcome {
-                    Ok(session) => {
-                        row.last_result = Some("started".into());
-                        row.last_session_id = Some(session.id.clone());
-                    }
-                    Err(reason) => row.last_result = Some(format!("not started: {}", reason.chars().take(300).collect::<String>())),
+                row.last_result = Some(missed.as_ref().map_or_else(|| "started".into(), |why| format!("not started{}", clipped(why))));
+                if let Some(session) = outcome.as_ref().ok().and_then(|run| run.sessions.last()) {
+                    row.last_session_id = Some(session.id.clone());
                 }
             }
             row.clone()
         };
-        if scheduled && let Err(reason) = &outcome {
-            shepherd_protocol::warn!("routine \"{}\" did not start: {reason}", routine.name);
-            app().hub.notice(None, "warn", &format!("The routine \"{}\" did not start: {reason}.", routine.name));
+        if scheduled && let Some(why) = &missed {
+            shepherd_protocol::warn!("routine \"{}\" did not start{why}", routine.name);
+            app().hub.notice(None, "warn", &format!("The routine \"{}\" did not start{}.", routine.name, clipped(why)));
         }
         self.put(recorded);
         outcome
@@ -495,7 +561,7 @@ impl Routines {
 
     /// The routines in a few lines, for Shepherd.
     pub fn describe(&self) -> String {
-        let (zone, hub) = (self.zone(), &app().hub);
+        let zone = self.zone();
         let lines: Vec<String> = self
             .views()
             .iter()
@@ -505,7 +571,6 @@ impl Routines {
                     // Kept to be used by hand: there is nothing to say about when.
                     return format!("- \"{}\" — no schedule: the user uses it themselves", r.name);
                 }
-                let project = hub.project(&r.project_id).map(|p| p.name).unwrap_or_else(|| "a removed project".into());
                 let when = match view.next_run_at {
                     Some(next) => format!("next run {}", local_time(next, &zone)),
                     None => "switched off".into(),
@@ -515,7 +580,7 @@ impl Routines {
                     _ => String::new(),
                 };
                 let (works_with, own) = (works_with(r), if r.worktree { ", own worktree" } else { "" });
-                format!("- \"{}\" — {} in {project}{works_with}{own}, {when}{last}", r.name, r.schedule)
+                format!("- \"{}\" — {} in {}{works_with}{own}, {when}{last}", r.name, r.schedule, project_names(r))
             })
             .collect();
         if lines.is_empty() {
@@ -523,6 +588,12 @@ impl Routines {
         }
         format!("Routines (times in {}):\n{}", zone_name(), lines.join("\n"))
     }
+}
+
+/// The projects a routine runs in, for people.
+pub fn project_names(routine: &RoutineRow) -> String {
+    let name = |id: &String| app().hub.project(id).map_or_else(|| "a removed project".into(), |p| p.name);
+    routine.project_ids.iter().map(name).collect::<Vec<String>>().join(", ")
 }
 
 /// The name of the owner's time zone, for people.
@@ -572,10 +643,12 @@ async fn remove(req: &mut Request) -> Api {
 crate::endpoint!(remove_handler => remove);
 
 /// `POST /api/routines/{id}/run` — run it now, whatever its schedule says.
+/// Answers with the sessions it started, one in each project, and where it
+/// did not start.
 async fn run(req: &mut Request) -> Api {
     let id = known(req)?;
-    let session = app().routines.run(&id, false).map_err(|reason| ApiError::unavailable(format!("the routine did not start: {reason}")))?;
-    to_json(&session)
+    let run = app().routines.run(&id, false).map_err(|why| ApiError::unavailable(format!("the routine did not start{why}")))?;
+    to_json(&run)
 }
 crate::endpoint!(run_handler => run);
 
@@ -609,7 +682,7 @@ mod tests {
             name: "Nightly".into(),
             prompt: "Update the dependencies".into(),
             schedule: "0 9 * * *".into(),
-            project_id: "prj_1".into(),
+            project_ids: vec!["prj_1".into()],
             agent: String::new(),
             model: String::new(),
             effort: String::new(),
@@ -691,11 +764,19 @@ mod tests {
         assert_eq!(now(&row), "claude/small//default");
         choose(&mut row, some("copilot"), None, None, None);
         assert_eq!(now(&row), "copilot///");
-        // Without a project nothing runs.
+        // Without projects nothing runs.
         choose(&mut row, None, some("large"), None, None);
-        row.project_id.clear();
+        row.project_ids.clear();
         choose(&mut row, None, None, None, None);
         assert_eq!(now(&row), "///");
+    }
+
+    #[test]
+    fn a_run_says_where_it_did_not_start() {
+        let missed = |project: &str, reason: &str| Missed { project_id: "prj".into(), project: project.into(), reason: reason.into() };
+        assert_eq!(why_not(&[missed("Shop", "it is busy")], 1), ": it is busy", "there is one project: no need to name it");
+        assert_eq!(why_not(&[missed("Shop", "it is busy")], 2), " in Shop: it is busy");
+        assert_eq!(why_not(&[missed("Shop", "it is busy"), missed("API", "offline")], 3), " in Shop: it is busy; in API: offline");
     }
 
     #[test]

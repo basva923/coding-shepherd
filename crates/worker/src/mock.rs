@@ -29,7 +29,7 @@
 //! `tell <session>: <message>`, `answer <session>: <question id> <answer>`,
 //! `what needs me`, `stop <session>`, `diff <session>`,
 //! `approve <session>: <request id>`, `use skill <name>`, `list routines`,
-//! `routine <name> in <project> [with <model>] at <cron schedule>: <prompt>`,
+//! `routine <name> in <project>[, <project>…] [with <model>] at <cron schedule>: <prompt>`,
 //! `remove routine <name>`, `list forwards`,
 //! `forward port <port> of <worker> to <machine> [as <port there>]`,
 //! `stop forwarding port <port> of <worker>`, and `show instructions` (what
@@ -378,14 +378,15 @@ fn parse_instruction(prompt: &str) -> Instruction {
     if let Some(name) = lower.strip_prefix("remove routine ") {
         return Instruction::Tool("save_routine", json!({"name": name.trim(), "delete": true}));
     }
-    // `routine <name> in <project> [with <model>] at <minute hour day month weekday>: <prompt>`
+    // `routine <name> in <project>[, <project>…] [with <model>] at <minute hour day month weekday>: <prompt>`
     if lower.starts_with("routine ")
         && let Some((head, prompt)) = text[8..].split_once(':')
         && let Some((name, rest)) = head.split_once(" in ")
-        && let Some((project, schedule)) = rest.split_once(" at ")
+        && let Some((projects, schedule)) = rest.split_once(" at ")
     {
-        let (project, model) = project.split_once(" with ").map_or((project, None), |(project, model)| (project, Some(model.trim())));
-        let mut args = json!({"name": name.trim(), "project": project.trim(), "schedule": schedule.trim(), "prompt": prompt.trim()});
+        let (projects, model) = projects.split_once(" with ").map_or((projects, None), |(projects, model)| (projects, Some(model.trim())));
+        let projects: Vec<&str> = projects.split(',').map(str::trim).collect();
+        let mut args = json!({"name": name.trim(), "projects": projects, "schedule": schedule.trim(), "prompt": prompt.trim()});
         if let Some(model) = model {
             args["model"] = model.into();
         }
@@ -759,11 +760,17 @@ mod tests {
         );
         assert_eq!(
             parse_instruction("routine Nightly in Webshop at 0 3 * * *: update the dependencies"),
-            Instruction::Tool("save_routine", json!({"name": "Nightly", "project": "Webshop", "schedule": "0 3 * * *", "prompt": "update the dependencies"}))
+            Instruction::Tool(
+                "save_routine",
+                json!({"name": "Nightly", "projects": ["Webshop"], "schedule": "0 3 * * *", "prompt": "update the dependencies"})
+            )
         );
         assert_eq!(
-            parse_instruction("routine Nightly in Webshop with mock-2 at 0 3 * * *: update"),
-            Instruction::Tool("save_routine", json!({"name": "Nightly", "project": "Webshop", "schedule": "0 3 * * *", "prompt": "update", "model": "mock-2"}))
+            parse_instruction("routine Nightly in Webshop, API with mock-2 at 0 3 * * *: update"),
+            Instruction::Tool(
+                "save_routine",
+                json!({"name": "Nightly", "projects": ["Webshop", "API"], "schedule": "0 3 * * *", "prompt": "update", "model": "mock-2"})
+            )
         );
         assert_eq!(parse_instruction("remove routine Nightly"), Instruction::Tool("save_routine", json!({"name": "nightly", "delete": true})));
         assert_eq!(parse_instruction("list routines"), Instruction::Tool("list_routines", json!({})));

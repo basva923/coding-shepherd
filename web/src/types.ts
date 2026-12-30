@@ -29,15 +29,15 @@ export interface Project {
   created_at: number;
 }
 
-/** A prompt that starts a session in a project on a schedule. */
+/** A prompt you keep; with a schedule it starts sessions in projects by itself. */
 export interface Routine {
   id: string;
   name: string;
   prompt: string;
   /** Cron: minute, hour, day of the month, month, day of the week — in the owner's time zone. Empty: it does not run by itself. */
   schedule: string;
-  /** Empty: no project, which a routine without a schedule may be. */
-  project_id: string;
+  /** A run is a session in each of these. Empty: none, which a routine without a schedule may have. */
+  project_ids: string[];
   /** What its runs work with; each '' = your default when it runs. */
   agent: string;
   model: string;
@@ -47,7 +47,7 @@ export interface Routine {
   worktree: boolean;
   enabled: boolean;
   created_at: number;
-  /** When it last came up, what came of that, and the session it started. */
+  /** When it last came up, what came of that, and the (last) session it started. */
   last_run_at: number | null;
   last_result: string | null;
   last_session_id: string | null;
@@ -55,6 +55,12 @@ export interface Routine {
   next_run_at: number | null;
   /** Its name as the word typed after a slash to get its prompt; '' when it has none. */
   slash?: string;
+}
+
+/** What came of running a routine: a session in each project it started in, and why it did not in the others. */
+export interface RoutineRun {
+  sessions: Session[];
+  missed: { project_id: string; project: string; reason: string }[];
 }
 
 export interface Session {

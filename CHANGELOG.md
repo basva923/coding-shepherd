@@ -6,6 +6,26 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-12-30
+
+### Added
+
+- **One routine in several projects**: choose as many projects as you like
+  for a routine. Each run starts a session in every one of them, and the
+  Routines page shows how the last run went in each. A project where the
+  previous run is still at work, or whose worker is offline, is skipped
+  without holding up the others. Shepherd can set this up too.
+
+### Changed
+
+- A new routine starts without a project, so that nothing runs in one you
+  did not choose.
+- Removing a project only removes the scheduled routines that run nowhere
+  else, and says how many those are. The others go on in their other
+  projects.
+- For scripts that use the API: a routine has `project_ids` (a list) instead
+  of `project_id`, and running one answers with `sessions` and `missed`.
+
 ## [0.21.0] - 2026-12-29
 
 Workers need this version too for the new things below; they update by

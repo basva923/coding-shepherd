@@ -495,7 +495,7 @@ async fn rename_project(req: &mut Request) -> Api {
 crate::endpoint!(rename_project_handler => rename_project);
 
 /// Remove a project; its sessions are archived, and the routines that ran
-/// in it go with it. Nothing on the worker changes.
+/// only there go with it. Nothing on the worker changes.
 async fn remove_project(req: &mut Request) -> Api {
     let id = known_project(req)?;
     app().hub.remove_project(&id).await?;

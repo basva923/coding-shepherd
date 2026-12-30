@@ -6,14 +6,14 @@
 import fs from 'node:fs';
 import { expect, test } from '@playwright/test';
 import { BASE_URL } from '../playwright.config';
-import { api, makeRepo, replies, sessionPanel, waitForState } from '../support';
+import { api, makeRepo, notice, projectChip, replies, sessionPanel, waitForState } from '../support';
 
 interface Routine {
   id: string;
   name: string;
   prompt: string;
   schedule: string;
-  project_id: string;
+  project_ids: string[];
   agent: string;
   model: string;
   effort: string;
@@ -47,7 +47,7 @@ test.describe('routines', () => {
     const { settings } = await api(request, 'get', '/api/settings');
     await request.put('/api/settings', { headers: { origin: BASE_URL }, data: { ...settings, timezone: '' } });
     // Its own: other tests keep routines of theirs.
-    for (const routine of await routines(request)) if (routine.project_id === project) await api(request, 'delete', `/api/routines/${routine.id}`);
+    for (const routine of await routines(request)) if (routine.project_ids.includes(project)) await api(request, 'delete', `/api/routines/${routine.id}`);
   });
 
   test('a snapshot from before the time zone was chosen does not undo it', async ({ page, request }) => {
@@ -94,7 +94,7 @@ test.describe('routines', () => {
     await page.getByRole('button', { name: 'New routine' }).click();
     const dialog = page.getByRole('dialog', { name: 'New routine' });
     await dialog.getByLabel('What should the agent do?').fill('tidy the changelog');
-    await dialog.getByLabel('Project', { exact: true }).selectOption({ label: chores });
+    await projectChip(dialog, chores).click();
     const schedule = dialog.getByRole('textbox', { name: 'Schedule' });
     const runs = dialog.getByRole('status', { name: 'When it runs' });
     // The schedule says when it runs, as it is typed.
@@ -123,7 +123,7 @@ test.describe('routines', () => {
     await expect(card).toContainText('own worktree');
     await expect(card).toContainText('tidy the changelog');
     const made = (await routines(request)).find((r) => r.name === 'Tidy')!;
-    expect(made).toMatchObject({ prompt: 'tidy the changelog', schedule: '0 9 * * 1-5', project_id: project, worktree: true, enabled: true });
+    expect(made).toMatchObject({ prompt: 'tidy the changelog', schedule: '0 9 * * 1-5', project_ids: [project], worktree: true, enabled: true });
     // Nine o'clock there: seven or eight in UTC, with the season.
     if (zones) expect([7, 8]).toContain(new Date(made.next_run_at!).getUTCHours());
   });
@@ -175,7 +175,7 @@ test.describe('routines', () => {
     await expect(card).toContainText('0 9 * * 1');
 
     // A routine made elsewhere (another tab, Shepherd) appears by itself.
-    const other = await api<Routine>(request, 'post', '/api/routines', { name: 'Weekly review', prompt: 'review what is open', schedule: '0 8 * * 1', project_id: project });
+    const other = await api<Routine>(request, 'post', '/api/routines', { name: 'Weekly review', prompt: 'review what is open', schedule: '0 8 * * 1', project_ids: [project] });
     await expect(page.getByRole('article', { name: 'Weekly review', exact: true })).toContainText('0 8 * * 1');
     await api(request, 'delete', `/api/routines/${other.id}`);
     await expect(page.getByRole('article', { name: 'Weekly review', exact: true })).toHaveCount(0);
@@ -199,9 +199,9 @@ test.describe('routines', () => {
     await dialog.getByRole('button', { name: 'No schedule' }).click();
     const pick = (what: string) => dialog.getByRole('combobox', { name: `Runs with: ${what}` });
     // Without a project there is no machine to run on, and nothing to choose.
-    await dialog.getByLabel('Project', { exact: true }).selectOption({ label: 'No project' });
+    await expect(dialog.getByRole('group', { name: 'Projects' }).getByRole('button', { pressed: true })).toHaveCount(0);
     await expect(pick('model')).toHaveCount(0);
-    await dialog.getByLabel('Project', { exact: true }).selectOption({ label: chores });
+    await projectChip(dialog, chores).click();
     // Left alone, it says what your defaults come to.
     await expect(pick('agent').locator('option:checked')).toHaveText('Your default agent (Test agent)');
     await expect(pick('model').locator('option:checked')).toHaveText('Your default model (mock-1)');
@@ -238,6 +238,65 @@ test.describe('routines', () => {
     await expect(dialog).toHaveCount(0);
     await expect(card).not.toContainText('mock-2');
     expect((await routines(request)).find((r) => r.id === made.id)).toMatchObject({ agent: '', model: '', effort: '', context_tier: '' });
+  });
+
+  test('one routine runs in several projects', async ({ page, request }) => {
+    const errands = `Errands ${Date.now().toString(36)}`;
+    const second = (await api(request, 'post', '/api/projects', { worker_id: 'local', dir: makeRepo('errands'), name: errands })).id;
+    await page.goto('/#/routines');
+    await page.getByRole('button', { name: 'New routine' }).click();
+    const dialog = page.getByRole('dialog', { name: /routine/ });
+    await dialog.getByLabel('What should the agent do?').fill('look around');
+    await dialog.getByLabel('Name').fill('Rounds');
+    // A schedule needs a project; one or more.
+    await expect(dialog.getByRole('button', { name: 'Add routine' })).toBeDisabled();
+    await projectChip(dialog, chores).click();
+    await projectChip(dialog, errands).click();
+    await expect(projectChip(dialog, errands)).toHaveAttribute('aria-pressed', 'true');
+    await expect(dialog.getByRole('group', { name: 'Projects' })).toContainText('Each run is 2 sessions, one in each project.');
+    await dialog.getByRole('button', { name: 'Add routine' }).click();
+    await expect(dialog).toHaveCount(0);
+    const card = page.getByRole('article', { name: 'Rounds', exact: true });
+    await expect(card).toContainText(`in ${chores}, ${errands}`);
+    const made = (await routines(request)).find((r) => r.name === 'Rounds')!;
+    expect(made.project_ids).toEqual([project, second]);
+
+    // A run is a session in each, and the card shows how it went in each.
+    await card.getByRole('button', { name: 'Run now' }).click();
+    await expect(notice(page, '“Rounds” started in 2 projects')).toBeVisible();
+    await expect(card.locator('.routine-run')).toHaveCount(2);
+    await expect(card.locator('.routine-run', { hasText: chores })).toHaveCount(1);
+    const link = card.locator('.routine-run', { hasText: errands });
+    await link.click();
+    await expect(page.locator('.msg-user').first()).toContainText('look around');
+    await expect(sessionPanel(page).locator('dl.props')).toContainText(errands);
+    const { sessions } = await api<{ sessions: { id: string; routine_id: string | null }[] }>(request, 'get', '/api/bootstrap');
+    const runs = sessions.filter((s) => s.routine_id === made.id);
+    expect(runs).toHaveLength(2);
+    for (const run of runs) await waitForState(request, run.id, 'idle');
+
+    // It is taken out of a project again.
+    await page.goto('/#/routines');
+    await card.getByRole('button', { name: 'Change this routine' }).click();
+    await expect(projectChip(dialog, chores)).toHaveAttribute('aria-pressed', 'true');
+    await projectChip(dialog, chores).click();
+    await dialog.getByRole('button', { name: 'Save' }).click();
+    await expect(dialog).toHaveCount(0);
+    await expect(card).not.toContainText(`in ${chores}`);
+    await expect.poll(async () => (await routines(request)).find((r) => r.id === made.id)!.project_ids).toEqual([second]);
+
+    // Its last project takes it along, and says so first.
+    await page.goto('/#/projects');
+    let asked = '';
+    page.once('dialog', (confirm) => {
+      asked = confirm.message();
+      void confirm.accept();
+    });
+    await page.getByRole('article', { name: errands, exact: true }).getByRole('button', { name: /Remove/ }).click();
+    await expect(page.getByRole('article', { name: errands, exact: true })).toHaveCount(0);
+    expect(asked).toContain('The routine that only runs there on a schedule is removed with it.');
+    expect((await routines(request)).some((r) => r.id === made.id)).toBe(false);
+    for (const run of runs) await api(request, 'delete', `/api/sessions/${run.id}`);
   });
 
   test('the time zone of schedules is a setting', async ({ page, request }) => {

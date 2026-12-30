@@ -1647,9 +1647,10 @@ impl Hub {
         done
     }
 
-    /// Whether a run of a routine is still at work.
-    pub fn routine_busy(&self, routine_id: &str) -> bool {
-        self.sessions.read().unwrap().values().any(|s| s.routine_id.as_deref() == Some(routine_id) && s.archived_at.is_none() && is_busy(s))
+    /// Whether a run of a routine is still at work in a project.
+    pub fn routine_busy(&self, routine_id: &str, project_id: &str) -> bool {
+        let runs_there = |s: &SessionRow| s.routine_id.as_deref() == Some(routine_id) && s.project_id.as_deref() == Some(project_id);
+        self.sessions.read().unwrap().values().any(|s| runs_there(s) && s.archived_at.is_none() && is_busy(s))
     }
 
     pub async fn delete_session(&self, session_id: &str) -> Result<(), String> {

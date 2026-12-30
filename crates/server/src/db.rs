@@ -479,6 +479,13 @@ const SCHEMA: &[&str] = &[
     ALTER TABLE routines ADD COLUMN effort TEXT NOT NULL DEFAULT '';
     ALTER TABLE routines ADD COLUMN context_tier TEXT NOT NULL DEFAULT '';
     ",
+    // v13: a routine runs in any number of projects: their ids, as a JSON
+    // list. The one it had becomes a list of one.
+    "
+    ALTER TABLE routines ADD COLUMN project_ids TEXT NOT NULL DEFAULT '[]';
+    UPDATE routines SET project_ids = json_array(project_id) WHERE project_id <> '';
+    ALTER TABLE routines DROP COLUMN project_id;
+    ",
 ];
 
 pub struct Db {
@@ -938,22 +945,23 @@ mod tests {
         .unwrap();
         migrate(&mut conn).unwrap();
         let routines: Vec<(String, String, String, String, String, bool, i64)> = conn
-            .prepare("SELECT id, name, prompt, schedule, project_id, enabled, since FROM routines ORDER BY created_at")
+            .prepare("SELECT id, name, prompt, schedule, project_ids, enabled, since FROM routines ORDER BY created_at")
             .unwrap()
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))
             .unwrap()
             .map(Result::unwrap)
             .collect();
-        let row = |id: &str, name: &str, prompt: &str, schedule: &str, project: &str, since| {
-            (id.to_owned(), name.to_owned(), prompt.to_owned(), schedule.to_owned(), project.to_owned(), true, since)
+        let row = |id: &str, name: &str, prompt: &str, schedule: &str, projects: &str, since| {
+            (id.to_owned(), name.to_owned(), prompt.to_owned(), schedule.to_owned(), projects.to_owned(), true, since)
         };
         assert_eq!(
             routines,
             [
-                row("rtn_1", "Nightly", "Update the dependencies", "0 3 * * *", "prj_1", 5),
-                row("rtn_abc", "review-pr", "Review the changes.", "", "", 10),
+                // The one project a routine had is a list of one now.
+                row("rtn_1", "Nightly", "Update the dependencies", "0 3 * * *", r#"["prj_1"]"#, 5),
+                row("rtn_abc", "review-pr", "Review the changes.", "", "[]", 10),
                 // A routine has that name already: both stay, told apart.
-                row("rtn_def", "nightly-prompt", "What ran last night?", "", "", 11),
+                row("rtn_def", "nightly-prompt", "What ran last night?", "", "[]", 11),
             ]
         );
         assert!(conn.query_row("SELECT count(*) FROM prompts", [], |r| r.get::<_, i64>(0)).is_err(), "the table of their own is gone");

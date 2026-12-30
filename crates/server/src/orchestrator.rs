@@ -321,7 +321,7 @@ fn tool_list() -> Vec<ToolDef> {
                 "name": {"type": "string"},
                 "prompt": {"type": "string", "description": "What each run is asked to do, as for start_session."},
                 "schedule": {"type": "string", "description": "Cron: minute hour day month weekday, in the user's time zone. \"0 9 * * 1-5\" is weekdays at nine."},
-                "project": project,
+                "projects": {"type": "array", "items": {"type": "string"}, "description": "Names or ids of all projects it runs in; each run is a session in each."},
                 "agent": {"type": "string"},
                 "model": {"type": "string"},
                 "effort": {"type": "string"},
@@ -1013,8 +1013,8 @@ async fn run_tool(hub: &Arc<Hub>, caller: &str, name: &str, args: &Value) -> Res
                 routines.remove(&routine.id).await?;
                 return Ok(format!("Removed the routine \"{}\".", routine.name));
             }
-            let project_id = match text_arg(args, "project") {
-                Some(reference) => Some(hub.resolve_project(reference)?.id),
+            let project_ids = match args.get("projects").and_then(Value::as_array) {
+                Some(list) => Some(list.iter().filter_map(Value::as_str).map(|p| hub.resolve_project(p).map(|p| p.id)).collect::<Result<Vec<_>, _>>()?),
                 None => None,
             };
             // "default" is the way back to the owner's default. For the context
@@ -1024,7 +1024,7 @@ async fn run_tool(hub: &Arc<Hub>, caller: &str, name: &str, args: &Value) -> Res
                 name: existing.is_none().then(|| name.to_owned()),
                 prompt: text_arg(args, "prompt").map(passed_on),
                 schedule: text_arg(args, "schedule").map(str::to_owned),
-                project_id,
+                project_ids,
                 agent: chosen("agent"),
                 model: chosen("model"),
                 effort: chosen("effort"),
@@ -1041,8 +1041,8 @@ async fn run_tool(hub: &Arc<Hub>, caller: &str, name: &str, args: &Value) -> Res
                 Some(next) => format!("next run {} ({})", crate::cron::local_time(next, &zone), crate::routines::zone_name()),
                 None => "switched off".into(),
             };
-            let project = hub.project(&saved.row.project_id).map(|p| p.name).unwrap_or_default();
-            Ok(format!("Saved the routine \"{}\": {} in {project}, {when}.", saved.row.name, saved.row.schedule))
+            let projects = crate::routines::project_names(&saved.row);
+            Ok(format!("Saved the routine \"{}\": {} in {projects}, {when}.", saved.row.name, saved.row.schedule))
         }
         "list_forwards" => Ok(app().forwards.describe()),
         "forward_port" => {

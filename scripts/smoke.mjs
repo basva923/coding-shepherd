@@ -396,7 +396,7 @@ if (fs.existsSync('/usr/share/zoneinfo/Europe/Brussels')) {
 }
 const routineRepo = tempRepo();
 const routineProject = await projectFor(routineRepo);
-res = await api('POST', '/api/routines', { prompt: 'say hello from the schedule\nand nothing else', schedule: '*  * * * *', project_id: routineProject.id });
+res = await api('POST', '/api/routines', { prompt: 'say hello from the schedule\nand nothing else', schedule: '*  * * * *', project_ids: [routineProject.id] });
 const everyMinute = res.json;
 check(res.status === 200 && everyMinute.name === 'say hello from the schedule' && everyMinute.schedule === '* * * * *' && everyMinute.enabled && everyMinute.next_run_at - Date.now() <= 60_000,
   'a routine is a prompt, a schedule and a project; it is named after its prompt', res.text);
@@ -409,16 +409,16 @@ const ranOnSchedule = (async () => {
   if (ran) await api('PATCH', `/api/routines/${everyMinute.id}`, { enabled: false });
   return ran;
 })();
-check((await api('POST', '/api/routines', { name: 'Say hello from the SCHEDULE', prompt: 'x', schedule: '0 9 * * *', project_id: routineProject.id })).status === 400, 'two routines cannot have one name');
-check((await api('POST', '/api/routines', { prompt: 'x', schedule: '0 9 * * *', project_id: 'prj_nope' })).status === 400, 'a routine needs a project that exists');
-check((await api('POST', '/api/routines', { prompt: '  ', schedule: '0 9 * * *', project_id: routineProject.id })).status === 400, 'and a prompt');
-check((await api('POST', '/api/routines', { prompt: 'x', schedule: 'tomorrow', project_id: routineProject.id })).status === 400, 'and a schedule that is one');
-res = await api('POST', '/api/routines', { name: 'Slow work', prompt: 'slow work for the routine', schedule: '0 3 1 1 *', project_id: routineProject.id, worktree: true });
+check((await api('POST', '/api/routines', { name: 'Say hello from the SCHEDULE', prompt: 'x', schedule: '0 9 * * *', project_ids: [routineProject.id] })).status === 400, 'two routines cannot have one name');
+check((await api('POST', '/api/routines', { prompt: 'x', schedule: '0 9 * * *', project_ids: ['prj_nope'] })).status === 400, 'a routine needs a project that exists');
+check((await api('POST', '/api/routines', { prompt: '  ', schedule: '0 9 * * *', project_ids: [routineProject.id] })).status === 400, 'and a prompt');
+check((await api('POST', '/api/routines', { prompt: 'x', schedule: 'tomorrow', project_ids: [routineProject.id] })).status === 400, 'and a schedule that is one');
+res = await api('POST', '/api/routines', { name: 'Slow work', prompt: 'slow work for the routine', schedule: '0 3 1 1 *', project_ids: [routineProject.id], worktree: true });
 const yearly = res.json;
 check(res.status === 200 && yearly.worktree && yearly.last_run_at === null, 'a routine can give each run its own worktree', res.text);
 res = await api('POST', `/api/routines/${yearly.id}/run`);
-const firstRun = res.json;
-check(res.status === 200 && firstRun.routine_id === yearly.id && firstRun.title === 'Slow work' && firstRun.project_id === routineProject.id && firstRun.spec.worktree, 'a routine can be run now: a session that names it', res.text);
+const firstRun = res.json.sessions?.[0];
+check(res.status === 200 && res.json.sessions.length === 1 && res.json.missed.length === 0 && firstRun.routine_id === yearly.id && firstRun.title === 'Slow work' && firstRun.project_id === routineProject.id && firstRun.spec.worktree, 'a routine can be run now: a session that names it', res.text);
 const firstMessage = (await eventsUntil(firstRun.id, (ev) => ev.some((e) => e.kind === 'user'))).events.find((e) => e.kind === 'user').data;
 check(firstMessage.source === 'routine' && firstMessage.text === 'slow work for the routine', 'its prompt is the first message, marked as the routine\'s', JSON.stringify(firstMessage));
 res = await api('POST', `/api/routines/${yearly.id}/run`);
@@ -433,7 +433,7 @@ check((await api('GET', '/api/bootstrap')).json.routines.length === 2, 'the firs
 {
   // What its runs work with.
   const wanted = { agent: 'mock', model: 'mock-2', effort: 'high', context_tier: 'long_context' };
-  const base = { name: 'Thorough', prompt: 'think it through', project_id: routineProject.id };
+  const base = { name: 'Thorough', prompt: 'think it through', project_ids: [routineProject.id] };
   res = await api('POST', '/api/routines', { ...base, ...wanted, model: 'gpt-none' });
   check(res.status === 400 && /no model "gpt-none"; it offers: mock-1, mock-2/.test(res.json.error), 'a routine is refused a model its worker does not offer', res.text);
   res = await api('POST', '/api/routines', { ...base, ...wanted, model: 'mock-1' });
@@ -443,7 +443,7 @@ check((await api('GET', '/api/bootstrap')).json.routines.length === 2, 'the firs
   res = await api('POST', '/api/routines', { ...base, ...wanted });
   const thorough = res.json;
   check(res.status === 200 && Object.entries(wanted).every(([key, value]) => thorough[key] === value), 'a routine has a model, reasoning effort and context window of its own', res.text);
-  const { spec, id } = (await api('POST', `/api/routines/${thorough.id}/run`)).json;
+  const { spec, id } = (await api('POST', `/api/routines/${thorough.id}/run`)).json.sessions[0];
   check(spec.backend === 'mock' && spec.model === 'mock-2' && spec.effort === 'high' && spec.context_tier === 'long_context', 'and its runs work with them', JSON.stringify(spec));
   await eventsUntil(id, reached('idle'));
   await api('DELETE', `/api/sessions/${id}`);
@@ -454,10 +454,44 @@ check((await api('GET', '/api/bootstrap')).json.routines.length === 2, 'the firs
 {
   // A project that goes takes its routines with it.
   const scratch = await projectFor(tempRepo());
-  res = await api('POST', '/api/routines', { prompt: 'in a project that goes away', schedule: '0 9 * * *', project_id: scratch.id });
+  res = await api('POST', '/api/routines', { prompt: 'in a project that goes away', schedule: '0 9 * * *', project_ids: [scratch.id] });
   const doomed = res.json.id;
   res = await api('DELETE', `/api/projects/${scratch.id}`);
   check(res.json.routines_removed === 1 && (await api('GET', '/api/routines')).json.routines.every((r) => r.id !== doomed), 'removing a project removes its routines');
+}
+{
+  // One routine, several projects: a run is a session in each of them.
+  const [one, two] = [await projectFor(tempRepo()), await projectFor(tempRepo())];
+  const listed = async (id) => (await api('GET', '/api/routines')).json.routines.find((r) => r.id === id);
+  res = await api('POST', '/api/routines', { name: 'Everywhere', prompt: 'slow look around', schedule: '0 3 1 1 *', project_ids: [one.id, two.id, one.id] });
+  const everywhere = res.json;
+  check(res.status === 200 && JSON.stringify(everywhere.project_ids) === JSON.stringify([one.id, two.id]), 'a routine runs in several projects, each of them once', res.text);
+  check((await api('POST', '/api/routines', { prompt: 'x', project_ids: Array.from({ length: 51 }, () => one.id) })).status === 400, 'but not in any number of them');
+  res = await api('POST', `/api/routines/${everywhere.id}/run`);
+  const [first, second] = res.json.sessions ?? [];
+  check(res.status === 200 && res.json.sessions.length === 2 && first.project_id === one.id && second.project_id === two.id && [first, second].every((s) => s.routine_id === everywhere.id), 'a run of it is a session in each', res.text);
+  // The run in one project is stopped; the other goes on, and only keeps its own project busy.
+  await eventsUntil(first.id, (ev) => ev.some((e) => e.kind === 'user'));
+  await api('POST', `/api/sessions/${first.id}/abort`);
+  await eventsUntil(first.id, reached('idle'));
+  res = await api('POST', `/api/routines/${everywhere.id}/run`);
+  check(res.status === 200 && res.json.sessions.length === 1 && res.json.sessions[0].project_id === one.id && res.json.missed.length === 1 && res.json.missed[0].project_id === two.id && /previous run is still working/.test(res.json.missed[0].reason),
+    'where its previous run is at work it does not start, elsewhere it does', res.text);
+  const again = res.json.sessions[0];
+  res = await listed(everywhere.id);
+  check(res.last_result.startsWith(`not started in ${two.name}: `) && res.last_session_id === again.id, 'and it says where it did not', JSON.stringify(res));
+  res = await api('POST', `/api/routines/${everywhere.id}/run`);
+  check(res.status === 503 && res.json.error.includes(`in ${one.name}: `) && res.json.error.includes(`in ${two.name}: `), 'when it starts nowhere, that is an error', res.text);
+  for (const session of [second, again]) {
+    await api('POST', `/api/sessions/${session.id}/abort`);
+    await eventsUntil(session.id, reached('idle'));
+  }
+  // A project that goes is no longer one of its projects; the last one takes it along.
+  res = await api('DELETE', `/api/projects/${one.id}`);
+  check(res.json.routines_removed === 0 && JSON.stringify((await listed(everywhere.id)).project_ids) === JSON.stringify([two.id]), 'a routine goes on in the projects that are left', res.text);
+  res = await api('DELETE', `/api/projects/${two.id}`);
+  check(res.json.routines_removed === 1 && !(await listed(everywhere.id)), 'until there are none');
+  for (const session of [first, second, again]) await api('DELETE', `/api/sessions/${session.id}`);
 }
 check((await api('DELETE', `/api/routines/${yearly.id}`)).status === 200 && (await api('GET', `/api/sessions/${firstRun.id}/events?limit=1`)).json.session.routine_id === yearly.id, 'a routine is removed; the sessions it started stay');
 check((await api('POST', `/api/routines/${yearly.id}/run`)).status === 404, 'and it no longer runs');
@@ -874,7 +908,7 @@ console.log('routines without a schedule: prompts that are kept');
   await stream.next((m) => m.t === 'hello');
   // No schedule and no project: it does not run, it is used — a slash and its name in a message box.
   res = await api('POST', '/api/routines', { name: '  Review PR! ', prompt: 'Review the changes.\r\nBe brief.  ' });
-  check(res.status === 200 && res.json.schedule === '' && res.json.project_id === '' && res.json.next_run_at === null, 'a routine needs no schedule and no project', res.text);
+  check(res.status === 200 && res.json.schedule === '' && res.json.project_ids.length === 0 && res.json.next_run_at === null, 'a routine needs no schedule and no project', res.text);
   check(res.json.name === 'Review PR!' && res.json.slash === 'review-pr' && res.json.prompt === 'Review the changes.\nBe brief.', 'its name, as one word, is what is typed after a slash to get its prompt', res.text);
   const kept = res.json;
   check((await stream.next((m) => m.t === 'routine' && m.routine.id === kept.id)).routine.slash === 'review-pr', 'every open page hears of it');
@@ -882,28 +916,29 @@ console.log('routines without a schedule: prompts that are kept');
   res = await api('POST', '/api/routines', { name: 'review  pr', prompt: 'another' });
   check(res.status === 400 && res.json.error.includes('/review-pr'), 'two routines cannot be typed the same way', res.text);
   check((await api('POST', '/api/routines', { name: 'Timed', prompt: 'x', schedule: '0 9 * * *' })).status === 400, 'a schedule needs a project to run in');
-  res = await api('POST', '/api/routines', { name: 'Explain', prompt: 'Explain $ARGUMENTS to someone new.', schedule: '0 9 * * *', project_id: routineProject.id });
+  res = await api('POST', '/api/routines', { name: 'Explain', prompt: 'Explain $ARGUMENTS to someone new.', schedule: '0 9 * * *', project_ids: [routineProject.id] });
   check(res.status === 400 && res.json.error.includes('$ARGUMENTS'), 'a prompt with a place to fill in cannot run by itself', res.text);
-  check((await api('POST', '/api/routines', { name: 'Elsewhere', prompt: 'x', project_id: 'prj_nope' })).status === 400, 'a project that is named has to exist');
+  check((await api('POST', '/api/routines', { name: 'Elsewhere', prompt: 'x', project_ids: [routineProject.id, 'prj_nope'] })).status === 400, 'a project that is named has to exist');
 
   // Run by hand it needs a project; with one, "run now" starts a session with its prompt.
   res = await api('POST', `/api/routines/${kept.id}/run`);
   check(res.status === 503 && res.json.error.includes('no project'), 'without a project it is not run from the server, and says so', res.text);
   const keptRepo = tempRepo();
   const keptProject = await projectFor(keptRepo);
-  res = await api('PATCH', `/api/routines/${kept.id}`, { project_id: keptProject.id });
-  check(res.status === 200 && res.json.project_id === keptProject.id && res.json.schedule === '' && res.json.next_run_at === null, 'it is given a project and still has no schedule', res.text);
+  res = await api('PATCH', `/api/routines/${kept.id}`, { project_ids: [keptProject.id] });
+  check(res.status === 200 && res.json.project_ids[0] === keptProject.id && res.json.schedule === '' && res.json.next_run_at === null, 'it is given a project and still has no schedule', res.text);
   res = await api('POST', `/api/routines/${kept.id}/run`);
-  check(res.status === 200 && res.json.routine_id === kept.id && res.json.project_id === keptProject.id, 'and then runs when asked', res.text);
-  run = await eventsUntil(res.json.id, reached('idle'));
+  const keptRun = res.json.sessions?.[0];
+  check(res.status === 200 && keptRun.routine_id === kept.id && keptRun.project_id === keptProject.id, 'and then runs when asked', res.text);
+  run = await eventsUntil(keptRun.id, reached('idle'));
   check(run.events[0].kind === 'user' && run.events[0].data.text === 'Review the changes.\nBe brief.' && run.events[0].data.source === 'routine', 'with its prompt as the first message');
   // It never comes up by itself.
   check((await api('GET', '/api/routines')).json.routines.find((r) => r.id === kept.id).next_run_at === null, 'it has no next run');
   // Its project goes: a routine that was only kept stays, without one.
-  await api('DELETE', `/api/sessions/${res.json.id}`);
+  await api('DELETE', `/api/sessions/${keptRun.id}`);
   res = await api('DELETE', `/api/projects/${keptProject.id}`);
   check(res.status === 200 && res.json.routines_removed === 0, 'a project that goes does not take a kept prompt with it', res.text);
-  check((await api('GET', '/api/routines')).json.routines.find((r) => r.id === kept.id)?.project_id === '', 'it is without a project again');
+  check((await api('GET', '/api/routines')).json.routines.find((r) => r.id === kept.id)?.project_ids.length === 0, 'it is without a project again');
   check((await api('DELETE', `/api/routines/${kept.id}`)).status === 200 && (await stream.next((m) => m.t === 'routine_removed' && m.id === kept.id)).id === kept.id, 'a routine is removed, and every page hears of that too');
   check((await api('GET', '/api/prompts')).status === 404, 'there is no second list of saved prompts');
   stream.close();
@@ -1105,6 +1140,10 @@ check(/has no model "gpt-none"/.test(said), 'the model it names has to be one th
 await tell(`routine Nightly in ${project.id} with mock-2 at 0 3 * * *: update the dependencies`);
 said = await tell('list routines');
 check(/- "Nightly" — 0 3 \* \* \* in Smoke project, model mock-2, next run/.test(said), 'and is what its runs work with', said);
+const secondProject = await projectFor(tempRepo());
+said = await tell(`routine Nightly in ${project.id}, ${secondProject.name} at 0 3 * * *: update the dependencies`);
+check(said.includes(`in Smoke project, ${secondProject.name}, next run`), 'it can run in several projects', said);
+await api('DELETE', `/api/projects/${secondProject.id}`);
 said = await tell('remove routine Nightly');
 check(/Removed the routine "Nightly"/.test(said) && (await api('GET', '/api/routines')).json.routines.every((r) => r.name !== 'Nightly'), 'and removes it', said);
 

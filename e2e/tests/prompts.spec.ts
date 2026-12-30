@@ -4,7 +4,7 @@
 import { expect, test, type APIRequestContext } from '@playwright/test';
 import path from 'node:path';
 import { BASE_URL } from '../playwright.config';
-import { api, composer, idleSession, notice, openSession, replies, said, send, sessionInfo } from '../support';
+import { api, projectChip, composer, idleSession, notice, openSession, replies, said, send, sessionInfo } from '../support';
 
 interface Routine {
   id: string;
@@ -48,7 +48,7 @@ test.describe('routines used by hand', () => {
     await dialog.getByRole('button', { name: 'No schedule' }).click();
     await expect(dialog.getByRole('textbox', { name: 'Schedule' })).toHaveValue('');
     await expect(dialog.getByRole('status', { name: 'When it runs' })).toHaveText('Does not run by itself.');
-    await dialog.getByLabel('Project', { exact: true }).selectOption({ label: 'No project' });
+    await expect(dialog.getByRole('group', { name: 'Projects' }).getByRole('button', { pressed: true })).toHaveCount(0);
     await dialog.getByRole('button', { name: 'Add routine' }).click();
     // Its name, as one word, is what is typed to have it.
     await expect(notice(page, `Type /merge-${tag} in a message box`)).toBeVisible();
@@ -59,7 +59,7 @@ test.describe('routines used by hand', () => {
     // Nothing to switch on or off, and nowhere to run from here.
     await expect(card.getByRole('switch')).toHaveCount(0);
     await expect(card.getByRole('button', { name: 'Run now' })).toBeDisabled();
-    expect((await routines(request)).find((r) => r.name === `Merge ${tag}`)).toMatchObject({ schedule: '', project_id: '', slash: `merge-${tag}`, prompt: merge });
+    expect((await routines(request)).find((r) => r.name === `Merge ${tag}`)).toMatchObject({ schedule: '', project_ids: [], slash: `merge-${tag}`, prompt: merge });
 
     // In a conversation: the menu has it, marked as yours, with its first words.
     await openSession(page, sessionId);
@@ -102,7 +102,7 @@ test.describe('routines used by hand', () => {
     await expect(dialog.getByRole('status', { name: 'When it runs' })).toContainText('cannot run by itself');
     await expect(dialog.getByRole('button', { name: 'Save', exact: true })).toBeDisabled();
     const explain = (await routines(request)).find((r) => r.name === `Explain ${tag}`)!;
-    const refused = await request.patch(`/api/routines/${explain.id}`, { headers: { origin: BASE_URL }, data: { schedule: '0 9 * * *', project_id: project.id } });
+    const refused = await request.patch(`/api/routines/${explain.id}`, { headers: { origin: BASE_URL }, data: { schedule: '0 9 * * *', project_ids: [project.id] } });
     expect([refused.status(), (await refused.json()).error]).toEqual([400, expect.stringContaining('cannot run by itself')]);
   });
 
@@ -113,7 +113,7 @@ test.describe('routines used by hand', () => {
     await expect(card.getByRole('button', { name: 'Run now' })).toBeDisabled();
     await card.getByRole('button', { name: 'Change this routine' }).click();
     const dialog = page.getByRole('dialog', { name: 'Change the routine' });
-    await dialog.getByLabel('Project', { exact: true }).selectOption({ label: project.name });
+    await projectChip(dialog, project.name).click();
     await dialog.getByRole('button', { name: 'Save', exact: true }).click();
     await expect(card).toContainText(`in ${project.name}`);
     // Run now: a session with its prompt, in its project.
@@ -148,7 +148,7 @@ test.describe('routines used by hand', () => {
     // It starts as what the message was: a prompt, without a schedule or a project.
     await expect(dialog.getByLabel('What should the agent do?')).toHaveValue('Summarise the open work in three lines.');
     await expect(dialog.getByRole('textbox', { name: 'Schedule' })).toHaveValue('');
-    await expect(dialog.getByLabel('Project', { exact: true })).toHaveValue('');
+    await expect(dialog.getByRole('group', { name: 'Projects' }).getByRole('button', { pressed: true })).toHaveCount(0);
     await dialog.getByLabel('Name').fill(`Summary ${tag}`);
     await dialog.getByRole('button', { name: 'Add routine' }).click();
     await expect(dialog).toHaveCount(0);
