@@ -97,6 +97,8 @@ What protects your machines, and what does not. To report a problem, see
     process, and what it left running, is ended once that is done, at most
     twelve hours after the session's last work. A session that waits for
     your answer is not done.
+  - A terminal or a `!` command that is open when they lock keeps them until
+    it ends.
   - What a command prints is stored with the conversation and is not
     searched for secrets. Agents are told not to print them.
   - Nothing is written to a worker's disk by Shepherd. The operating system

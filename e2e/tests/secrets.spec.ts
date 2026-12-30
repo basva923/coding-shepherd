@@ -60,8 +60,10 @@ test.describe('secrets', () => {
 
   test.beforeAll(async ({ browser }) => {
     ({ context, page } = await ownBrowser(browser));
-    const env = { SHEPHERD_SECRETS_REST_SECONDS: String(REST_SECONDS), CLAUDE_CLI_PATH: path.join(import.meta.dirname, '../fake-claude.mjs'), CLAUDE_CONFIG_DIR: path.join(DATA_DIR, '../claude-secrets') };
+    const env = { SHEPHERD_SECRETS_REST_SECONDS: String(REST_SECONDS), CLAUDE_CLI_PATH: path.join(import.meta.dirname, '../fake-claude.mjs'), CLAUDE_CONFIG_DIR: path.join(DATA_DIR, '../claude-secrets'), COPILOT_CLI_PATH: path.join(import.meta.dirname, '../fake-copilot.mjs'), COPILOT_HOME: path.join(DATA_DIR, '../copilot-secrets') };
     workerId = (await enrollWorker(page.request, 'secrets-box', [], env)).id;
+    const agents = async () => (await api<{ workers: any[] }>(page.request, 'get', '/api/workers')).workers.find((w) => w.id === workerId)?.info.backends.filter((b: any) => b.ready).map((b: any) => b.name);
+    await expect.poll(agents, { timeout: 30_000 }).toEqual(expect.arrayContaining(['copilot', 'claude']));
     shop = await projectFor(page.request, makeRepo('secret-shop'), workerId);
     blog = await projectFor(page.request, makeRepo('secret-blog'), workerId);
   });
@@ -135,7 +137,7 @@ test.describe('secrets', () => {
   test('agents, commands and terminals have those of their project, and no others', async () => {
     const show = 'printf "%s|%s" "$STRIPE_KEY" "$DATABASE_URL"';
     const output = async (id: string) => (await trace(page.request, id)).findLast((event) => event.kind === 'tool_end')!.data.output;
-    for (const backend of ['mock', 'claude']) {
+    for (const backend of ['mock', 'claude', 'copilot']) {
       const one = await startSession(page.request, { project_id: shop.id, backend, title: `Shop ${backend}` });
       await waitForState(page.request, one.id, 'idle');
       await tell(page.request, one.id, `run: ${show}`);
@@ -155,6 +157,16 @@ test.describe('secrets', () => {
     await openSession(page, tree.id);
     await send(page, `!${show}`);
     await expect(ran(page, 'printf')).toContainText(`${VALUE}|postgres`);
+    // A terminal is a shell with them.
+    await openSession(page, tree.id, 'terminal');
+    await page.getByRole('button', { name: 'Open a terminal' }).click();
+    await expect(page.locator('.term')).toContainText('$');
+    await page.getByRole('textbox', { name: 'Terminal' }).focus();
+    await page.keyboard.type('echo "db=$DATABASE_URL"');
+    await page.keyboard.press('Enter');
+    await expect(page.locator('.term')).toContainText('db=postgres://dev:pw@db/dev');
+    const { terminal } = await api<{ terminal: { id: string } }>(page.request, 'get', `/api/sessions/${tree.id}/terminal`);
+    await api(page.request, 'delete', `/api/terminals/${terminal.id}`);
     // Used is written down; what was used is not.
     const { entries } = await api<{ entries: { action: string; detail: string }[] }>(page.request, 'get', '/api/audit');
     expect(entries.some((e) => e.action === 'secrets.used' && e.detail.includes('STRIPE_KEY'))).toBe(true);
@@ -167,6 +179,9 @@ test.describe('secrets', () => {
     const left = await startSession(page.request, { project_id: shop.id, backend: 'claude', title: 'Left running' });
     await waitForState(page.request, left.id, 'idle');
     await tell(page.request, left.id, 'run: sleep 8 </dev/null >/dev/null 2>&1 &');
+    // Copilot sessions with secrets have a process each: it goes as well.
+    const copilot = await startSession(page.request, { project_id: shop.id, backend: 'copilot', title: 'Copilot at work', prompt: 'run: sleep 7; printf "still $STRIPE_KEY"' });
+    await waitForState(page.request, copilot.id, 'running');
     await waitForState(page.request, busy.id, 'running');
 
     await page.goto('/#/settings/secrets');
@@ -181,6 +196,8 @@ test.describe('secrets', () => {
     // The work that was under way goes on, and still has them.
     await waitForState(page.request, busy.id, 'idle');
     expect((await trace(page.request, busy.id)).findLast((e) => e.kind === 'tool_end')!.data.output).toBe(`still ${VALUE}`);
+    await waitForState(page.request, copilot.id, 'idle');
+    expect((await trace(page.request, copilot.id)).findLast((e) => e.kind === 'tool_end')!.data.output).toBe(`still ${VALUE}`);
     // Then no process on the machine has them any more.
     await expect.poll(() => holding('hunter2'), { timeout: 40_000 }).toEqual([]);
 

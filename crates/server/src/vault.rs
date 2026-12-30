@@ -189,6 +189,9 @@ pub struct Vault {
     state: Mutex<State>,
     /// One change at a time: each is checked against what is there.
     changing: tokio::sync::Mutex<()>,
+    /// One reading of what is stored at a time: an older one that arrives
+    /// late would bring back a secret, a share or a passkey that is gone.
+    reading: tokio::sync::Mutex<()>,
 }
 
 fn locked() -> ApiError {
@@ -238,7 +241,7 @@ fn own_project(projects: Vec<store::ProjectRow>, worker_id: &str, dir: &str) -> 
 impl Vault {
     pub fn new(stored: Stored) -> Vault {
         let state = State { keys: stored.keys, secrets: stored.secrets, hours: stored.hours, ..Default::default() };
-        Vault { state: Mutex::new(state), changing: Default::default() }
+        Vault { state: Mutex::new(state), changing: Default::default(), reading: Default::default() }
     }
 
     pub fn view(&self) -> Value {
@@ -282,6 +285,7 @@ impl Vault {
 
     /// Read again what is stored, and tell the pages and the workers.
     pub async fn reload(&self) -> Result<(), ApiError> {
+        let _turn = self.reading.lock().await;
         let stored = app().hub.db.read(load).await.map_err(ApiError::internal)?;
         {
             let mut state = self.state.lock().unwrap();
@@ -463,6 +467,8 @@ async fn write(work: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<()> 
 async fn unlock(req: &mut Request) -> Api {
     let input: Opener = body(req).await?;
     let vault = &app().vault;
+    // Not while the vault is being removed: its key would stay, for nothing.
+    let _turn = vault.changing.lock().await;
     let passkey = input.passkey()?;
     let (id, material, how) = match passkey {
         Some((id, secret)) => (Some(id), secret, "with a passkey"),
