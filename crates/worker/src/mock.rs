@@ -90,8 +90,8 @@ struct Shared {
     turns: AtomicU64,
     /// Turns that were asked to say what they cost.
     invoiced: AtomicU64,
+    /// Holds a stop until the turn it is for has begun.
     abort: Notify,
-    aborted: AtomicBool,
     waiting: Mutex<HashMap<String, oneshot::Sender<String>>>,
     steering: Mutex<Vec<String>>,
     /// Turns that were asked for and have not ended.
@@ -142,7 +142,6 @@ impl MockSession {
             turns: AtomicU64::new(0),
             invoiced: AtomicU64::new(invoiced),
             abort: Notify::new(),
-            aborted: AtomicBool::new(false),
             waiting: Mutex::new(HashMap::new()),
             steering: Mutex::new(Vec::new()),
             asked: AtomicU64::new(0),
@@ -153,7 +152,6 @@ impl MockSession {
         let worker = shared.clone();
         tokio::spawn(async move {
             while let Some(prompt) = rx.recv().await {
-                worker.aborted.store(false, Ordering::SeqCst);
                 worker.turns.fetch_add(1, Ordering::Relaxed);
                 worker.emit_state(SessionState::Running);
                 let finished = tokio::select! {
@@ -165,6 +163,12 @@ impl MockSession {
                 };
                 worker.waiting.lock().unwrap().clear();
                 worker.asked.fetch_sub(1, Ordering::SeqCst);
+                // A stop that came as the turn ended is not for the next one.
+                tokio::select! {
+                    biased;
+                    _ = worker.abort.notified() => {}
+                    _ = std::future::ready(()) => {}
+                }
                 match finished {
                     Ok(()) => worker.emit_state(SessionState::Idle),
                     Err(message) => {
@@ -199,8 +203,9 @@ impl MockSession {
     }
 
     pub async fn abort(&self) -> Result<(), String> {
-        self.shared.aborted.store(true, Ordering::SeqCst);
-        self.shared.abort.notify_waiters();
+        if self.shared.asked.load(Ordering::SeqCst) > 0 {
+            self.shared.abort.notify_one();
+        }
         Ok(())
     }
 
@@ -618,9 +623,6 @@ impl Shared {
         }
         if has("slow") {
             for step in 1..=20 {
-                if self.aborted.load(Ordering::SeqCst) {
-                    break;
-                }
                 let steering: Vec<String> = std::mem::take(&mut *self.steering.lock().unwrap());
                 for note in steering {
                     self.say(&format!("Understood, adjusting course: {note}. "), Duration::from_millis(15)).await;
@@ -721,6 +723,34 @@ mod tests {
             session.send(None, "hello", Delivery::Steer, Vec::new()).await.unwrap();
             let ended = async { while !matches!(events.recv().await, Some(BackendEvent::State(SessionState::Idle, _))) {} };
             tokio::time::timeout(Duration::from_secs(10), ended).await.expect("the turn ends");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stop_ends_the_turn_that_was_asked_for_and_no_other() {
+        let (sink, mut events) = mpsc::unbounded_channel();
+        let options =
+            MockOptions { session_id: "ses_m".into(), kind: SessionKind::Coding, cwd: "/".into(), auto_approve: true, long_context: false, tool_host: None };
+        let session = MockSession::open(None, options, sink);
+        // Nothing to stop: the next turn is not stopped for it.
+        session.abort().await.unwrap();
+        for (prompt, stop) in [("hello", false), ("slow work", true), ("hello", false)] {
+            session.send(None, prompt, Delivery::Enqueue, Vec::new()).await.unwrap();
+            if stop {
+                // Before the turn has begun: nothing ran since it was asked for.
+                session.abort().await.unwrap();
+            }
+            let stopped = async {
+                let mut stopped = false;
+                loop {
+                    match events.recv().await.unwrap() {
+                        BackendEvent::Persist { data, .. } if data["sub"] == "abort" => stopped = true,
+                        BackendEvent::State(SessionState::Idle, _) => return stopped,
+                        _ => {}
+                    }
+                }
+            };
+            assert_eq!(tokio::time::timeout(Duration::from_secs(10), stopped).await.expect("the turn ends"), stop, "{prompt}");
         }
     }
 
